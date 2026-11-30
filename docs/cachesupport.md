@@ -77,10 +77,19 @@ Each `BaseMindooDB` instance caches two kinds of data:
 **Document entries** (type `"doc"`)
 
 One cache entry per document containing:
-- A JSON header with document metadata (`id`, `createdAt`, `lastModified`, `decryptionKeyId`, `isDeleted`)
+- A JSON header with document metadata (`version`, `id`, `createdAt`, `lastModified`, `decryptionKeyId`, `isDeleted`, `changeSeq`, `automergeHeads`, and since v3 `kind: "base"` and a random `gen`)
 - The Automerge binary state (`Automerge.save()`)
 
 Binary format: `[4-byte header length (big-endian)] [header JSON] [Automerge binary]`
+
+**Incremental entries** (type `"docdelta"`, header v3)
+
+Saving a large document in full after every small change is expensive: `Automerge.save()` takes roughly 65 ms per MB of document (blocking), and the whole binary is encrypted and written again. For documents whose full record is at least 256 kB, a flush therefore writes only the changes since the previous flush (`Automerge.saveSince()`) as an extra entry `<prefix>/<docId>#<seq>`, in the same binary format. Its header (`kind: "delta"`, the base's `gen`, `seq`) carries the full metadata of the state it brings the document to.
+
+- Reading loads the base and its deltas with one `Automerge.load()` (the saved document followed by the change chunks). Only as many deltas are read as the metadata checkpoint lists (`l2DeltaCounts`), and a delta only counts with the base's `gen` and the next `seq`. A delta written after the last checkpoint (crash), a torn or unreadable delta, or deltas of an older base are therefore ignored; the document is then brought up to date from the store like any stale cache entry.
+- The chain is compacted into a new full entry (new `gen`, old deltas deleted) after 32 deltas, when the deltas add up to more than 25% of the base, when the document no longer contains the heads of the last flush, and on the first flush after the chain was read with deltas (base + deltas load up to ~1.6x slower than one full entry on large collaborative texts, so a chain is read that way at most once).
+- Stores need no append support: deltas are ordinary entries.
+- v2 entries are still read (as a base without deltas). Older MindooDB versions skip v3 entries and materialize the document from the store.
 
 **Metadata checkpoint** (type `"db-meta"`)
 
@@ -89,6 +98,7 @@ One cache entry per database containing:
 - `index` — the document index array
 - `automergeHashToEntryId` — mapping from Automerge change hashes to store entry IDs (for deduplication)
 - `processedEntryIds` — for stores that do not support cursor-based scanning
+- `l2RecordChangeSeqs`, `l2DeltaCounts` — per document, the `changeSeq` of its cache entry and how many incremental entries follow it
 
 The metadata checkpoint is what enables delta processing: on restore, the database resumes scanning from the saved cursor position instead of replaying every entry from the beginning.
 

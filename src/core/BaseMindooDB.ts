@@ -439,11 +439,73 @@ const DEFAULT_WARMER_SCHEDULER: WarmerScheduler = {
  * touching the document store, and apply only missing changes when
  * stale (see Phase 1c of the L1/L2 cache plan).
  *
+ * v3: a record may be followed by incremental records (type
+ * {@link DOC_DELTA_CACHE_TYPE}): `Automerge.saveSince()` of the changes
+ * flushed after it, each with a full v3 header of the state it brings the
+ * document to. The base header carries a random `gen`; a delta only counts
+ * when it has the same `gen` and the next `seq`, and only as many deltas
+ * as the metadata checkpoint lists (`l2DeltaCounts`) are read. So a delta
+ * left behind by a crash or by an older base is ignored, and the document
+ * is then brought up to date from the store like any stale L2 record.
+ * v2 records are still read (as a base without deltas); readers of v2
+ * skip v3 records and materialize the document from the store.
+ *
  * v1 records are silently ignored on restore - the next read of that
  * doc falls through to the normal materialization path and re-flushes
- * with a v2 header.
+ * with a v3 header.
  */
-const DOC_CACHE_HEADER_VERSION = 2;
+const DOC_CACHE_HEADER_VERSION = 3;
+
+/** Header versions of L2 document records this code can read. */
+const READABLE_DOC_CACHE_HEADER_VERSIONS = new Set([2, 3]);
+
+/** Cache store type of incremental L2 document records (see v3 above). */
+const DOC_DELTA_CACHE_TYPE = "docdelta";
+
+/**
+ * When a flush writes only the changes since the last flush instead of the
+ * whole document: a full `Automerge.save()` costs roughly 65 ms per MB of
+ * document (blocking) and rewrites all of it, a delta of a small change
+ * well under 1 ms and a few hundred bytes. Small documents are always
+ * saved in full (one record, no read overhead). The chain is compacted
+ * into a new full record once it is long or large, so reading a document
+ * stays about as fast as loading one full record.
+ */
+const L2_DELTA_MIN_BASE_BYTES = 256 * 1024;
+const L2_DELTA_MAX_COUNT = 32;
+const L2_DELTA_MAX_BASE_RATIO = 0.25;
+
+/** What the writer knows about the L2 record chain of one document. */
+interface L2DeltaChain {
+  /** `gen` of the base record; deltas of another base are ignored. */
+  gen: string;
+  /** Automerge heads of base + deltas, i.e. what the L2 record holds. */
+  heads: string[];
+  /** Deltas written after the base. */
+  count: number;
+  deltaBytes: number;
+  baseBytes: number;
+  /**
+   * Read from L2 with deltas: the next flush writes a full record, so the
+   * chain is read at most once. Loading base + deltas costs more than
+   * loading one full record (on large collaborative texts up to ~1.6x).
+   */
+  compactDue?: boolean;
+}
+
+function newL2Gen(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Frame an L2 record: 4-byte header length (big-endian) + header JSON + payload. */
+function frameDocCacheRecord(header: Record<string, unknown>, payload: Uint8Array): Uint8Array {
+  const headerBytes = new TextEncoder().encode(JSON.stringify(header));
+  const value = new Uint8Array(4 + headerBytes.length + payload.length);
+  new DataView(value.buffer).setUint32(0, headerBytes.length, false);
+  value.set(headerBytes, 4);
+  value.set(payload, 4 + headerBytes.length);
+  return value;
+}
 
 /**
  * How many quarantine records one document keeps in the audit log.
@@ -479,6 +541,8 @@ interface DeserializedCachedDoc {
   internal: InternalDoc;
   persistedChangeSeq: number;
   persistedHeads: string[];
+  /** The record chain as read (base + the deltas that applied), for the next delta flush. */
+  chain: L2DeltaChain | null;
 }
 
 /**
@@ -1096,6 +1160,17 @@ export class BaseMindooDB implements MindooDB {
    * the store, as on any L2 miss.
    */
   private l2RecordsTracked = true;
+
+  /**
+   * Per document, how many incremental L2 records follow its base record
+   * (see {@link DOC_CACHE_HEADER_VERSION} v3). Persisted in the metadata
+   * checkpoint; readers read exactly this many, so a delta written after the
+   * last checkpoint (crash) is ignored. Missing entry: no deltas.
+   */
+  private l2DeltaCounts = new Map<string, number>();
+
+  /** Writer state of the L2 record chain per document (not persisted). */
+  private l2Chains = new Map<string, L2DeltaChain>();
 
   /** L2 records fetched in one batch for a prefetch window (consumed by tryLoadFromL2). */
   private l2Prefetched = new Map<string, Uint8Array | null>();
@@ -2702,13 +2777,15 @@ export class BaseMindooDB implements MindooDB {
     // Skip the Automerge.save + L2 write when the exact same state was
     // already flushed (docs marked dirty by a load rather than a change).
     const flushKey = `${changeSeq}:${automergeHeads.join(",")}`;
-    if (this.lastFlushedDocState.get(docId) === flushKey) {
+    if (
+      this.lastFlushedDocState.get(docId) === flushKey &&
+      !this.l2Chains.get(docId)?.compactDue
+    ) {
       return;
     }
 
-    const amBinary = Automerge.save(internal.doc);
-
-    const header = JSON.stringify({
+    const key = `${prefix}/${docId}`;
+    const header = {
       version: DOC_CACHE_HEADER_VERSION,
       id: internal.id,
       createdAt: internal.createdAt,
@@ -2719,18 +2796,142 @@ export class BaseMindooDB implements MindooDB {
       witnessed: internal.witnessed ?? false,
       changeSeq,
       automergeHeads,
+    };
+
+    // Only the changes since the last flush, when the chain allows it.
+    const chain = this.l2Chains.get(docId);
+    const delta = chain ? this.l2DeltaFor(internal.doc, chain) : null;
+    if (chain && delta) {
+      const seq = chain.count + 1;
+      await store.put(
+        DOC_DELTA_CACHE_TYPE,
+        `${key}#${seq}`,
+        frameDocCacheRecord({ ...header, kind: "delta", gen: chain.gen, seq }, delta),
+      );
+      chain.count = seq;
+      chain.deltaBytes += delta.byteLength;
+      chain.heads = automergeHeads;
+      this.setL2DeltaCount(docId, seq);
+      this.rememberL2Record(docId, changeSeq, flushKey);
+      return;
+    }
+
+    // Full record: a new base (new `gen`), then the old deltas are dropped.
+    const amBinary = Automerge.save(internal.doc);
+    const gen = newL2Gen();
+    await store.put("doc", key, frameDocCacheRecord({ ...header, kind: "base", gen }, amBinary));
+    const staleDeltas = this.l2DeltaCounts.get(docId) ?? 0;
+    this.l2Chains.set(docId, {
+      gen,
+      heads: automergeHeads,
+      count: 0,
+      deltaBytes: 0,
+      baseBytes: amBinary.byteLength,
     });
-    const headerBytes = new TextEncoder().encode(header);
-
-    // Format: 4-byte header length (big-endian) + header JSON + Automerge binary
-    const value = new Uint8Array(4 + headerBytes.length + amBinary.length);
-    const view = new DataView(value.buffer);
-    view.setUint32(0, headerBytes.length, false);
-    value.set(headerBytes, 4);
-    value.set(amBinary, 4 + headerBytes.length);
-
-    await store.put("doc", `${prefix}/${docId}`, value);
+    this.setL2DeltaCount(docId, 0);
     this.rememberL2Record(docId, changeSeq, flushKey);
+    await this.deleteL2Deltas(store, key, staleDeltas);
+  }
+
+  /**
+   * The bytes to append to the L2 record chain of a document, or `null`
+   * when a full record is due: small document, long or large chain, or the
+   * document no longer contains the flushed heads (e.g. it was rebuilt).
+   */
+  private l2DeltaFor(
+    doc: AutomergeTypes.Doc<MindooDocPayload>,
+    chain: L2DeltaChain,
+  ): Uint8Array | null {
+    if (
+      typeof Automerge.saveSince !== "function" ||
+      typeof Automerge.hasHeads !== "function" ||
+      chain.compactDue ||
+      chain.baseBytes < L2_DELTA_MIN_BASE_BYTES ||
+      chain.count >= L2_DELTA_MAX_COUNT
+    ) {
+      return null;
+    }
+    try {
+      if (!Automerge.hasHeads(doc, chain.heads)) {
+        return null;
+      }
+      const delta = Automerge.saveSince(doc, chain.heads);
+      if (chain.deltaBytes + delta.byteLength > chain.baseBytes * L2_DELTA_MAX_BASE_RATIO) {
+        return null;
+      }
+      return delta;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Persisted delta count of a document's L2 record (0 = none). */
+  private setL2DeltaCount(docId: string, count: number): void {
+    const previous = this.l2DeltaCounts.get(docId) ?? 0;
+    if (previous === count) {
+      return;
+    }
+    if (count > 0) {
+      this.l2DeltaCounts.set(docId, count);
+    } else {
+      this.l2DeltaCounts.delete(docId);
+    }
+    this.cacheMetaDirty = true;
+    this.cacheManager?.markDirty();
+  }
+
+  /** Best effort: drop deltas `1..count` of the record at `key`. */
+  private async deleteL2Deltas(
+    store: LocalCacheStore,
+    key: string,
+    count: number,
+  ): Promise<void> {
+    for (let seq = 1; seq <= count; seq++) {
+      try {
+        await store.delete(DOC_DELTA_CACHE_TYPE, `${key}#${seq}`);
+      } catch (e) {
+        this.logger.warn(`Failed to delete L2 delta ${key}#${seq}: ${e}`);
+      }
+    }
+  }
+
+  /** Delete the L2 record of `docId` and its deltas; callers then {@link forgetL2Record}. */
+  private async deleteL2Record(store: LocalCacheStore, docId: string): Promise<void> {
+    const key = `${this.getCachePrefix()}/${docId}`;
+    const deltas = this.l2DeltaCounts.get(docId) ?? 0;
+    await store.delete("doc", key);
+    await this.deleteL2Deltas(store, key, deltas);
+  }
+
+  /** The persisted deltas of the given documents' records, aligned with `docIds`. */
+  private async readL2Deltas(
+    store: LocalCacheStore,
+    docIds: string[],
+  ): Promise<Array<Array<Uint8Array | null>>> {
+    const prefix = this.getCachePrefix();
+    const keys: string[] = [];
+    for (const docId of docIds) {
+      const count = this.l2DeltaCounts.get(docId) ?? 0;
+      for (let seq = 1; seq <= count; seq++) keys.push(`${prefix}/${docId}#${seq}`);
+    }
+    if (keys.length === 0) {
+      return docIds.map(() => []);
+    }
+    let values: Array<Uint8Array | null>;
+    try {
+      values = await store.getMany(DOC_DELTA_CACHE_TYPE, keys);
+    } catch (e) {
+      // Without its deltas the base is an older, still consistent state.
+      this.logger.warn(`Reading L2 deltas failed; using base records only: ${e}`);
+      return docIds.map(() => []);
+    }
+    let offset = 0;
+    return docIds.map((docId) => {
+      const count = this.l2DeltaCounts.get(docId) ?? 0;
+      const slice = values.slice(offset, offset + count);
+      offset += count;
+      return slice;
+    });
   }
 
   /**
@@ -2755,6 +2956,8 @@ export class BaseMindooDB implements MindooDB {
   /** Forget everything known about the L2 record of `docId`. */
   private forgetL2Record(docId: string): void {
     this.lastFlushedDocState.delete(docId);
+    this.l2Chains.delete(docId);
+    this.setL2DeltaCount(docId, 0);
     if (this.l2RecordChangeSeqs.delete(docId)) {
       this.cacheMetaDirty = true;
       this.cacheManager?.markDirty();
@@ -2806,6 +3009,10 @@ export class BaseMindooDB implements MindooDB {
     // The map above is complete only when it was complete on restore.
     if (this.l2RecordsTracked) {
       checkpoint.l2Tracked = true;
+    }
+    // Additive field: older readers ignore it and read v3 records not at all.
+    if (this.l2DeltaCounts.size > 0) {
+      checkpoint.l2DeltaCounts = Object.fromEntries(this.l2DeltaCounts);
     }
 
     // Persist the KeyBag fingerprint observed at the last reconciliation
@@ -2894,6 +3101,17 @@ export class BaseMindooDB implements MindooDB {
         )) {
           if (typeof changeSeq === "number") {
             this.l2RecordChangeSeqs.set(docId, changeSeq);
+          }
+        }
+      }
+      this.l2DeltaCounts.clear();
+      this.l2Chains.clear();
+      if (checkpoint.l2DeltaCounts && typeof checkpoint.l2DeltaCounts === "object") {
+        for (const [docId, count] of Object.entries(
+          checkpoint.l2DeltaCounts as Record<string, unknown>,
+        )) {
+          if (typeof count === "number" && Number.isInteger(count) && count > 0) {
+            this.l2DeltaCounts.set(docId, Math.min(count, L2_DELTA_MAX_COUNT));
           }
         }
       }
@@ -3076,6 +3294,16 @@ export class BaseMindooDB implements MindooDB {
           }
         }
       }
+      if (this.l2DeltaCounts.size > 0) {
+        const ownedDocIds = new Set(
+          allOwnedKeys.map((key) => key.slice(docPrefix.length)),
+        );
+        for (const docId of Array.from(this.l2DeltaCounts.keys())) {
+          if (!ownedDocIds.has(docId)) {
+            this.setL2DeltaCount(docId, 0);
+          }
+        }
+      }
 
       if (this.restoreToL2) {
         // L2-only restore: leave L1 empty; let lazy reads via
@@ -3113,6 +3341,10 @@ export class BaseMindooDB implements MindooDB {
           offset + this.cacheRestoreBatchSize,
         );
         const batchValues = await store.getMany("doc", batch);
+        const batchDeltas = await this.readL2Deltas(
+          store,
+          batch.map((key) => key.slice(docPrefix.length)),
+        );
 
         for (let i = 0; i < batch.length; i++) {
           if (restoredDocs >= this.cacheRestoreLimit) {
@@ -3122,7 +3354,7 @@ export class BaseMindooDB implements MindooDB {
           if (!docBytes) continue;
 
           try {
-            const deserialized = this.deserializeDoc(docBytes);
+            const deserialized = this.deserializeDoc(docBytes, batchDeltas[i]);
             if (deserialized === null) {
               skippedLegacyDocs++;
               continue;
@@ -3139,11 +3371,12 @@ export class BaseMindooDB implements MindooDB {
             );
             if (!canRead) {
               const docId = batch[i].slice(docPrefix.length);
-              await store.delete("doc", batch[i]);
+              await this.deleteL2Record(store, docId);
               this.docCache.delete(docId);
               this.forgetL2Record(docId);
               continue;
             }
+            this.adoptL2Chain(deserialized);
             // Legacy checkpoints lack the per-doc L2 state; the header
             // just read provides it for free.
             if (!this.l2RecordChangeSeqs.has(deserialized.internal.id)) {
@@ -3205,17 +3438,98 @@ export class BaseMindooDB implements MindooDB {
     };
   }
 
-  private deserializeDoc(value: Uint8Array): DeserializedCachedDoc | null {
-    const { header, amBinary } = this.parseDocCacheRecord(value);
+  private deserializeDoc(
+    value: Uint8Array,
+    deltas: Array<Uint8Array | null> = [],
+  ): DeserializedCachedDoc | null {
+    const { header: baseHeader, amBinary } = this.parseDocCacheRecord(value);
 
-    if (header.version !== DOC_CACHE_HEADER_VERSION) {
+    if (!READABLE_DOC_CACHE_HEADER_VERSIONS.has(baseHeader.version)) {
       // v1 records (no `version`) and unknown future versions: skip
       // gracefully so they get re-flushed with the current header on
       // the next dirty cycle.
       return null;
     }
 
-    const doc = Automerge.load<MindooDocPayload>(amBinary);
+    // Deltas of this base, in order; the first missing, foreign or
+    // unreadable one ends the chain (a crash may have cut it short).
+    let header = baseHeader;
+    const gen = typeof baseHeader.gen === "string" ? baseHeader.gen : null;
+    const parsed: Array<{ header: Record<string, any>; amBinary: Uint8Array }> = [];
+    if (gen) {
+      for (const bytes of deltas) {
+        if (!bytes) break;
+        let delta: { header: Record<string, any>; amBinary: Uint8Array };
+        try {
+          delta = this.parseDocCacheRecord(bytes);
+        } catch {
+          break;
+        }
+        if (
+          delta.header.kind !== "delta" ||
+          delta.header.gen !== gen ||
+          delta.header.seq !== parsed.length + 1 ||
+          !READABLE_DOC_CACHE_HEADER_VERSIONS.has(delta.header.version)
+        ) {
+          break;
+        }
+        parsed.push(delta);
+      }
+    }
+
+    // Base and deltas in one Automerge.load (a saved document followed by
+    // change chunks): faster than loadIncremental, which on large texts
+    // costs about as much again as the load itself. If that fails, load the
+    // base and apply the deltas one by one, keeping the last state that
+    // loaded.
+    let doc: AutomergeTypes.Doc<MindooDocPayload> | null = null;
+    let applied = 0;
+    if (parsed.length > 0) {
+      try {
+        const joined = new Uint8Array(
+          amBinary.byteLength + parsed.reduce((n, d) => n + d.amBinary.byteLength, 0),
+        );
+        joined.set(amBinary, 0);
+        let offset = amBinary.byteLength;
+        for (const d of parsed) {
+          joined.set(d.amBinary, offset);
+          offset += d.amBinary.byteLength;
+        }
+        doc = Automerge.load<MindooDocPayload>(joined);
+        applied = parsed.length;
+      } catch {
+        doc = null;
+      }
+    }
+    if (!doc) {
+      doc = Automerge.load<MindooDocPayload>(amBinary);
+      if (applied === 0) {
+        for (const d of parsed) {
+          try {
+            if (d.amBinary.byteLength > 0) {
+              doc = Automerge.loadIncremental(doc, d.amBinary);
+            }
+            applied++;
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+    let deltaBytes = 0;
+    for (let i = 0; i < applied; i++) deltaBytes += parsed[i].amBinary.byteLength;
+    if (applied > 0) {
+      header = parsed[applied - 1].header;
+      // The heads the last delta records must be what loaded.
+      const heads = Automerge.getHeads(doc);
+      if (
+        !Array.isArray(header.automergeHeads) ||
+        header.automergeHeads.length !== heads.length ||
+        !header.automergeHeads.every((h: string) => heads.includes(h))
+      ) {
+        throw new Error("L2 delta chain does not reach the heads it records");
+      }
+    }
 
     const internal: InternalDoc = {
       id: header.id,
@@ -3239,7 +3553,37 @@ export class BaseMindooDB implements MindooDB {
       persistedHeads: Array.isArray(header.automergeHeads)
         ? header.automergeHeads
         : [],
+      chain: gen
+        ? {
+            gen,
+            heads: Automerge.getHeads(doc),
+            count: applied,
+            deltaBytes,
+            baseBytes: amBinary.byteLength,
+            compactDue: applied > 0,
+          }
+        : null,
     };
+  }
+
+  /**
+   * Continue the L2 record chain just read: the next flush appends to it
+   * (deltas past the ones that applied are overwritten, not read), or, when
+   * it had deltas, compacts it into a full record.
+   */
+  private adoptL2Chain(deserialized: DeserializedCachedDoc): void {
+    const docId = deserialized.internal.id;
+    if (deserialized.chain) {
+      this.l2Chains.set(docId, deserialized.chain);
+      this.setL2DeltaCount(docId, deserialized.chain.count);
+      if (deserialized.chain.compactDue) {
+        // Rewrite in full on the next flush (see L2DeltaChain.compactDue).
+        this.markDocDirty(docId);
+      }
+    } else {
+      this.l2Chains.delete(docId);
+      this.setL2DeltaCount(docId, 0);
+    }
   }
 
   /**
@@ -4202,6 +4546,7 @@ export class BaseMindooDB implements MindooDB {
    *    path that triggered the purge.
    */
   private async purgeMaterializedDocument(docId: string): Promise<void> {
+    const l2Deltas = this.l2DeltaCounts.get(docId) ?? 0;
     this.docCache.delete(docId);
     this.dirtyDocIds.delete(docId);
     this.forgetL2Record(docId);
@@ -4215,7 +4560,9 @@ export class BaseMindooDB implements MindooDB {
     const store = this.cacheManager?.getStore();
     if (store) {
       try {
-        await store.delete("doc", `${this.getCachePrefix()}/${docId}`);
+        const key = `${this.getCachePrefix()}/${docId}`;
+        await store.delete("doc", key);
+        await this.deleteL2Deltas(store, key, l2Deltas);
       } catch (error) {
         // Best-effort: failure to evict the L2 record only means a stale
         // cached doc may linger on disk; the index entry below still
@@ -4788,6 +5135,8 @@ export class BaseMindooDB implements MindooDB {
     this.docCache.clear();
     this.lastFlushedDocState.clear();
     this.l2RecordChangeSeqs.clear();
+    this.l2Chains.clear();
+    this.l2DeltaCounts.clear();
     this.automergeHashToEntryId.clear();
     this.clearScannedEntryMetadata();
     this.processedEntryIds = [];
@@ -15780,13 +16129,14 @@ export class BaseMindooDB implements MindooDB {
 
     let deserialized: DeserializedCachedDoc | null;
     try {
-      deserialized = this.deserializeDoc(bytes);
+      const [deltas] = await this.readL2Deltas(store, [docId]);
+      deserialized = this.deserializeDoc(bytes, deltas);
     } catch (e) {
       this.logger.warn(
         `L2 deserialize failed for ${docId}, evicting stale record: ${e}`,
       );
       try {
-        await store.delete("doc", key);
+        await this.deleteL2Record(store, docId);
         this.forgetL2Record(docId);
       } catch (deleteError) {
         this.logger.warn(
@@ -15796,7 +16146,7 @@ export class BaseMindooDB implements MindooDB {
       return null;
     }
     if (deserialized === null) {
-      // Legacy v1 record - fall through; the full path will rewrite a v2 record.
+      // Legacy v1 record - fall through; the full path will rewrite a v3 record.
       return null;
     }
 
@@ -15816,7 +16166,7 @@ export class BaseMindooDB implements MindooDB {
       // ahead of the index (very rare race during initial restore) or the
       // L2 record is orphaned. Drop and fall through.
       try {
-        await store.delete("doc", key);
+        await this.deleteL2Record(store, docId);
         this.forgetL2Record(docId);
       } catch (deleteError) {
         this.logger.warn(
@@ -15827,6 +16177,8 @@ export class BaseMindooDB implements MindooDB {
     }
 
     const currentChangeSeq = this.index[indexEntryIdx].changeSeq;
+    // Later flushes of this document append to the record chain just read.
+    this.adoptL2Chain(deserialized);
 
     // Fresh hit: index agrees with the persisted state.
     if (persistedChangeSeq === currentChangeSeq) {
@@ -16246,7 +16598,9 @@ export class BaseMindooDB implements MindooDB {
       }
       const { header } = this.parseDocCacheRecord(bytes);
       if (
-        header.version !== DOC_CACHE_HEADER_VERSION ||
+        !READABLE_DOC_CACHE_HEADER_VERSIONS.has(header.version) ||
+        // With deltas the base header is older than the record.
+        (this.l2DeltaCounts.get(docId) ?? 0) > 0 ||
         header.changeSeq !== currentChangeSeq ||
         !Array.isArray(header.automergeHeads)
       ) {
