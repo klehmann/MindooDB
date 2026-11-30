@@ -279,6 +279,35 @@ describe("BaseMindooDB incremental L2 flushes", () => {
     expect(Automerge.getHeads(internalDoc(db2, docId))).toEqual(heads);
   }, 60000);
 
+  it("drops deltas the checkpoint does not list (older MindooDB wrote the checkpoint)", async () => {
+    const db = await tenant.openDB("unlisted");
+    const docId = await createBigDoc(db);
+    await cm().flush();
+    for (let i = 1; i <= 3; i++) {
+      await edit(db, docId, i);
+      await cm().flush();
+    }
+    const baseKey = (await keys("doc")).find((k) => k.endsWith(`/${docId}`))!;
+    expect((await keys("docdelta")).filter((k) => k.startsWith(`${baseKey}#`))).toHaveLength(3);
+    const heads = Automerge.getHeads(internalDoc(db, docId));
+
+    // A version without deltas rewrote the checkpoint: no l2DeltaCounts.
+    const store = cm().getStore();
+    const metaKey = (await store.list("db-meta")).find((k) => k.endsWith("unlisted"))!;
+    const checkpoint = JSON.parse(new TextDecoder().decode((await store.get("db-meta", metaKey))!));
+    expect(checkpoint.l2DeltaCounts[docId]).toBe(3);
+    delete checkpoint.l2DeltaCounts;
+    await store.put("db-meta", metaKey, new TextEncoder().encode(JSON.stringify(checkpoint)));
+
+    restart();
+    const db2 = await tenant.openDB("unlisted");
+    expect((await keys("docdelta")).filter((k) => k.startsWith(`${baseKey}#`))).toHaveLength(0);
+    (db2 as any).docCache.delete(docId);
+    const reloaded = await db2.getDocument(docId);
+    expect(reloaded.getData().counter).toBe(3);
+    expect(Automerge.getHeads(internalDoc(db2, docId))).toEqual(heads);
+  }, 60000);
+
   it("keeps writing small documents in full", async () => {
     const db = await tenant.openDB("small");
     const doc = await db.createDocument();

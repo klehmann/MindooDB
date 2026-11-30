@@ -2895,6 +2895,42 @@ export class BaseMindooDB implements MindooDB {
     }
   }
 
+  /**
+   * Delete delta records the checkpoint does not list: left behind when a
+   * crash hit between a full write and the deletion of the old deltas, when
+   * the checkpoint was lost, or by a MindooDB version without deltas (which
+   * rewrote the base and dropped `l2DeltaCounts`). Readers ignore them
+   * anyway; this only frees the space. Best effort.
+   */
+  private async dropUnlistedL2Deltas(
+    store: LocalCacheStore,
+    docPrefix: string,
+    baseKeys: string[],
+  ): Promise<void> {
+    try {
+      const deltaKeys = (await store.list(DOC_DELTA_CACHE_TYPE)).filter((key) =>
+        key.startsWith(docPrefix),
+      );
+      if (deltaKeys.length === 0) {
+        return;
+      }
+      const bases = new Set(baseKeys.map((key) => key.slice(docPrefix.length)));
+      for (const key of deltaKeys) {
+        const rest = key.slice(docPrefix.length);
+        const hash = rest.lastIndexOf("#");
+        const docId = hash > 0 ? rest.slice(0, hash) : rest;
+        const seq = hash > 0 ? Number(rest.slice(hash + 1)) : NaN;
+        const listed = bases.has(docId) && Number.isInteger(seq) && seq >= 1 &&
+          seq <= (this.l2DeltaCounts.get(docId) ?? 0);
+        if (!listed) {
+          await store.delete(DOC_DELTA_CACHE_TYPE, key);
+        }
+      }
+    } catch (e) {
+      this.logger.warn(`Cleaning up unlisted L2 deltas failed: ${e}`);
+    }
+  }
+
   /** Delete the L2 record of `docId` and its deltas; callers then {@link forgetL2Record}. */
   private async deleteL2Record(store: LocalCacheStore, docId: string): Promise<void> {
     const key = `${this.getCachePrefix()}/${docId}`;
@@ -3304,6 +3340,7 @@ export class BaseMindooDB implements MindooDB {
           }
         }
       }
+      await this.dropUnlistedL2Deltas(store, docPrefix, allOwnedKeys);
 
       if (this.restoreToL2) {
         // L2-only restore: leave L1 empty; let lazy reads via
