@@ -414,6 +414,26 @@ describe("delegation of personal databases on a real server (HTTP)", () => {
     await expect(remote.findNewEntries([])).rejects.toThrow(DENIED);
   });
 
+  test('mailDelegation "rules": only delegates a doc_read allow rule matches', async () => {
+    const t = await setup({ acl: false });
+    const karstenGrant = await grantOf(t, t.karstenUser.username);
+    await publish(t, [{ grant: karstenGrant, rights: { mmail_: "read" } }]);
+    // "rules" needs the access-control master switch on: with it off, no rule matches.
+    await t.directory.setDefaultAccessPolicy!({ disableAllAccessChecksAndPolicies: false, mailDelegation: "rules" }, t.adminKey, PASSWORD);
+    await t.pushDirectory();
+    const remote = await t.karsten.connectToServer(baseUrl, t.janeMail, StoreKind.docs);
+    await expect(remote.findNewEntries([])).rejects.toThrow(DENIED);
+
+    // A doc_read allow rule for the mailboxes that names Karsten lets the record count again.
+    await t.directory.createAccessRule!(
+      { ruleId: "delegates_read_mail", type: "doc_read", dbid: "mmail_*", action: "allow", usernames: [t.karstenUser.username] },
+      t.adminKey,
+      PASSWORD,
+    );
+    await t.pushDirectory();
+    await expect(remote.findNewEntries([])).resolves.toBeDefined();
+  });
+
   test("calendar (mcal_) takes invitation requests, contacts (mcon_) no deposits", async () => {
     const t = await setup({ acl: false, gatewayDepositPrefixes: ["mmail_", "mcal_", "mcon_"] });
     const janeGrant = await grantOf(t, t.janeUser.username);
