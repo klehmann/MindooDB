@@ -305,6 +305,65 @@ describe("delegation of personal databases on a real server (HTTP)", () => {
     await expect(remote.findNewEntries([])).rejects.toThrow(DENIED);
   });
 
+  test("edit delegates cannot change account groups or deposit keys; the owner can", async () => {
+    const t = await setup({ acl: false });
+    const karstenGrant = await grantOf(t, t.karstenUser.username);
+    const janeDb = await openDb(t.jane, t.janeMail);
+    // An account group of Jane's mailbox with Karsten as member, and its deposit key.
+    const group = await janeDb.createDocument({
+      id: "mgrp_0123456789abcdef0123456789abcdef",
+      assumeUniqueId: true,
+      recipients: [t.karstenUser.username],
+      initialValues: { form: "mailboxgroup", kind: "mail", accountId: "mindoomail" },
+    });
+    const key = await janeDb.createDepositKey!(group.getId());
+    const old = await janeDb.createDocument({ id: "mgrp_old", assumeUniqueId: true, recipients: [], initialValues: { form: "mailboxgroup" } });
+    await janeDb.deleteDocument(old.getId());
+    expect(rejectedOf(await push(t.jane, t.janeMail))).toEqual([]);
+    await publish(t, [{ grant: karstenGrant, rights: { mmail_: "edit" } }]);
+
+    const karstenDb = await pull(t.karsten, t.janeMail);
+    const seen = await karstenDb.getDocument(group.getId());
+    // Rewrite the group (strangers, rights), plant a deposit key, a new group, delete the key.
+    await karstenDb.changeDoc(seen, (d) => {
+      d.getData().rights = { [t.karstenUser.username.toLowerCase()]: "edit", "cn=stranger": "edit" };
+    });
+    await karstenDb.createDepositKey!(group.getId());
+    await karstenDb.createDocument({ id: "cgrp_planted", assumeUniqueId: true, recipients: [], initialValues: { form: "mailboxgroup" } });
+    await karstenDb.deleteDocument(key.docId);
+    // ...and a normal document, which goes through.
+    const memo = await karstenDb.createDocument({ recipients: [t.janeUser.username], initialValues: { subject: "by the delegate" } });
+    const refused = rejectedOf(await push(t.karsten, t.janeMail));
+    expect(refused).toHaveLength(4);
+    expect(refused.every((reason) => /may not write mgrp_, cgrp_, kgrp_, dkey_ documents/.test(reason))).toBe(true);
+
+    // Purging a deleted group is the owner's as well.
+    // (Sealed to Jane alone: Karsten writes the request by hand.)
+    await karstenDb.createDocument({
+      idPrefix: "purgereq",
+      decryptionKeyId: "$publicinfos",
+      initialValues: { form: "purgerequest", docIds: [old.getId()], requestedAt: Date.now() },
+    });
+    const purgeRefused = rejectedOf(await push(t.karsten, t.janeMail));
+    expect(purgeRefused.some((reason) => /a delegate cannot purge mgrp_old/.test(reason))).toBe(true);
+
+    // Jane's replica: the group, its members and the one deposit key are as she left them.
+    const janeView = await pull(t.jane, t.janeMail);
+    const groupView = await janeView.getDocument(group.getId());
+    expect(groupView.getData().rights).toBeUndefined();
+    expect((await janeView.getDocument(memo.getId())).getData().subject).toBe("by the delegate");
+    expect((await janeView.listDepositKeys!(group.getId())).map((k) => k.docId)).toEqual([key.docId]);
+    expect(await janeView.getAllDocumentIds()).not.toContain("cgrp_planted");
+
+    // The owner changes her groups as before.
+    await janeView.changeDoc(groupView, (d) => {
+      d.getData().rights = { [t.karstenUser.username.toLowerCase()]: "edit" };
+    });
+    await janeView.createDepositKey!(group.getId());
+    await janeView.requestPurgeOfDeletedDocuments([old.getId()]);
+    expect(rejectedOf(await push(t.jane, t.janeMail))).toEqual([]);
+  });
+
   test("a record that someone else publishes for Jane counts for nothing", async () => {
     const t = await setup({ acl: false });
     const janeGrant = await grantOf(t, t.janeUser.username);

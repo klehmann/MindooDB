@@ -20,6 +20,8 @@
  * nobody can block a person by taking "their" id first.
  */
 
+import { DEPOSIT_KEY_DOC_PREFIX } from "./userkeys/depositKeys";
+
 /** Id prefix of delegation records in `userdirectory`. */
 export const PERSONAL_SHARES_DOC_ID_PREFIX = "pbox_";
 
@@ -45,6 +47,17 @@ export const DELEGABLE_PERSONAL_DATABASES: Readonly<Record<string, readonly Pers
 
 /** Document ids a delegate with `"send"` may create in an outbox. */
 export const SEND_ON_BEHALF_DOC_ID_PREFIXES: readonly string[] = ["mout_"];
+
+/**
+ * Document ids a delegate with `"edit"` may not write (create, change, delete
+ * or purge) in the owner's mailbox, calendar or contacts: the account group
+ * documents (`mgrp_` in `mmail_`, `cgrp_` in `mcal_`, `kgrp_` in `mcon_`),
+ * whose recipients decide who can decrypt, and the deposit keys (`dkey_`,
+ * userkeys/depositKeys.ts) sealed to them. Only the owner changes who reads
+ * their data; a delegate who could would be able to lock the owner or other
+ * delegates out (key rotation) or let strangers in.
+ */
+export const DELEGATE_PROTECTED_DOC_ID_PREFIXES: readonly string[] = ["mgrp_", "cgrp_", "kgrp_", DEPOSIT_KEY_DOC_PREFIX];
 
 export interface PersonalShareDelegate {
   /** Grant (`grantaccess` document id) of the delegate. */

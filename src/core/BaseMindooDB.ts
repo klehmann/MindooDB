@@ -17044,10 +17044,19 @@ export class BaseMindooDB implements MindooDB {
     const stale: string[] = [];
     const activeSpecs: RecipientSpec[] = [];
     const activeLabels: string[] = [];
+    // A member removed and added again keeps the removed entry with the same key:
+    // that key is wrapped for the active entry, not stale.
+    const activeFingerprints = new Set(
+      Object.values(map)
+        .filter((entry) => !entry.removedAt && entry.keyFingerprint)
+        .map((entry) => entry.keyFingerprint as string),
+    );
     for (const [id, entry] of Object.entries(map)) {
       const label = entry.label ?? id;
       if (entry.removedAt) {
-        if (entry.keyFingerprint && wrapped.has(entry.keyFingerprint)) stale.push(label);
+        if (entry.keyFingerprint && wrapped.has(entry.keyFingerprint) && !activeFingerprints.has(entry.keyFingerprint)) {
+          stale.push(label);
+        }
         continue;
       }
       if (entry.keyFingerprint && wrapped.has(entry.keyFingerprint)) continue;

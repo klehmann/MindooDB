@@ -1467,7 +1467,8 @@ const record = await directory.getPersonalShares(janeGrantDocId);
 ```
 
 - **Rights.** In `mmail_`, `mcal_` and `mcon_`: `"read"` (pull, every push
-  refused) or `"edit"` (pull and push, including purge requests). In
+  refused) or `"edit"` (pull and push, including purge requests, except
+  group documents and deposit keys, see below). In
   `mmailout_`: `"send"` (pull, and create only `mout_` documents: sending
   jobs the mail gateway sends on the owner's behalf; nothing else). Other
   personal databases cannot be delegated.
@@ -1481,15 +1482,28 @@ const record = await directory.getPersonalShares(janeGrantDocId);
   of the mailbox's group documents syncs ciphertext. Clients change both
   together: add to the group and list in the record, or rotate the group and
   remove from the record.
+- **Only the owner changes the groups.** An `"edit"` delegate may push
+  anything in `mmail_`, `mcal_` and `mcon_` except the documents that decide
+  who can decrypt: the account group documents (`mgrp_…`, `cgrp_…`,
+  `kgrp_…`) and the deposit keys (`dkey_…`, userkeys.md §6.8). The server
+  refuses creates, changes and deletes of those ids from a delegate, and
+  purge requests that name them (`DELEGATE_PROTECTED_DOC_ID_PREFIXES`).
+  Otherwise a delegate could remove the owner or another delegate from a
+  group (the key rotation locks them out of new content), add strangers, or
+  plant a deposit key. The owner's devices and the tenant admin are not
+  affected. Team databases (below) are different: there every member keeps
+  the key document in step with the directory group.
 - **Revocation.** Takes effect on the server with the next record: the delegate
-  is refused on the next sync call. What they already synced they keep, as
-  everywhere (§13). Because they are refused, their device never receives the
+  is refused on the next sync call. Because they are refused, their device never receives the
   group key rotation that would hide the owner's documents. MindooDB therefore
   removes the replica itself when a pull of someone else's personal database
   is refused and its own `userdirectory` shows that the record no longer lists
   the user (`canReadDatabase` is false): every document's entries, attachments
   and caches (`db.dropReplicaIfAccessRevoked()`, also callable directly). A
-  device that stays offline shows the old copy until its next sync attempt.
+  device that stays offline shows the old copy until its next sync attempt;
+  a modified client can skip the removal, and what was copied out (export,
+  screenshot, forwarded mail) stays where it went (§13: ciphertext already
+  held cannot be taken back cryptographically).
 - **Policy.** The tenant default policy's `mailDelegation`: `"members"`
   (default), `"rules"` (only to members matched by a `doc_read` allow rule
   for the database) or `"off"` (records ignored). Open core, like the rest of
