@@ -530,6 +530,7 @@ class CompositeMindooDirectory implements Pick<
     mode: "read" | "deposit" | "none";
     readOnly?: boolean;
     writeDocIdPrefixes?: string[];
+    denyWriteDocIdPrefixes?: string[];
     maxRecipients?: number;
     docIdPrefixes?: string[];
     internalMail?: { maxBytesPerMail: number; maxMailsPerHour: number };
@@ -2131,7 +2132,7 @@ export class TenantManager {
   ): ServerPurgeRequestValidator | undefined {
     const mindooTenant = tenant.mindooTenant;
     const dir = directory as unknown as {
-      evaluateDbAccessModeForSigningKey?: (input: { dbid: string; signingKey: string }) => Promise<{ mode: string; readOnly?: boolean; writeDocIdPrefixes?: string[] }>;
+      evaluateDbAccessModeForSigningKey?: (input: { dbid: string; signingKey: string }) => Promise<{ mode: string; readOnly?: boolean; writeDocIdPrefixes?: string[]; denyWriteDocIdPrefixes?: string[] }>;
     };
     return async (entry, batch) => {
       if (entry.entryType !== "doc_create") {
@@ -2158,6 +2159,9 @@ export class TenantManager {
       if (!docIds) return "not a readable purge request";
       for (const docId of docIds) {
         if (isPurgeRequestDocId(docId)) return "purge requests cannot be purged";
+        if (access.denyWriteDocIdPrefixes?.some((prefix) => docId.startsWith(prefix))) {
+          return `a delegate cannot purge ${docId}: only the owner changes group documents and deposit keys`;
+        }
         const history = [
           ...(await localStore.findNewEntriesForDoc([], docId)),
           ...batch.filter((e) => e.docId === docId),

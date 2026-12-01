@@ -203,4 +203,20 @@ describe("group key documents: concurrent rotation", () => {
     expect(await textOf(eveDb, a.getId())).toBe("branch a");
     expect(await textOf(eveDb, b.getId())).toBe("branch b");
   });
+  it("a member removed and added again is not reported as stale", async () => {
+    const dbId = "team-readd";
+    const aliceDb = await alice.tenant.openDB(dbId);
+    const group = await aliceDb.createDocument({ recipients: [bob.username], initialValues: { name: "Mailbox" } });
+    await aliceDb.removeRecipients!(await aliceDb.getDocument(group.getId()), [bob.username]);
+    await aliceDb.addRecipients!(await aliceDb.getDocument(group.getId()), [bob.username], { history: "all" } as never);
+    // Same User-Key: the removed entry's key is wrapped for the re-added one.
+    // (An add leaves a second bundle in the epoch, which counts as a fork until repaired.)
+    const need = await aliceDb.recipientsNeedRepair!(await aliceDb.getDocument(group.getId()));
+    expect(need?.stale ?? []).toEqual([]);
+    await aliceDb.repairRecipients!(await aliceDb.getDocument(group.getId()));
+    expect(await aliceDb.recipientsNeedRepair!(await aliceDb.getDocument(group.getId()))).toBeNull();
+    const after = await aliceDb.createDocument({ groupKeyDocId: group.getId(), initialValues: { text: "back" } });
+    await syncAll(fixture, dbId);
+    expect(await textOf(await bob.tenant.openDB(dbId), after.getId())).toBe("back");
+  });
 });

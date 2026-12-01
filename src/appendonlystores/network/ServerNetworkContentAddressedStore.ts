@@ -109,6 +109,8 @@ export type ServerDbAccessModeEvaluator = (
   readOnly?: boolean;
   /** With `"read"`: pushes only for documents whose id starts with one of these (send on behalf, §6.11). */
   writeDocIdPrefixes?: string[];
+  /** With `"read"`: no pushes for documents whose id starts with one of these (edit delegates, §6.11). */
+  denyWriteDocIdPrefixes?: string[];
   maxRecipients?: number;
   docIdPrefixes?: string[];
   internalMail?: { maxBytesPerMail: number; maxMailsPerHour: number };
@@ -223,6 +225,8 @@ type ResolvedTokenPayload = NetworkAuthTokenPayload & {
   readOnly?: boolean;
   /** Set for a principal that may write only documents with these id prefixes (send on behalf, §6.11). */
   writeDocIdPrefixes?: string[];
+  /** Set for a principal that may not write documents with these id prefixes (edit delegates, §6.11). */
+  denyWriteDocIdPrefixes?: string[];
 };
 
 /** Optional access-control wiring for the server store (docs/accesscontrol.md §5–§7). */
@@ -1487,6 +1491,21 @@ export class ServerNetworkContentAddressedStore {
         continue;
       }
 
+      // Edit delegates (§6.11, "Delegation"): not the documents that decide who
+      // can decrypt (account group documents, deposit keys).
+      if (
+        tokenPayload.denyWriteDocIdPrefixes?.length &&
+        tokenPayload.denyWriteDocIdPrefixes.some((prefix) => entry.docId.startsWith(prefix))
+      ) {
+        this.rejectEntry(
+          rejected,
+          entry.id,
+          `Entry ${entry.id}: this user may not write ${tokenPayload.denyWriteDocIdPrefixes.join(", ")} documents in database "${this.witnessDbid ?? this.localStore.getId()}"`,
+          "policy",
+        );
+        continue;
+      }
+
       // Purge requests in personal databases (§6.11): only by someone who may
       // read the database, only for documents that are already deleted.
       // Independent of the ACL master switch, like the builtin invariants.
@@ -2170,8 +2189,12 @@ export class ServerNetworkContentAddressedStore {
       if (access.readOnly) {
         return { ...payload, readOnly: true };
       }
-      if (access.writeDocIdPrefixes?.length) {
-        return { ...payload, writeDocIdPrefixes: access.writeDocIdPrefixes };
+      if (access.writeDocIdPrefixes?.length || access.denyWriteDocIdPrefixes?.length) {
+        return {
+          ...payload,
+          ...(access.writeDocIdPrefixes?.length ? { writeDocIdPrefixes: access.writeDocIdPrefixes } : {}),
+          ...(access.denyWriteDocIdPrefixes?.length ? { denyWriteDocIdPrefixes: access.denyWriteDocIdPrefixes } : {}),
+        };
       }
     } else if (this.dbAccessEvaluator) {
       const dbid = this.witnessDbid ?? this.localStore.getId();

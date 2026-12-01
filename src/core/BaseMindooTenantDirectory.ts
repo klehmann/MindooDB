@@ -23,6 +23,7 @@ import { entryTrustedTime } from "./storeEntryTime";
 import {
   PERSONAL_SHARES_DOC_ID_PREFIX,
   SEND_ON_BEHALF_DOC_ID_PREFIXES,
+  DELEGATE_PROTECTED_DOC_ID_PREFIXES,
   delegatedRight,
   newestPersonalShares,
   parsePersonalShares,
@@ -2626,7 +2627,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   async evaluateDbAccessModeForSigningKey(input: {
     dbid: string;
     signingKey: string;
-  }): Promise<{ mode: "read" | "deposit" | "none"; readOnly?: boolean; writeDocIdPrefixes?: string[]; maxRecipients?: number; docIdPrefixes?: string[]; internalMail?: Required<InternalMailLimits>; reason?: string }> {
+  }): Promise<{ mode: "read" | "deposit" | "none"; readOnly?: boolean; writeDocIdPrefixes?: string[]; denyWriteDocIdPrefixes?: string[]; maxRecipients?: number; docIdPrefixes?: string[]; internalMail?: Required<InternalMailLimits>; reason?: string }> {
     // Join requests (docs/invitations.md): tenant admins only, whatever a
     // policy says. The server writes there with its own key, not via sync.
     if (input.dbid === JOIN_REQUESTS_DB_ID) {
@@ -2692,7 +2693,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   async evaluatePersonalDatabaseAccess(input: {
     dbid: string;
     signingKey: string;
-  }): Promise<{ mode: "read" | "deposit" | "none"; readOnly?: boolean; writeDocIdPrefixes?: string[]; maxRecipients?: number; docIdPrefixes?: string[]; internalMail?: Required<InternalMailLimits>; reason: string } | null> {
+  }): Promise<{ mode: "read" | "deposit" | "none"; readOnly?: boolean; writeDocIdPrefixes?: string[]; denyWriteDocIdPrefixes?: string[]; maxRecipients?: number; docIdPrefixes?: string[]; internalMail?: Required<InternalMailLimits>; reason: string } | null> {
     const head = await this.getDirectoryStateHead();
     const owner = personalDatabaseOwner(input.dbid, head.defaultPolicy?.personalDatabasePrefixes ?? []);
     if (!owner) return null;
@@ -2855,7 +2856,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     owner: { prefix: string; grantDocId: string },
     input: { dbid: string; signingKey: string },
     signerGrants: Array<Record<string, unknown>>,
-  ): Promise<{ mode: "read"; readOnly?: boolean; writeDocIdPrefixes?: string[]; reason: string } | null> {
+  ): Promise<{ mode: "read"; readOnly?: boolean; writeDocIdPrefixes?: string[]; denyWriteDocIdPrefixes?: string[]; reason: string } | null> {
     const mode = head.defaultPolicy?.mailDelegation ?? "members";
     if (mode === "off") return null;
     const record = await this.getPersonalShares(owner.grantDocId);
@@ -2878,7 +2879,13 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     if (right === "send") {
       return { mode: "read", writeDocIdPrefixes: [...SEND_ON_BEHALF_DOC_ID_PREFIXES], reason: `delegate (send via ${owner.prefix}*)` };
     }
-    return { mode: "read", reason: `delegate (edit ${owner.prefix}*)` };
+    // Edit: everything except the documents that decide who can decrypt
+    // (group documents, deposit keys): only the owner changes those.
+    return {
+      mode: "read",
+      denyWriteDocIdPrefixes: [...DELEGATE_PROTECTED_DOC_ID_PREFIXES],
+      reason: `delegate (edit ${owner.prefix}*)`,
+    };
   }
 
   /** A `grantaccess` document by id, or null (missing, deleted, or another kind of document). */

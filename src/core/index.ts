@@ -692,6 +692,7 @@ export {
   PERSONAL_SHARES_FORM,
   DELEGABLE_PERSONAL_DATABASES,
   SEND_ON_BEHALF_DOC_ID_PREFIXES,
+  DELEGATE_PROTECTED_DOC_ID_PREFIXES,
   delegatedRight,
   type PersonalShareRight,
   type PersonalShareDelegate,

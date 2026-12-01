@@ -56,8 +56,9 @@ Either lock alone would be weaker. Without the first, every member would sync ev
 Every account of a person has a **group** in each database: one for its mail, one for its appointments, one for its contacts. A group is a small document that holds a series of keys, sealed for each of its members with that member's personal key. Everything the account stores in that database is encrypted with the group's newest key.
 
 - **Delegating** means adding a person to the group. With the history, they get all earlier keys and read everything that is there. Without the history, the group first moves to a fresh key and the new reader gets only that one: what was written before stays unreadable for them, not merely hidden.
-- **Taking delegation away** means removing the person from the group. The group moves to a fresh key that the removed person does not get, so they cannot read anything written afterwards. What they had already synced, they keep: no system can take back what has already been shown to someone.
+- **Taking delegation away** means removing the person from the group. The group moves to a fresh key that the removed person does not get, so they cannot read anything written afterwards. What they had already synced is removed from their device as well: at the next sync attempt the server refuses them, and once their own copy of the directory shows that the delegation ended, MindooDB deletes the local copy of the mailbox, calendar or contacts. What remains possible: a device that stays offline until then still shows the old copy, a modified client can ignore the removal, and anything already copied out (an export, a screenshot, a forwarded mail) stays where it went.
 - **Rights** (read or edit) are recorded on the group and in the published record. The server accepts changes only from people who may edit at the moment the change arrives.
+- **Only the owner changes the groups.** A delegate with edit rights changes mail, appointments and contacts, but never a group or its deposit keys: the server refuses that. So no delegate can remove the owner or another delegate, add someone else, or swap a deposit key. The owner's Haven also compares each group with the published record after syncing and puts it right where they differ (missing readers added, readers without a delegation removed, with a fresh key).
 
 ### 3.3 Delivering without reading
 
@@ -99,7 +100,7 @@ Every change is signed by the device that made it, and devices belong to people 
 
 ## 5. Limits, honestly
 
-- **What someone has seen, they can keep.** Taking delegation away protects everything written afterwards; earlier content that a delegate already synced stays on their devices until they remove it. The same is true for every system that lets people read.
+- **What someone has seen, they may keep.** Taking delegation away protects everything written afterwards. Earlier content that a delegate already synced is deleted from their devices by MindooDB at the next sync attempt, once the server refuses them and their directory shows the delegation ended. It stays with them on a device that remains offline until then, with a modified client that ignores the removal, and wherever they copied it out (export, screenshot, forwarded mail). The same is true for every system that lets people read.
 - **Metadata is visible to the server**: which databases exist, their sizes and timing, who delegated to whom, and public keys.
 - **Directory entries are identified by hashes** in some places. A server that guesses a name can check whether the guess is right for older hashes. This was already the case before delegation existed.
 - **Mail from outside is readable in transit** on the mail server and the gateway, as with any mail server.
