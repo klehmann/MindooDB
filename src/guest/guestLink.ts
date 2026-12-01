@@ -21,6 +21,10 @@ export interface GuestLinkDeposit {
   dbId: string;
   /** The mailbox's deposit key (RSA-OAEP), SPKI PEM. */
   depositKey: string;
+  /** Mindoo Mail account the delivery is filed under (the inviting account). */
+  accountId?: string;
+  /** That account's inbox folder id. */
+  mailboxId?: string;
 }
 
 export interface GuestLink {
@@ -74,14 +78,28 @@ function pemFromBody(body: string): string {
 }
 
 function packDeposit(d: GuestLinkDeposit) {
-  return { k: d.ticketId, p: d.privateKey, d: d.dbId, x: pemBody(d.depositKey) };
+  return {
+    k: d.ticketId,
+    p: d.privateKey,
+    d: d.dbId,
+    x: pemBody(d.depositKey),
+    ...(d.accountId ? { i: d.accountId } : {}),
+    ...(d.mailboxId ? { b: d.mailboxId } : {}),
+  };
 }
 
 function unpackDeposit(v: unknown): GuestLinkDeposit | undefined {
   if (!v || typeof v !== "object") return undefined;
   const r = v as Record<string, unknown>;
   if (typeof r.k !== "string" || typeof r.p !== "string" || typeof r.d !== "string" || typeof r.x !== "string") return undefined;
-  return { ticketId: r.k, privateKey: r.p, dbId: r.d, depositKey: pemFromBody(r.x) };
+  return {
+    ticketId: r.k,
+    privateKey: r.p,
+    dbId: r.d,
+    depositKey: pemFromBody(r.x),
+    ...(typeof r.i === "string" ? { accountId: r.i.slice(0, 200) } : {}),
+    ...(typeof r.b === "string" ? { mailboxId: r.b.slice(0, 200) } : {}),
+  };
 }
 
 /** The fragment (without `#`) for a link. */

@@ -54,8 +54,10 @@ export interface GuestMessageInput {
   textBody: string;
   htmlBody?: string;
   attachments?: GuestMessageAttachment[];
-  /** MindooMail account the message belongs to; the owner's client may re-file it. Default `guest-ticket`. */
+  /** MindooMail account the message belongs to (the link names the inviting account). Default `guest-ticket`. */
   accountId?: string;
+  /** Folder of that account the message lands in (its inbox). Default `inbox`. */
+  mailboxId?: string;
   /** Display name of the ticket (shown to the guest), copied into `delivery`. */
   ticketDisplayName?: string;
 }
@@ -127,6 +129,7 @@ function messageFields(input: GuestMessageInput, docId: string, ticketId: string
   const htmlBody = input.htmlBody ?? (textBody ? `<div style="white-space:pre-wrap">${escapeHtml(textBody)}</div>` : "");
   const preview = textBody.replace(/\s+/g, " ").trim().slice(0, 256);
   const accountId = input.accountId ?? GUEST_DELIVERY_BY;
+  const mailboxId = input.mailboxId ?? "inbox";
   const from = { name: input.from.name.trim().slice(0, 200), email: input.from.email.trim().slice(0, 320) };
   return {
     type: "message",
@@ -134,8 +137,8 @@ function messageFields(input: GuestMessageInput, docId: string, ticketId: string
     accountId,
     providerObjectId: docId,
     threadId: docId,
-    mailboxIds: ["inbox"],
-    mailboxTags: `|${accountId}/inbox|`,
+    mailboxIds: [mailboxId],
+    mailboxTags: `|${accountId}/${mailboxId}|`,
     from,
     fromName: from.name,
     fromEmail: from.email,
