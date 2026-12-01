@@ -37,6 +37,8 @@ export interface GuestLink {
   displayName: string;
   /** Hint for the PIN ("Your date of birth"), when the owner gave one. */
   pinHint?: string;
+  /** `date`: the secret is a date; the page asks with a date picker and sends `YYYY-MM-DD`. */
+  pinInput?: "text" | "date";
   /** `upload`: the ticket to deposit with. */
   deposit?: GuestLinkDeposit;
   /** `read`: the ticket that opens the message. */
@@ -111,6 +113,7 @@ export function encodeGuestLink(link: GuestLink): string {
     t: link.tenantId,
     n: link.displayName,
     ...(link.pinHint ? { h: link.pinHint } : {}),
+    ...(link.pinInput === "date" ? { f: "date" } : {}),
     ...(link.deposit ? { u: packDeposit(link.deposit) } : {}),
     ...(link.read
       ? { r: { k: link.read.ticketId, p: link.read.privateKey, d: link.read.dbId, o: link.read.docId, c: link.read.contentKey } }
@@ -150,6 +153,7 @@ export function decodeGuestLink(fragment: string): GuestLink | null {
     tenantId: payload.t,
     displayName: payload.n.slice(0, 200),
     ...(typeof payload.h === "string" ? { pinHint: payload.h.slice(0, 200) } : {}),
+    ...(payload.f === "date" ? { pinInput: "date" as const } : {}),
   };
   const deposit = unpackDeposit(payload.u);
   if (deposit) link.deposit = deposit;

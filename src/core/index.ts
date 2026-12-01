@@ -721,6 +721,13 @@ export {
   type GuestTicketStatus,
 } from "./guestTickets";
 export { argon2id, blake2b, type Argon2idParams } from "./crypto/argon2id";
+export {
+  encodeGuestLink,
+  decodeGuestLink,
+  GUEST_LINK_VERSION,
+  type GuestLink,
+  type GuestLinkDeposit,
+} from "../guest/guestLink";
 
 // Deposit keys of team mailboxes (docs/accesscontrol.md §6.11, "Team databases")
 export { TEAM_SHARES_DOC_ID_PREFIX, TEAM_SHARES_FORM, type TeamSharesRecord } from "./teamShares";
