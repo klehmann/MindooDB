@@ -363,9 +363,10 @@ describe("guest tickets on a real server (HTTP)", () => {
   test("expiry and revocation end the ticket, also for a session already signed in", async () => {
     const t = await setup();
     const guest = await makeGuest(t);
-    const short = await issue(t, { mode: "deposit", dbId: t.janeMail, publicKey: guest.publicKey, expiresAt: Date.now() + 2500 });
+    // Long enough to sign in under load, then wait until it has passed.
+    const short = await issue(t, { mode: "deposit", dbId: t.janeMail, publicKey: guest.publicKey, expiresAt: Date.now() + 10000 });
     const session = await signIn(t, guest.privateKeyPkcs8);
-    await new Promise((resolve) => setTimeout(resolve, 3000));
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, short.record.expiresAt - Date.now()) + 300));
     await expect(signIn(t, guest.privateKeyPkcs8)).rejects.toThrow(/expired/);
     const late = await deposit(t, guest.asGuest, session, [{ id: `${guestTicketDepositPrefix(short.ticketId)}_late` }]).catch((e) => e);
     expect(String(late)).toMatch(/Invalid or expired token|INVALID_TOKEN|expired/i);
