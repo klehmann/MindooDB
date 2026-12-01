@@ -800,6 +800,7 @@ export class MindooDBServer {
 
     router.post("/auth/challenge", challengeRateLimit, route((req) => core.challenge(req)));
     router.post("/auth/authenticate", authenticateRateLimit, route((req) => core.authenticate(req)));
+    router.post("/guest-tickets/status", authenticateRateLimit, route((req) => core.guestTicketStatus(req)));
 
     // RFC 3161 proxy. Authentication runs *before* the limiters so they can key
     // on the identity rather than only the IP — otherwise everyone behind one

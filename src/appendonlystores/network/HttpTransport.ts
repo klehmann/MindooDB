@@ -1,3 +1,4 @@
+import type { GuestTicketStatus } from "../../core/guestTickets";
 import type {
   MindooDBServerInfo,
   StoreEntry,
@@ -831,6 +832,20 @@ export class HttpTransport implements NetworkTransport {
     
     this.logger.debug(`Found ${existingIds.length} existing entries out of ${ids.length} checked`);
     return existingIds;
+  }
+
+  /** See {@link NetworkTransport.getGuestTicketStatus}. */
+  async getGuestTicketStatus(token: string, ticketIds: string[]): Promise<GuestTicketStatus[]> {
+    const response = await this.fetchWithRetry(`${this.baseUrl}/guest-tickets/status`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${token}`,
+      },
+      body: JSON.stringify({ ticketIds }),
+    });
+    const data = await response.json();
+    return Array.isArray(data.statuses) ? (data.statuses as GuestTicketStatus[]) : [];
   }
 
   /**

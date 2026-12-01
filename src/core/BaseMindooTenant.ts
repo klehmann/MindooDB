@@ -1874,6 +1874,14 @@ export class BaseMindooTenant implements MindooTenant {
     if (!isTrusted && options?.dbId === JOIN_REQUESTS_DB_ID) {
       isTrusted = await this.isJoinRequestServerKey(entry.createdByPublicKey);
     }
+    // A delivery by a guest ticket (docs/accesscontrol.md §6.14): only the
+    // ticket's sealed creates and attachment chunks in its mailbox count.
+    if (!isTrusted && options?.dbId) {
+      const guest = directory as { isGuestTicketEntry?: (e: StoreEntryMetadata, dbId: string) => Promise<boolean> };
+      if (typeof guest.isGuestTicketEntry === "function") {
+        isTrusted = await guest.isGuestTicketEntry(entry, options.dbId).catch(() => false);
+      }
+    }
     if (!isTrusted) {
       this.logger.warn(`Public key not trusted: ${entry.createdByPublicKey}`);
       return false;

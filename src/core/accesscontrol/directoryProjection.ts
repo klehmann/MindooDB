@@ -78,6 +78,11 @@ export function parsePolicyDoc(data: Record<string, unknown>): DefaultAccessPoli
       data.mailDelegation === "off" || data.mailDelegation === "members" || data.mailDelegation === "rules"
         ? data.mailDelegation
         : undefined,
+    guestTickets:
+      data.guestTickets === "off" || data.guestTickets === "members" || data.guestTickets === "rules"
+        ? data.guestTickets
+        : undefined,
+    guestTicketLimits: parseGuestTicketLimits(data.guestTicketLimits),
     freeBusyWeeksAhead:
       typeof data.freeBusyWeeksAhead === "number" && Number.isFinite(data.freeBusyWeeksAhead)
         ? data.freeBusyWeeksAhead
@@ -94,6 +99,13 @@ export function parsePolicyDoc(data: Record<string, unknown>): DefaultAccessPoli
         ? data.calendarShareDefault
         : undefined,
   };
+}
+
+function parseGuestTicketLimits(value: unknown): { maxLifetimeMs?: number; maxBytes?: number } | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const v = value as Record<string, unknown>;
+  const positive = (x: unknown) => (typeof x === "number" && Number.isInteger(x) && x > 0 ? x : undefined);
+  return { maxLifetimeMs: positive(v.maxLifetimeMs), maxBytes: positive(v.maxBytes) };
 }
 
 function parseInternalMailLimits(value: unknown): { maxBytesPerMail?: number; maxMailsPerHour?: number } | undefined {

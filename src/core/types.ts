@@ -4399,6 +4399,59 @@ export interface MindooTenantDirectory {
    * the team's group count. Null when there is none.
    */
   getTeamShares?(mailboxId: string): Promise<import("./teamShares").TeamSharesRecord | null>;
+  /**
+   * Guest tickets (docs/accesscontrol.md §6.14): issue one for a database of
+   * the current user (push `userdirectory` afterwards). Returns the ticket's
+   * private key once (PKCS#8, base64url) for the link.
+   */
+  createGuestTicket?(input: {
+    mode: import("./guestTickets").GuestTicketMode;
+    dbId: string;
+    docId?: string;
+    displayName: string;
+    pin: string;
+    pinKind?: import("./guestTickets").GuestTicketPinKind;
+    pinHint?: string;
+    expiresAt: number;
+    maxDocs?: number;
+    maxUses?: number;
+    maxBytes?: number;
+    pinParams?: Partial<import("./crypto/argon2id").Argon2idParams>;
+    publicKey?: string;
+  }): Promise<{
+    ticketId: string;
+    docId: string;
+    record: import("./guestTickets").GuestTicketRecord;
+    publicKey: string;
+    privateKeyPkcs8?: string;
+  }>;
+  /** Revoke a ticket the current user issued. */
+  revokeGuestTicket?(ticketId: string): Promise<void>;
+  /** Give a ticket a new PIN (also lifts a lock for wrong PINs). */
+  setGuestTicketPin?(
+    ticketId: string,
+    pin: string,
+    options?: {
+      pinKind?: import("./guestTickets").GuestTicketPinKind;
+      pinHint?: string;
+      pinParams?: Partial<import("./crypto/argon2id").Argon2idParams>;
+    },
+  ): Promise<void>;
+  /** The tickets the current user issued (or of team mailboxes they are a member of). */
+  listGuestTickets?(options?: { dbId?: string }): Promise<import("./guestTickets").GuestTicketInfo[]>;
+  /** A ticket by id, or null. */
+  getGuestTicket?(ticketId: string): Promise<import("./guestTickets").GuestTicketInfo | null>;
+  /**
+   * The ticket whose key signed an entry, or null: who delivered a document
+   * ("via secured link, PIN confirmed", display name, ticket id).
+   */
+  getGuestTicketForSigningKey?(signingKey: string): Promise<import("./guestTickets").GuestTicketInfo | null>;
+  /** Whether an entry of `dbId` is a delivery a guest ticket wrote. */
+  isGuestTicketEntry?(
+    entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string },
+    dbId: string,
+  ): Promise<boolean>;
+
   /** The delegation records that list `delegateGrantDocId` as a delegate (what was shared with that person). */
   listPersonalSharesDelegatedTo?(delegateGrantDocId: string): Promise<import("./personalShares").PersonalSharesRecord[]>;
   setGrantPersonalDatabaseRights?(

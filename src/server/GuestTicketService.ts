@@ -1,0 +1,223 @@
+/**
+ * The sync server's side of guest tickets (docs/accesscontrol.md §6.14).
+ *
+ * The ticket itself lives in the tenant's `userdirectory` (`ptkt_…`, written by
+ * its owner); the directory decides whether it is valid (owner, expiry,
+ * revocation, tenant policy). What only the server can know is kept here, per
+ * tenant, in `<tenant>/guest-tickets.json` of the server data store:
+ *
+ * - wrong PINs per PIN hash, and the lock after
+ *   {@link GUEST_TICKET_MAX_FAILED_PINS} of them (a new PIN from the owner is
+ *   a new hash and starts over);
+ * - sign-ins (a read ticket's `maxUses`);
+ * - a deposit ticket's accepted documents and bytes (`maxDocs`, `maxBytes`),
+ *   over both stores of the database.
+ *
+ * Wrong PINs count in total, not in a row: a correct PIN in between does not
+ * give an attacker new attempts.
+ */
+
+import type { GuestTicketAuthority } from "../core/appendonlystores/network/AuthenticationService";
+import type { ServerGuestTicketUsage } from "../appendonlystores/network/ServerNetworkContentAddressedStore";
+import {
+  GUEST_TICKET_MAX_FAILED_PINS,
+  guestTicketPinFingerprint,
+  verifyGuestTicketPin,
+  type GuestTicketInfo,
+  type GuestTicketStatus,
+} from "../core/guestTickets";
+import type { ServerDataStore } from "./ServerDataStore";
+
+/** What the service needs from the tenant directory. */
+export interface GuestTicketDirectory {
+  evaluateGuestTicket?(
+    signingKey: string,
+    now?: number,
+  ): Promise<
+    | { ok: true; ticket: GuestTicketInfo; limits: { maxDocs: number; maxUses: number; maxBytes: number } }
+    | { ok: false; reason: string; ticket?: GuestTicketInfo }
+  >;
+  getGuestTicket?(ticketId: string): Promise<GuestTicketInfo | null>;
+  /** Whether `signingKey` may see the server state of the ticket (its owner). */
+  isGuestTicketOwner?(ticketId: string, signingKey: string): Promise<boolean>;
+}
+
+interface TicketState {
+  pinFingerprint: string;
+  failedPinAttempts: number;
+  lockedAt?: number;
+  uses: number;
+  docs: number;
+  bytes: number;
+  lastUsedAt?: number;
+}
+
+interface RegistryData {
+  version: 1;
+  tickets: Record<string, TicketState>;
+}
+
+export class GuestTicketService implements GuestTicketAuthority, ServerGuestTicketUsage {
+  private tickets = new Map<string, TicketState>();
+  private loaded = false;
+
+  constructor(
+    private readonly directory: GuestTicketDirectory,
+    private readonly dataStore: ServerDataStore,
+    private readonly key: string,
+  ) {}
+
+  private ensureLoaded(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    try {
+      const raw = this.dataStore.readText(this.key);
+      if (raw === null) return;
+      const data = JSON.parse(raw) as Partial<RegistryData>;
+      for (const [ticketId, state] of Object.entries(data.tickets ?? {})) {
+        if (state && typeof state === "object") this.tickets.set(ticketId, { ...emptyState(""), ...state });
+      }
+    } catch {
+      // Unreadable registry: start empty rather than refuse every guest.
+      this.tickets = new Map();
+    }
+  }
+
+  private save(): void {
+    const data: RegistryData = { version: 1, tickets: Object.fromEntries(this.tickets) };
+    this.dataStore.writeText(this.key, JSON.stringify(data, null, 2));
+  }
+
+  /** The state of a ticket for its current PIN hash (a new hash resets the PIN counters). */
+  private stateFor(ticketId: string, pinFingerprint: string): TicketState {
+    this.ensureLoaded();
+    let state = this.tickets.get(ticketId);
+    if (!state) {
+      state = emptyState(pinFingerprint);
+      this.tickets.set(ticketId, state);
+    } else if (state.pinFingerprint !== pinFingerprint) {
+      state.pinFingerprint = pinFingerprint;
+      state.failedPinAttempts = 0;
+      delete state.lockedAt;
+    }
+    return state;
+  }
+
+  private isLocked(state: TicketState): boolean {
+    return state.failedPinAttempts >= GUEST_TICKET_MAX_FAILED_PINS;
+  }
+
+  async check(signingPublicKey: string): Promise<{ known: boolean; ok: boolean; ticketId?: string; reason?: string }> {
+    if (typeof this.directory.evaluateGuestTicket !== "function") return { known: false, ok: false };
+    const evaluation = await this.directory.evaluateGuestTicket(signingPublicKey);
+    if (!evaluation.ok) {
+      return evaluation.ticket
+        ? { known: true, ok: false, ticketId: evaluation.ticket.ticketId, reason: evaluation.reason }
+        : { known: false, ok: false };
+    }
+    const { ticket, limits } = evaluation;
+    const state = this.stateFor(ticket.ticketId, guestTicketPinFingerprint(ticket.record.pin));
+    if (this.isLocked(state)) {
+      return { known: true, ok: false, ticketId: ticket.ticketId, reason: "locked after too many wrong PINs" };
+    }
+    if (ticket.record.mode === "read" && state.uses >= limits.maxUses) {
+      return { known: true, ok: false, ticketId: ticket.ticketId, reason: "all uses of the guest ticket are spent" };
+    }
+    return { known: true, ok: true, ticketId: ticket.ticketId };
+  }
+
+  async signIn(
+    signingPublicKey: string,
+    pin: string,
+  ): Promise<{ ok: true; ticketId: string } | { ok: false; reason: string; locked?: boolean; remainingPinAttempts?: number }> {
+    if (typeof this.directory.evaluateGuestTicket !== "function") return { ok: false, reason: "not supported" };
+    const evaluation = await this.directory.evaluateGuestTicket(signingPublicKey);
+    if (!evaluation.ok) return { ok: false, reason: evaluation.reason };
+    const { ticket, limits } = evaluation;
+    const state = this.stateFor(ticket.ticketId, guestTicketPinFingerprint(ticket.record.pin));
+    if (this.isLocked(state)) return { ok: false, reason: "locked after too many wrong PINs", locked: true };
+    if (ticket.record.mode === "read" && state.uses >= limits.maxUses) {
+      return { ok: false, reason: "all uses of the guest ticket are spent" };
+    }
+    let matches = false;
+    try {
+      matches = verifyGuestTicketPin(pin, ticket.record.pin);
+    } catch {
+      return { ok: false, reason: "the ticket's PIN hash is not usable" };
+    }
+    // Synchronous from the verify to the save: two sign-ins cannot both pass the lock check.
+    if (!matches) {
+      state.failedPinAttempts += 1;
+      if (this.isLocked(state)) state.lockedAt = Date.now();
+      this.save();
+      const remaining = Math.max(0, GUEST_TICKET_MAX_FAILED_PINS - state.failedPinAttempts);
+      return remaining === 0
+        ? { ok: false, reason: "wrong PIN; the ticket is now locked", locked: true, remainingPinAttempts: 0 }
+        : { ok: false, reason: `wrong PIN (${remaining} attempts left)`, remainingPinAttempts: remaining };
+    }
+    if (ticket.record.mode === "read" && state.uses >= limits.maxUses) {
+      return { ok: false, reason: "all uses of the guest ticket are spent" };
+    }
+    state.uses += 1;
+    state.lastUsedAt = Date.now();
+    this.save();
+    return { ok: true, ticketId: ticket.ticketId };
+  }
+
+  async isActive(ticketId: string, signingPublicKey: string): Promise<boolean> {
+    if (typeof this.directory.evaluateGuestTicket !== "function") return false;
+    const evaluation = await this.directory.evaluateGuestTicket(signingPublicKey);
+    if (!evaluation.ok || evaluation.ticket.ticketId !== ticketId) return false;
+    const state = this.stateFor(ticketId, guestTicketPinFingerprint(evaluation.ticket.record.pin));
+    return !this.isLocked(state);
+  }
+
+  recordDeposit(
+    ticketId: string,
+    entry: { isCreate: boolean; bytes: number },
+    limits: { maxDocs: number; maxBytes: number },
+  ): string | null {
+    this.ensureLoaded();
+    const state = this.tickets.get(ticketId) ?? emptyState("");
+    if (entry.isCreate && state.docs + 1 > limits.maxDocs) {
+      return `the guest ticket allows ${limits.maxDocs} document(s)`;
+    }
+    if (state.bytes + entry.bytes > limits.maxBytes) {
+      return `the guest ticket allows ${limits.maxBytes} bytes in all`;
+    }
+    if (entry.isCreate) state.docs += 1;
+    state.bytes += entry.bytes;
+    state.lastUsedAt = Date.now();
+    this.tickets.set(ticketId, state);
+    this.save();
+    return null;
+  }
+
+  /** The state of the tickets `signingKey` owns, for the owner's client. */
+  async statusFor(signingKey: string, ticketIds: string[]): Promise<GuestTicketStatus[]> {
+    this.ensureLoaded();
+    const result: GuestTicketStatus[] = [];
+    for (const ticketId of ticketIds) {
+      if (typeof this.directory.isGuestTicketOwner !== "function") break;
+      if (!(await this.directory.isGuestTicketOwner(ticketId, signingKey))) continue;
+      const info = await this.directory.getGuestTicket?.(ticketId);
+      if (!info) continue;
+      const state = this.stateFor(ticketId, guestTicketPinFingerprint(info.record.pin));
+      result.push({
+        ticketId,
+        failedPinAttempts: state.failedPinAttempts,
+        locked: this.isLocked(state),
+        ...(state.lockedAt !== undefined ? { lockedAt: state.lockedAt } : {}),
+        uses: state.uses,
+        docs: state.docs,
+        bytes: state.bytes,
+        ...(state.lastUsedAt !== undefined ? { lastUsedAt: state.lastUsedAt } : {}),
+      });
+    }
+    return result;
+  }
+}
+
+function emptyState(pinFingerprint: string): TicketState {
+  return { pinFingerprint, failedPinAttempts: 0, uses: 0, docs: 0, bytes: 0 };
+}

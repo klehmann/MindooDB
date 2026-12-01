@@ -33,6 +33,7 @@ enterprise-ready infrastructure.
 | End-to-end encryption, local-first sync, zero-trust server | ✅ | ✅ |
 | Read access by key possession | ✅ | ✅ |
 | **Built-in database invariants** — `directory` (admin-only writes), `userdirectory` (owner-only key documents), **personal databases** such as MindooMail's `mmail_<grantDocId>` (owner-only sync, deposit by designated gateways) | ✅ (§6.11) | ✅ |
+| **Guest tickets** — members let people outside the tenant deposit into their mailbox or read one document, with PIN, lock, expiry and quotas | ✅ (§6.14) | ✅ |
 | **Further administrators** — the root admin delegates administration to more keys and switches them off as of a date, judged in witness time | ✅ (§6.13) | ✅ |
 | **Write governance** — who may create / change / delete / snapshot, scoped to database *and* content | — | ✅ (§2–§12) |
 | **Read governance** — who may *see* which data, by encryption-key possession (admin-blind key distribution + revoke/rotate) | — | ✅ (§13) |
@@ -1349,7 +1350,9 @@ any configured policy and even while the master switch is on.
   it with `accessPrefixes`, sends it and answers with status documents),
   `mbusy_` (free/busy, readable by other members, see below), `mcal_` (the
   calendar; depositors deliver invitation requests, `cinv_` ids) and `mcon_`
-  (contacts; nobody deposits) (`BUILTIN_PERSONAL_DATABASE_PREFIXES`). The
+  (contacts; nobody deposits) and `mshare_` (things the person shares with
+  guests outside the tenant; a read guest ticket opens one document there,
+  §6.14) (`BUILTIN_PERSONAL_DATABASE_PREFIXES`). The
   tenant default policy can add more with `personalDatabasePrefixes`
   (`["notes_"]`); adding one only ever makes databases more private. A prefix
   is lowercase letters and digits ending in `_`.
@@ -1840,6 +1843,147 @@ an admin request; the root approves it and returns an admin response:
 The new admin's directory writes count elsewhere once the server has stamped
 the admin-key document and then their own entries; until then a UI shows
 "waiting for server" (`pending`).
+
+### 6.14 Guest tickets (`ptkt_<ticketId>`, built in)
+
+People outside the tenant sometimes need to put something into a member's
+mailbox, or read one thing a member prepared for them: a tax adviser sends
+documents, a patient answers a form, a customer opens a secured message. They
+have no grant, no key and no account. A **guest ticket** lets them in for a
+limited time and amount, without the mail gateway: it is a throw-away
+depositor (§6.10) that the owner of the mailbox issues, not the admin.
+
+**The ticket.** A personal document `ptkt_<ticketId>` in `userdirectory`,
+`$publicinfos`-encrypted so the sync server can read it, written by a device
+of the owner (personal-document rule: only its creator changes it):
+
+| Field | Meaning |
+|---|---|
+| `publicKey` | Ed25519 key made only for this ticket; the private half goes to the guest in the link fragment |
+| `mode` | `"deposit"` or `"read"` |
+| `dbId` | deposit: the mailbox, `mmail_<grantDocId>` or a team mailbox `tmail_<mailboxId>`; read: any personal or team database of the owner (built in for this: `mshare_<grantDocId>`) |
+| `docIdPrefix` | deposit: always `memo_t<ticketId>` |
+| `docId` | read: the one document |
+| `maxDocs` / `maxUses` | deposit: documents in all (default 1); read: sign-ins in all (default 1) |
+| `maxBytes` | deposit: bytes of all entries, both stores (default and cap from the policy) |
+| `expiresAt` | judged by the server's clock |
+| `pin` | Argon2id hash: `salt`, `hash`, `memoryKiB`, `iterations`, `parallelism` |
+| `pinKind`, `pinHint` | how the PIN was chosen (generated, shared knowledge, password) and a hint the guest's page shows ("Your date of birth") |
+| `displayName` | shown to the guest ("Message to Jane Doe") and in the owner's mail client |
+| `revoked` | set by the owner |
+
+A ticket counts only if its creator acts for the owner of `dbId`: a device of
+the person the personal database is named after, or a current member of a
+team mailbox's group. The server checks that again on every use, so a ticket
+dies with the owner's access (a revoked device, a member who left the team).
+Anyone else's `ptkt_` document for the same database counts for nothing.
+
+```ts
+const ticket = await directory.createGuestTicket({
+  mode: "deposit",
+  dbId: `mmail_${myGrantDocId}`,
+  displayName: "Jane Doe",
+  pin: "K7Q-29X",                // the guest gets it over another channel
+  expiresAt: Date.now() + 7 * 86400000,
+  maxDocs: 3,
+  maxBytes: 20 * 1024 * 1024,
+});
+await pushUserDirectory();       // the server must know the ticket
+// link: https://haven-ext.mindoodb.com/upload#<server>|<tenant>|<ticket.ticketId>|<ticket.privateKeyPkcs8>|<deposit key>
+await directory.revokeGuestTicket(ticket.ticketId);
+await directory.setGuestTicketPin(ticket.ticketId, "new PIN");   // also lifts a lock
+await directory.listGuestTickets();                               // mine, and my teams'
+```
+
+**Signing in.** The guest signs in like a device, by signing a challenge with
+the ticket key (`POST /:tenantId/auth/challenge` with `signingPublicKey`,
+then `/auth/authenticate`), and sends the **PIN** and an RSA-OAEP transport
+key with the signature. The server checks, in this order: the ticket is
+valid now (not revoked or deleted, not expired, owner still owns the
+database, policy allows it), not locked, not used up (read), the signature,
+then the PIN. Only someone with the private key from the link can spend PIN
+attempts. A wrong PIN counts; after **5 wrong PINs** (in total, not in a
+row) the ticket is locked, even for the right PIN. The lock belongs to the PIN
+hash: a new PIN from the owner (`setGuestTicketPin`) starts over. The token
+carries the ticket id and holds only while the ticket stays valid and
+unlocked; revoking it ends sessions already signed in.
+
+`GuestTicketSession.signIn({ serverUrl, tenantId, privateKeyPkcs8, pin, cryptoAdapter })`
+does this for a guest (browser and Node exports) and opens stores for the
+ticket's database with `session.openStore(dbId, storeKind)`.
+
+**What a deposit ticket may do.** Exactly the deposit semantics of §6.10, on
+its one database: `putEntries` and `hasEntries` (and the capability probe);
+`doc_create` entries sealed with exactly one recipient wrap, signed with the
+ticket key, under `memo_t<ticketId>`, for ids the store does not hold, plus
+their attachment chunks. At most `maxDocs` creates and `maxBytes` bytes,
+counted by the server across both stores. No reads, no listing, no change
+feed, no other database, no directory sync.
+
+**What a read ticket may do.** Read the entries and attachment chunks of its
+one document (`findNewEntriesForDoc`, `findNewEntries`/`scanEntriesSince`
+filtered to it, `getEntries`, `getEntryMetadata`), wrapped to the transport
+key it sent. Every write is refused, as are id listings, bloom summaries,
+store heads, change feeds and every other database. Each sign-in is one of
+`maxUses`. The document's content is the owner's business: for a secured
+message it is encrypted with a key that only the link carries.
+
+**Readers.** Entries a ticket signed are trusted like grant-signed ones, but
+only as what a ticket may write: sealed creates and attachment chunks under
+its prefix in its database (`directory.isGuestTicketEntry`). So they always
+count as deliveries, never as events, folders or settings. Clients resolve
+the signer with `directory.getGuestTicketForSigningKey(createdByPublicKey)`
+(ticket id, display name) and can show "via secured link, PIN confirmed".
+Other servers and the owner's devices pushing such entries elsewhere are
+accepted only with the receipt of a trusted server that took them from the
+guest.
+
+**Status for the owner.** The PIN counters and usage live on the server
+(`<tenant>/guest-tickets.json` in its data directory), not in the ticket.
+`POST /:tenantId/guest-tickets/status` with `{ ticketIds }` returns, for the
+tickets the caller owns, `failedPinAttempts`, `locked`, `lockedAt`, `uses`,
+`docs`, `bytes` (`ClientNetworkContentAddressedStore.getGuestTicketStatus`).
+
+**Policy** (tenant default policy, `$publicinfos` like the rest):
+
+```ts
+await directory.setDefaultAccessPolicy({
+  guestTickets: "members",                                   // "off" (default) | "members" | "rules"
+  guestTicketLimits: { maxLifetimeMs: 30 * 86400000, maxBytes: 50 * 1024 * 1024 },
+}, adminKey, adminPassword);
+```
+
+- `"off"` (default): tickets count for nothing; nobody signs in with one.
+- `"members"`: every member may issue tickets for their own databases.
+- `"rules"`: only owners matched by an allow rule for the ticket's database:
+  `doc_deposit` for deposit tickets, `doc_read` for read tickets
+  (`{ type: "doc_deposit", dbid: "mmail_*", groups: ["staff"] }`). Needs
+  access control switched on.
+- `guestTicketLimits.maxLifetimeMs` (default 90 days) caps `expiresAt` minus
+  the ticket's creation; `maxBytes` (default 25 MiB) caps and defaults a
+  deposit ticket's bytes. Clients refuse to write tickets beyond them; the
+  server refuses to honour them.
+
+Open core, like §6.11; the policy holds while the master switch is on.
+
+**CORS.** A guest page served from another origin (haven-ext) needs the server
+to allow it: `MINDOODB_CORS_ORIGIN=https://haven.example.com,https://haven-ext.mindoodb.com`.
+
+**Limits.**
+
+- Whoever has the link can deposit up to the quota, but read nothing: an
+  intercepted upload link is a spam risk, not a leak. A read link needs the
+  PIN as well.
+- The server and every member can read the PIN hash. That does not let them
+  sign in: they lack the ticket's private key. A weak PIN (a date of birth)
+  is guessable only within the 5 attempts.
+- PIN checks run Argon2id on the server (default 19 MiB, 2 passes, about half
+  a second in JavaScript); the server accepts parameters between 1 and 64 MiB
+  and 1 to 10 passes.
+- Counters live on the server that took the sign-in or deposit. Two servers of
+  a cluster count separately, and a guest could sign in on each.
+- The status route is wired on the Node server; the Cloudflare Worker does not
+  route `/guest-tickets/status` yet.
 
 ## 7. Evaluation algorithm
 

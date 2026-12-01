@@ -700,5 +700,27 @@ export {
   type PersonalSharesRecord,
 } from "./personalShares";
 
+// Guest tickets (docs/accesscontrol.md §6.14)
+export {
+  GUEST_TICKET_DOC_ID_PREFIX,
+  GUEST_TICKET_FORM,
+  GUEST_TICKET_MAX_FAILED_PINS,
+  DEFAULT_GUEST_TICKET_LIMITS,
+  DEFAULT_GUEST_TICKET_PIN_PARAMS,
+  guestTicketDepositPrefix,
+  normalizeGuestTicketPin,
+  hashGuestTicketPin,
+  verifyGuestTicketPin,
+  parseGuestTicket,
+  type GuestTicketAccess,
+  type GuestTicketInfo,
+  type GuestTicketMode,
+  type GuestTicketPinHash,
+  type GuestTicketPinKind,
+  type GuestTicketRecord,
+  type GuestTicketStatus,
+} from "./guestTickets";
+export { argon2id, blake2b, type Argon2idParams } from "./crypto/argon2id";
+
 // Deposit keys of team mailboxes (docs/accesscontrol.md §6.11, "Team databases")
 export { TEAM_SHARES_DOC_ID_PREFIX, TEAM_SHARES_FORM, type TeamSharesRecord } from "./teamShares";

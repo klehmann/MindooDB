@@ -169,6 +169,19 @@ export interface NetworkAuthTokenPayload {
    * can still learn it must wipe.
    */
   wipe?: boolean;
+
+  /**
+   * Set for a guest that signed in with a guest ticket key and its PIN
+   * (docs/accesscontrol.md §6.14): the ticket id. Such a token opens only the
+   * ticket's database, in the ticket's mode, while the ticket stays valid.
+   */
+  guestTicketId?: string;
+
+  /**
+   * A guest's transport key (RSA-OAEP SPKI PEM) it sent when signing in: a
+   * guest has no grant, so entries it reads are wrapped to this key.
+   */
+  guestEncryptionPublicKey?: string;
 }
 
 /**
@@ -194,6 +207,9 @@ export interface AuthChallenge {
    * {@link AuthenticationService.authenticate} to scope candidate keys.
    */
   signingPublicKey?: string;
+
+  /** Issued for a guest ticket key (docs/accesscontrol.md §6.14): signing in also needs the PIN. */
+  guest?: boolean;
 
   /**
    * Timestamp when the challenge was created (Unix epoch milliseconds)
@@ -229,6 +245,12 @@ export interface AuthResult {
    * Error message (only present if success is false)
    */
   error?: string;
+
+  /** Guest ticket sign-in refused for a wrong PIN: attempts left before the lock. */
+  remainingPinAttempts?: number;
+
+  /** Guest ticket sign-in refused because the ticket is locked (too many wrong PINs). */
+  locked?: boolean;
 }
 
 /**
