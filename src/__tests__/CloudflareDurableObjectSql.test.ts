@@ -232,6 +232,8 @@ describe("Worker routing helpers", () => {
     expect(matchRoute("GET", "/device/discover")).toEqual({ kind: "notFound" });
     expect(matchRoute("GET", "/t1/invitations/inv_A")).toEqual({ kind: "joinRequest", tenantId: "t1", op: "invitation", id: "inv_A" });
     expect(matchRoute("POST", "/t1/join-requests")).toEqual({ kind: "joinRequest", tenantId: "t1", op: "submit" });
+    expect(matchRoute("POST", "/t1/guest-tickets/status")).toEqual({ kind: "guestTicketStatus", tenantId: "t1" });
+    expect(matchRoute("GET", "/t1/guest-tickets/status")).toEqual({ kind: "tenantNotFound", tenantId: "t1" });
     expect(matchRoute("POST", "/t1/join-requests/summary")).toEqual({ kind: "joinRequest", tenantId: "t1", op: "summary" });
     expect(matchRoute("GET", "/t1/join-requests/jr_X")).toEqual({ kind: "joinRequest", tenantId: "t1", op: "status", id: "jr_X" });
     expect(matchRoute("POST", "/t1/join-requests/jr_X/withdraw")).toEqual({ kind: "joinRequest", tenantId: "t1", op: "withdraw", id: "jr_X" });

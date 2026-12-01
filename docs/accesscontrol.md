@@ -1908,9 +1908,34 @@ hash: a new PIN from the owner (`setGuestTicketPin`) starts over. The token
 carries the ticket id and holds only while the ticket stays valid and
 unlocked; revoking it ends sessions already signed in.
 
-`GuestTicketSession.signIn({ serverUrl, tenantId, privateKeyPkcs8, pin, cryptoAdapter })`
-does this for a guest (browser and Node exports) and opens stores for the
-ticket's database with `session.openStore(dbId, storeKind)`.
+**The guest's side: `mindoodb/guest`.** A slim entry point for pages such as
+haven-ext, without tenant, key bag or directory sync:
+
+```ts
+import { GuestTicketSession, depositGuestMessage, readGuestDocument } from "mindoodb/guest";
+
+const session = await GuestTicketSession.signIn({ serverUrl, tenantId, privateKeyPkcs8, pin, cryptoAdapter });
+
+// Deposit ticket: a MindooMail message (format version 1), sealed to the
+// mailbox's deposit key from the link, attachments as chunks.
+await depositGuestMessage(session, {
+  dbId: mailboxDbId,
+  depositPublicKey,
+  message: { from: { name, email }, subject, textBody, attachments: [{ name, type, data }] },
+});
+
+// Read ticket: the one document, decrypted with the content key from the link.
+const { data, attachments } = await readGuestDocument(session, { dbId, docId, contentKey });
+```
+
+A deposited message carries `delivery: { by: "guest-ticket", ticketId,
+ticketDisplayName, envelopeFrom, receivedAt }` and `localOnly: true`; `from`
+is what the guest typed (not verified; the ticket and PIN are). The owner's
+client reads it like any delivery. For a read ticket the owner encrypts the
+shared document with a key of its own: `tenant.createGuestShareKey()` puts a
+fresh key into the key bag and returns `{ keyId, contentKey }`; create the
+document with `decryptionKeyId: keyId` (in `mshare_<grantDocId>`) and put
+`contentKey` into the link.
 
 **What a deposit ticket may do.** Exactly the deposit semantics of §6.10, on
 its one database: `putEntries` and `hasEntries` (and the capability probe);
@@ -1979,11 +2004,20 @@ to allow it: `MINDOODB_CORS_ORIGIN=https://haven.example.com,https://haven-ext.m
   is guessable only within the 5 attempts.
 - PIN checks run Argon2id on the server (default 19 MiB, 2 passes, about half
   a second in JavaScript); the server accepts parameters between 1 and 64 MiB
-  and 1 to 10 passes.
+  and 1 to 10 passes. The Node server computes them in worker threads, so a
+  PIN check does not block other requests; sign-ins of one ticket run one
+  after the other, so parallel guesses cannot pass the lock. The Cloudflare
+  Worker computes them inline (a Durable Object handles one request at a time
+  anyway; the CPU time counts against the request's limit).
 - Counters live on the server that took the sign-in or deposit. Two servers of
   a cluster count separately, and a guest could sign in on each.
-- The status route is wired on the Node server; the Cloudflare Worker does not
-  route `/guest-tickets/status` yet.
+- On the Cloudflare Worker the tenant's `directory` object signs guests in and
+  keeps the PIN counters, while the database's own object counts deposited
+  documents and bytes. `/guest-tickets/status` (answered by the directory
+  object) therefore reports wrong PINs, lock and sign-ins there, but `docs`
+  and `bytes` stay 0; and a lock reaches the database object only with the
+  next sign-in (a session that was already signed in runs until its token
+  expires, at most an hour).
 
 ## 7. Evaluation algorithm
 

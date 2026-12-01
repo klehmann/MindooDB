@@ -24,6 +24,7 @@ import {
   guestTicketPinFingerprint,
   verifyGuestTicketPin,
   type GuestTicketInfo,
+  type GuestTicketPinHash,
   type GuestTicketStatus,
 } from "../core/guestTickets";
 import type { ServerDataStore } from "./ServerDataStore";
@@ -61,11 +62,35 @@ export class GuestTicketService implements GuestTicketAuthority, ServerGuestTick
   private tickets = new Map<string, TicketState>();
   private loaded = false;
 
+  /** Per ticket, the sign-in in progress: sign-ins of one ticket run one after the other. */
+  private signInQueue = new Map<string, Promise<unknown>>();
+  private readonly verifyPin: (pin: string, hash: GuestTicketPinHash) => Promise<boolean>;
+
+  /**
+   * @param options.verifyPin Where the Argon2id check runs. Default: inline,
+   *   on the calling thread (Cloudflare Workers, tests). The Node server passes
+   *   a worker-thread pool so a PIN check does not block other requests.
+   */
   constructor(
     private readonly directory: GuestTicketDirectory,
     private readonly dataStore: ServerDataStore,
     private readonly key: string,
-  ) {}
+    options?: { verifyPin?: (pin: string, hash: GuestTicketPinHash) => Promise<boolean> },
+  ) {
+    this.verifyPin = options?.verifyPin ?? (async (pin, hash) => verifyGuestTicketPin(pin, hash));
+  }
+
+  /** Run `fn` after every earlier sign-in of `ticketId` has finished. */
+  private async serialized<T>(ticketId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.signInQueue.get(ticketId) ?? Promise.resolve();
+    const run = previous.catch(() => undefined).then(fn);
+    this.signInQueue.set(ticketId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.signInQueue.get(ticketId) === run) this.signInQueue.delete(ticketId);
+    }
+  }
 
   private ensureLoaded(): void {
     if (this.loaded) return;
@@ -131,37 +156,42 @@ export class GuestTicketService implements GuestTicketAuthority, ServerGuestTick
     pin: string,
   ): Promise<{ ok: true; ticketId: string } | { ok: false; reason: string; locked?: boolean; remainingPinAttempts?: number }> {
     if (typeof this.directory.evaluateGuestTicket !== "function") return { ok: false, reason: "not supported" };
-    const evaluation = await this.directory.evaluateGuestTicket(signingPublicKey);
-    if (!evaluation.ok) return { ok: false, reason: evaluation.reason };
-    const { ticket, limits } = evaluation;
-    const state = this.stateFor(ticket.ticketId, guestTicketPinFingerprint(ticket.record.pin));
-    if (this.isLocked(state)) return { ok: false, reason: "locked after too many wrong PINs", locked: true };
-    if (ticket.record.mode === "read" && state.uses >= limits.maxUses) {
-      return { ok: false, reason: "all uses of the guest ticket are spent" };
-    }
-    let matches = false;
-    try {
-      matches = verifyGuestTicketPin(pin, ticket.record.pin);
-    } catch {
-      return { ok: false, reason: "the ticket's PIN hash is not usable" };
-    }
-    // Synchronous from the verify to the save: two sign-ins cannot both pass the lock check.
-    if (!matches) {
-      state.failedPinAttempts += 1;
-      if (this.isLocked(state)) state.lockedAt = Date.now();
+    const first = await this.directory.evaluateGuestTicket(signingPublicKey);
+    if (!first.ok) return { ok: false, reason: first.reason };
+    // One at a time per ticket: parallel sign-ins must not all pass the lock
+    // check before the first wrong PIN is counted.
+    return this.serialized(first.ticket.ticketId, async () => {
+      const evaluation = await this.directory.evaluateGuestTicket!(signingPublicKey);
+      if (!evaluation.ok) return { ok: false as const, reason: evaluation.reason };
+      const { ticket, limits } = evaluation;
+      const state = this.stateFor(ticket.ticketId, guestTicketPinFingerprint(ticket.record.pin));
+      if (this.isLocked(state)) return { ok: false, reason: "locked after too many wrong PINs", locked: true };
+      if (ticket.record.mode === "read" && state.uses >= limits.maxUses) {
+        return { ok: false, reason: "all uses of the guest ticket are spent" };
+      }
+      let matches = false;
+      try {
+        matches = await this.verifyPin(pin, ticket.record.pin);
+      } catch {
+        return { ok: false as const, reason: "the ticket's PIN could not be checked" };
+      }
+      if (!matches) {
+        state.failedPinAttempts += 1;
+        if (this.isLocked(state)) state.lockedAt = Date.now();
+        this.save();
+        const remaining = Math.max(0, GUEST_TICKET_MAX_FAILED_PINS - state.failedPinAttempts);
+        return remaining === 0
+          ? { ok: false, reason: "wrong PIN; the ticket is now locked", locked: true, remainingPinAttempts: 0 }
+          : { ok: false, reason: `wrong PIN (${remaining} attempts left)`, remainingPinAttempts: remaining };
+      }
+      if (ticket.record.mode === "read" && state.uses >= limits.maxUses) {
+        return { ok: false, reason: "all uses of the guest ticket are spent" };
+      }
+      state.uses += 1;
+      state.lastUsedAt = Date.now();
       this.save();
-      const remaining = Math.max(0, GUEST_TICKET_MAX_FAILED_PINS - state.failedPinAttempts);
-      return remaining === 0
-        ? { ok: false, reason: "wrong PIN; the ticket is now locked", locked: true, remainingPinAttempts: 0 }
-        : { ok: false, reason: `wrong PIN (${remaining} attempts left)`, remainingPinAttempts: remaining };
-    }
-    if (ticket.record.mode === "read" && state.uses >= limits.maxUses) {
-      return { ok: false, reason: "all uses of the guest ticket are spent" };
-    }
-    state.uses += 1;
-    state.lastUsedAt = Date.now();
-    this.save();
-    return { ok: true, ticketId: ticket.ticketId };
+      return { ok: true as const, ticketId: ticket.ticketId };
+    });
   }
 
   async isActive(ticketId: string, signingPublicKey: string): Promise<boolean> {

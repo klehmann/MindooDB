@@ -135,6 +135,27 @@ export class GuestTicketSession {
     return new GuestTicketSession(options, signingKey, signingPublicKey, transportKeys.privateKey, auth.data.token);
   }
 
+  /** The ticket this session signed in with (from the token). */
+  get ticketId(): string {
+    try {
+      const payload = JSON.parse(atob(this.token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))) as { guestTicketId?: string };
+      return payload.guestTicketId ?? "";
+    } catch {
+      return "";
+    }
+  }
+
+  /** The crypto adapter the session was opened with. */
+  get cryptoAdapter(): CryptoAdapter {
+    return this.options.cryptoAdapter;
+  }
+
+  /** Sign bytes with the ticket key (entry signatures of a deposit). */
+  async sign(bytes: Uint8Array): Promise<Uint8Array> {
+    const subtle = this.options.cryptoAdapter.getSubtle();
+    return new Uint8Array(await subtle.sign({ name: "Ed25519" }, this.signingKey, bytes.slice()));
+  }
+
   /**
    * A store for the ticket's database on the server, authenticated with this
    * session's token. Deposit: `pushChangesTo(store)` from a local database

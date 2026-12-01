@@ -784,6 +784,25 @@ export class BaseMindooTenant implements MindooTenant {
    * deposit keys. Who can decrypt is decided by the group documents in those
    * databases, which the caller updates together with this.
    */
+  /**
+   * A fresh symmetric key for a document shared with a guest through a read
+   * ticket (docs/accesscontrol.md §6.14): stored in this device's key bag
+   * under `keyId` (save the key bag afterwards), returned once as
+   * `contentKey` (base64url) for the link fragment. Create the shared
+   * document with `decryptionKeyId: keyId`; only holders of the link (and
+   * this key bag) can decrypt it.
+   */
+  async createGuestShareKey(): Promise<{ keyId: string; contentKey: string }> {
+    const key = this.cryptoAdapter.getRandomValues(new Uint8Array(32));
+    const idBytes = this.cryptoAdapter.getRandomValues(new Uint8Array(12));
+    const keyId = `gshare_${Array.from(idBytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    await this.keyBag.set("doc", this.tenantId, keyId, key, Date.now());
+    let binary = "";
+    for (let i = 0; i < key.length; i++) binary += String.fromCharCode(key[i]);
+    const contentKey = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return { keyId, contentKey };
+  }
+
   async publishPersonalShares(input: {
     depositKeys?: Record<string, shares.PersonalShareDepositKey>;
     delegates?: shares.PersonalShareDelegate[];

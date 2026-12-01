@@ -13,6 +13,7 @@ import type { ServerStoreProvider } from "../../server/ServerDataStore";
 import type { StoreType } from "../../server/types";
 import { FsServerDataStore } from "./FsServerDataStore";
 import { StoreFactory } from "./StoreFactory";
+import { GuestTicketPinWorkerPool } from "./GuestTicketPinWorker";
 
 export {
   SimpleMindooDirectory,
@@ -82,7 +83,10 @@ export class TenantManager extends CoreTenantManager {
 
   constructor(dataDir: string, serverPassword?: string) {
     const dataStore = new FsServerDataStore(ensureDataDir(dataDir));
+    // Guest ticket PINs (Argon2id) in worker threads, off the event loop.
+    const pinWorkers = new GuestTicketPinWorkerPool();
     super({
+      guestTicketPinVerifier: (pin, hash) => pinWorkers.verify(pin, hash),
       dataStore,
       storeProvider: new NodeServerStoreProvider(dataDir, dataStore),
       cryptoAdapter: new NodeCryptoAdapter(),

@@ -1263,6 +1263,12 @@ export interface MindooTenant {
    * "Delegation"): delegates and their rights, and the deposit keys. Fields
    * left out are kept from the previous record.
    */
+  /**
+   * A symmetric key for a document shared with a guest through a read ticket
+   * (docs/accesscontrol.md §6.14): kept in the key bag under `keyId`, returned
+   * once as `contentKey` (base64url) for the link.
+   */
+  createGuestShareKey?(): Promise<{ keyId: string; contentKey: string }>;
   publishPersonalShares?(input: {
     depositKeys?: Record<string, import("./personalShares").PersonalShareDepositKey>;
     delegates?: import("./personalShares").PersonalShareDelegate[];

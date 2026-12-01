@@ -22,6 +22,8 @@ import { validateAccessPolicy } from "../core/accesscontrol/types";
 import { parsePolicyDoc } from "../core/accesscontrol/directoryProjection";
 import { GuestTicketService } from "../server/GuestTicketService";
 import { MemoryServerDataStore } from "../server/ServerDataStore";
+import { GuestTicketPinWorkerPool } from "../node/server/GuestTicketPinWorker";
+import { decodeGuestLink, encodeGuestLink } from "../guest/guestLink";
 
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
 const rand = (n: number) => new Uint8Array(randomBytes(n));
@@ -200,5 +202,59 @@ describe("GuestTicketService (server bookkeeping)", () => {
     expect(service.recordDeposit("t1", { isCreate: true, bytes: 1 }, limits)).toMatch(/2 document/);
     // Another ticket has its own counters.
     expect(service.recordDeposit("t2", { isCreate: true, bytes: 100 }, limits)).toBeNull();
+  });
+
+  test("parallel wrong PINs are counted one after the other: never more than five guesses", async () => {
+    const directory = stub();
+    const service = new GuestTicketService(directory, new MemoryServerDataStore(), "k");
+    const results = await Promise.all(Array.from({ length: 12 }, () => service.signIn(KEY, "0000")));
+    const guessed = results.filter((r) => !r.ok && "remainingPinAttempts" in r && r.remainingPinAttempts !== undefined);
+    expect(guessed).toHaveLength(GUEST_TICKET_MAX_FAILED_PINS);
+    expect(results.filter((r) => !r.ok && r.locked).length).toBe(12 - GUEST_TICKET_MAX_FAILED_PINS + 1);
+  });
+
+  test("the worker-thread verifier agrees with the inline one and keeps the event loop free", async () => {
+    const pool = new GuestTicketPinWorkerPool({ size: 2 });
+    try {
+      const hash = hashGuestTicketPin("Pin 2468", rand, { memoryKiB: 8192, iterations: 2 });
+      let ticks = 0;
+      const timer = setInterval(() => ticks++, 5);
+      const [right, wrong] = await Promise.all([pool.verify("pin2468", hash), pool.verify("pin2469", hash)]);
+      clearInterval(timer);
+      expect(right).toBe(true);
+      expect(wrong).toBe(false);
+      expect(ticks).toBeGreaterThan(0);
+      const service = new GuestTicketService(stub({ pin: hash }), new MemoryServerDataStore(), "k", {
+        verifyPin: (pin, h) => pool.verify(pin, h),
+      });
+      expect(await service.signIn(KEY, "PIN 2468")).toMatchObject({ ok: true });
+    } finally {
+      await pool.close();
+    }
+  });
+
+});
+
+describe("guest links", () => {
+  const pem = "-----BEGIN PUBLIC KEY-----\n" + "A".repeat(70) + "\n-----END PUBLIC KEY-----";
+  test("round trip; only https or loopback http servers", () => {
+    const link = {
+      mode: "upload" as const,
+      serverUrl: "https://sync.example.com",
+      tenantId: "acme",
+      displayName: "Jane Doe",
+      pinHint: "Ihr Geburtsdatum",
+      deposit: { ticketId: "abcdefghij0123456789", privateKey: "MC4CAQAwBQYDK2VwBCIEI", dbId: "mmail_g1", depositKey: pem },
+    };
+    const fragment = encodeGuestLink(link);
+    expect(fragment.startsWith("v1.")).toBe(true);
+    const decoded = decodeGuestLink(`#${fragment}`)!;
+    expect(decoded.deposit?.depositKey.replace(/\s+/g, "")).toBe(pem.replace(/\s+/g, ""));
+    expect({ ...decoded, deposit: undefined }).toEqual({ ...link, deposit: undefined });
+    expect(decodeGuestLink(encodeGuestLink({ ...link, serverUrl: "http://sync.example.com" }))).toBeNull();
+    expect(decodeGuestLink(encodeGuestLink({ ...link, serverUrl: "http://127.0.0.1:1661" }))?.serverUrl).toBe("http://127.0.0.1:1661");
+    expect(decodeGuestLink(encodeGuestLink({ ...link, serverUrl: "javascript:alert(1)" }))).toBeNull();
+    expect(decodeGuestLink("v1.garbage")).toBeNull();
+    expect(decodeGuestLink(encodeGuestLink({ ...link, deposit: undefined }))).toBeNull();
   });
 });

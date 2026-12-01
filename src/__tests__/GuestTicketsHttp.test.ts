@@ -22,6 +22,7 @@ import { MindooDBServer } from "../node/server/MindooDBServer";
 import { GuestTicketSession, GuestTicketSignInError } from "../appendonlystores/network/GuestTicketClient";
 import type { ClientNetworkContentAddressedStore } from "../appendonlystores/network/ClientNetworkContentAddressedStore";
 import { GUEST_TICKET_MAX_FAILED_PINS, guestTicketDepositPrefix } from "../core/guestTickets";
+import { depositGuestMessage, readGuestDocument, GUEST_DELIVERY_BY } from "../guest";
 import {
   type ContentAddressedStore,
   PUBLIC_INFOS_KEY_ID,
@@ -528,5 +529,79 @@ describe("guest tickets on a real server (HTTP)", () => {
     await pull(t.jane, "directory");
     const janeView = await pull(t.jane, t.janeMail);
     expect((await janeView.getDocument(id)).getData().subject).toBe(`hello from the guest (${id})`);
+  });
+
+  test("mindoodb/guest: a guest builds and deposits a message, Jane reads it as a delivery", async () => {
+    const t = await setup();
+    // The usual way: the ticket key is made by createGuestTicket and travels in the link.
+    const ticket = await issue(t, { mode: "deposit", dbId: t.janeMail, maxDocs: 2 });
+    expect(ticket.privateKeyPkcs8).toBeTruthy();
+    const session = await signIn(t, ticket.privateKeyPkcs8!);
+    expect(session.ticketId).toBe(ticket.ticketId);
+    const pdf = new Uint8Array(300 * 1024).map((_, i) => i % 251); // two chunks
+    const { docId, rejected } = await depositGuestMessage(session, {
+      dbId: t.janeMail,
+      depositPublicKey: t.depositKey.publicKeyPem,
+      message: {
+        from: { name: "Max Muster", email: "max@example.org" },
+        subject: "Unterlagen Steuererklärung",
+        textBody: "Anbei die Belege.\nGruß Max",
+        attachments: [{ name: "belege.pdf", type: "application/pdf", data: pdf }, { name: "note.txt", type: "text/plain", data: new TextEncoder().encode("hi") }],
+        ticketDisplayName: "Jane Doe",
+      },
+    });
+    expect(rejected).toEqual([]);
+    expect(docId.startsWith(guestTicketDepositPrefix(ticket.ticketId))).toBe(true);
+
+    const janeView = await pull(t.jane, t.janeMail, true);
+    const memo = await janeView.getDocument(docId);
+    const data = memo.getData() as Record<string, any>;
+    expect(String(data.subject)).toBe("Unterlagen Steuererklärung");
+    expect(String(data.type)).toBe("message");
+    expect(String(data.fromEmail)).toBe("max@example.org");
+    expect(String(data.textBody)).toContain("Anbei die Belege.");
+    expect(String(data.delivery.by)).toBe(GUEST_DELIVERY_BY);
+    expect(String(data.delivery.ticketId)).toBe(ticket.ticketId);
+    expect(data.localOnly).toBe(true);
+    expect(data.attachments.map((a: any) => String(a.fileName))).toEqual(["belege.pdf", "note.txt"]);
+    const refs = memo.getAttachments();
+    expect(refs.map((r) => r.fileName)).toEqual(["belege.pdf", "note.txt"]);
+    expect(Array.from(await memo.getAttachment(refs[0].attachmentId))).toEqual(Array.from(pdf));
+    expect(new TextDecoder().decode(await memo.getAttachment(refs[1].attachmentId))).toBe("hi");
+    const create = (await janeView.getStore().findNewEntriesForDoc([], docId)).find((m) => m.entryType === "doc_create")!;
+    const janeDirectory = (await t.jane.openDirectory()) as MindooTenantDirectory;
+    expect((await janeDirectory.getGuestTicketForSigningKey!(create.createdByPublicKey))?.ticketId).toBe(ticket.ticketId);
+  });
+
+  test("mindoodb/guest: a guest reads the shared document with the content key from the link", async () => {
+    const t = await setup();
+    const { keyId, contentKey } = await t.jane.createGuestShareKey!();
+    const share = await openDb(t.jane, t.janeShare);
+    const shared = await share.createDocument({
+      decryptionKeyId: keyId,
+      initialValues: { form: "share", subject: "Ihr Befund", textBody: "Alles in Ordnung." },
+      attachments: [{ data: new TextEncoder().encode("PDF bytes"), fileName: "befund.pdf", mimeType: "application/pdf" }],
+    });
+    await share.changeDoc(shared, (d) => {
+      d.getData().textBody = "Alles in Ordnung, Kontrolle in einem Jahr.";
+    });
+    await push(t.jane, t.janeShare);
+    await (await openDb(t.jane, t.janeShare)).pushChangesTo(await t.jane.connectToServer(baseUrl, t.janeShare, StoreKind.attachments), {
+      storeKind: StoreKind.attachments,
+    });
+    const ticket = await issue(t, { mode: "read", dbId: t.janeShare, docId: shared.getId() });
+    const session = await signIn(t, ticket.privateKeyPkcs8!);
+    const doc = await readGuestDocument(session, { dbId: t.janeShare, docId: shared.getId(), contentKey });
+    expect(doc.data.subject).toBe("Ihr Befund");
+    expect(doc.data.textBody).toBe("Alles in Ordnung, Kontrolle in einem Jahr.");
+    expect(doc.attachments.map((a) => [a.fileName, new TextDecoder().decode(a.data)])).toEqual([["befund.pdf", "PDF bytes"]]);
+    // A wrong key does not open it.
+    await expect(
+      readGuestDocument(await signIn(t, ticket.privateKeyPkcs8!).catch(() => session), {
+        dbId: t.janeShare,
+        docId: shared.getId(),
+        contentKey: new Uint8Array(32),
+      }),
+    ).rejects.toThrow();
   });
 });

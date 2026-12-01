@@ -36,7 +36,7 @@ import type {
 } from "../appendonlystores/network/ServerNetworkContentAddressedStore";
 import { PurgedDocRegistry } from "./PurgedDocRegistry";
 import { GuestTicketService } from "./GuestTicketService";
-import type { GuestTicketAccess, GuestTicketInfo, GuestTicketStatus } from "../core/guestTickets";
+import type { GuestTicketAccess, GuestTicketInfo, GuestTicketPinHash, GuestTicketStatus } from "../core/guestTickets";
 import type { JoinRequestTenantAccess } from "./JoinRequestService";
 import { JOIN_REQUESTS_DB_ID } from "../core/joinrequests/types";
 import { purgeDocumentHistoryFromStores } from "../core/appendonlystores/purgeDocumentHistory";
@@ -715,6 +715,12 @@ export interface TenantManagerOptions {
    * the registration does not name one (default `"file"`).
    */
   defaultStoreTypeForNewTenants?: StoreType;
+  /**
+   * Where guest ticket PINs are checked (Argon2id, docs/accesscontrol.md
+   * §6.14). Absent: inline on the request's thread. The Node server passes a
+   * worker-thread pool.
+   */
+  guestTicketPinVerifier?: (pin: string, hash: GuestTicketPinHash) => Promise<boolean>;
 }
 
 /** Usage of one tenant, for unloading idle tenants (see {@link TenantManager.evictIdleTenants}). */
@@ -744,6 +750,7 @@ export interface ExecutePendingPurgesOptions {
  * - Runtime management of trusted servers
  */
 export class TenantManager {
+  private readonly guestTicketPinVerifier?: (pin: string, hash: GuestTicketPinHash) => Promise<boolean>;
   private readonly dataStore: ServerDataStore;
   private readonly storeProvider: ServerStoreProvider;
   private serverPassword: string | undefined;
@@ -794,6 +801,7 @@ export class TenantManager {
     this.jwtSecretForTenant = options.jwtSecretForTenant;
     this.publicInfosKeysResolver = options.publicInfosKeysResolver;
     this.defaultStoreTypeForNewTenants = options.defaultStoreTypeForNewTenants ?? "file";
+    this.guestTicketPinVerifier = options.guestTicketPinVerifier;
 
     // Load global server identity
     const identityJson = this.dataStore.readText(SERVER_IDENTITY_KEY);
@@ -2405,6 +2413,7 @@ export class TenantManager {
       directory as unknown as CompositeMindooDirectory,
       this.dataStore,
       `${this.tenantKey(tenantId)}/guest-tickets.json`,
+      this.guestTicketPinVerifier ? { verifyPin: this.guestTicketPinVerifier } : undefined,
     );
     const authService = new AuthenticationService(
       this.cryptoAdapter,
