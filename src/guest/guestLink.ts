@@ -152,6 +152,9 @@ export function decodeGuestLink(fragment: string): GuestLink | null {
 export function webCryptoAdapter(crypto: Crypto = globalThis.crypto): CryptoAdapter {
   return {
     getSubtle: () => crypto.subtle,
-    getRandomValues: (array: Uint8Array) => crypto.getRandomValues(array),
+    getRandomValues: (array: Uint8Array) => {
+      crypto.getRandomValues(array as Uint8Array<ArrayBuffer>);
+      return array;
+    },
   };
 }

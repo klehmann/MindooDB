@@ -13,7 +13,7 @@ import { Worker } from "worker_threads";
 import { availableParallelism, cpus } from "os";
 
 import type { GuestTicketPinHash } from "../../core/guestTickets";
-import { guestTicketPinParamsAcceptable, normalizeGuestTicketPin } from "../../core/guestTickets";
+import { guestTicketPinParamsAcceptable, normalizeGuestTicketPin, verifyGuestTicketPin } from "../../core/guestTickets";
 
 /** Longest a PIN check may take before it counts as failed (busy server). */
 const PIN_CHECK_TIMEOUT_MS = 30_000;
@@ -56,12 +56,19 @@ export class GuestTicketPinWorkerPool {
   private jobs = new Map<number, Job>();
   private jobId = 0;
   private readonly size: number;
-  private readonly modulePath: string;
+  /** Null when the module cannot be located (a bundled server): then PINs are checked inline. */
+  private readonly modulePath: string | null;
 
   constructor(options?: { size?: number }) {
     const cores = typeof availableParallelism === "function" ? availableParallelism() : cpus().length;
     this.size = Math.max(1, Math.min(options?.size ?? 2, cores));
-    this.modulePath = require.resolve("../../core/crypto/argon2id");
+    let modulePath: string | null = null;
+    try {
+      modulePath = require.resolve("../../core/crypto/argon2id");
+    } catch {
+      console.warn("[GuestTicketPinWorkerPool] Argon2id module not found next to the server; checking PINs inline");
+    }
+    this.modulePath = modulePath;
   }
 
   private worker(): Worker {
@@ -96,6 +103,7 @@ export class GuestTicketPinWorkerPool {
   /** Same result as `verifyGuestTicketPin`, computed in a worker thread. */
   async verify(pin: string, hash: GuestTicketPinHash): Promise<boolean> {
     if (!guestTicketPinParamsAcceptable(hash)) throw new Error("guest ticket: PIN parameters out of bounds");
+    if (!this.modulePath) return verifyGuestTicketPin(pin, hash);
     const expected = fromBase64(hash.hash);
     const params = {
       memoryKiB: hash.memoryKiB,

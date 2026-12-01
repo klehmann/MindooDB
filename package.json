@@ -52,6 +52,10 @@
       "types": "./dist/guest/index.d.ts",
       "default": "./dist/guest/index.js"
     },
+    "./guest/link": {
+      "types": "./dist/guest/guestLink.d.ts",
+      "default": "./dist/guest/guestLink.js"
+    },
     "./reactnative": "./dist/reactnative/index.js",
     "./sqlite": {
       "types": "./dist/sqlite/index.d.ts",
