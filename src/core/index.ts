@@ -451,6 +451,12 @@ export {
   type SqliteDocStateTableOptions,
 } from "./cache/DocStateTable";
 export {
+  collationKey,
+  compareCollated,
+  resolveCollation,
+  type CollationName,
+} from "./collation/collationKey";
+export {
   CacheManager,
   type ICacheable,
   type CacheManagerOptions,
