@@ -711,6 +711,31 @@ describe("System Admin Security", () => {
     });
   });
 
+  describe("CORS defaults", () => {
+    let setup: TestSetup;
+    const port = 4019;
+    const previousCorsOrigin = process.env.MINDOODB_CORS_ORIGIN;
+
+    beforeAll(async () => {
+      delete process.env.MINDOODB_CORS_ORIGIN;
+      setup = await createTestSetup(port, cryptoAdapter, factory);
+    });
+
+    afterAll(async () => {
+      await teardownTestSetup(setup);
+      if (previousCorsOrigin !== undefined) process.env.MINDOODB_CORS_ORIGIN = previousCorsOrigin;
+    });
+
+    test("without MINDOODB_CORS_ORIGIN the built-in Haven origins are allowed, others are not", async () => {
+      for (const origin of ["https://haven.mindoodb.com", "https://haven-ext.mindoodb.com", "https://mindoodb-haven-develop.pages.dev"]) {
+        const response = await fetch(`${setup.baseUrl}/health`, { headers: { Origin: origin } });
+        expect(response.headers.get("access-control-allow-origin")).toBe(origin);
+      }
+      const other = await fetch(`${setup.baseUrl}/health`, { headers: { Origin: "https://evil.example.com" } });
+      expect(other.headers.get("access-control-allow-origin")).toBeNull();
+    });
+  });
+
   describe("Wildcard Tenant Creation Authorization", () => {
     let setup: TestSetup;
     const port = 4010;

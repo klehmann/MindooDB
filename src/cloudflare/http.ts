@@ -5,6 +5,7 @@
  * module mirrors their observable behaviour for the MindooDB API.
  */
 
+import { resolveCorsOrigins } from "../server/corsOrigins";
 import { BINARY_ENTRIES_CONTENT_TYPE } from "../core/appendonlystores/network/binaryEntryFraming";
 import { StoreKind } from "../core/appendonlystores/types";
 import { SYNC_ROUTES, type SyncRouteName } from "../server/http/MindooDBServerCore";
@@ -245,11 +246,9 @@ const SECURITY_HEADERS: Record<string, string> = {
   "x-xss-protection": "0",
 };
 
+/** The allowed origins for `MINDOODB_CORS_ORIGIN` (defaults when unset, `none` = off; see server/corsOrigins). */
 export function parseCorsOrigins(raw: string | undefined): string[] {
-  return (raw ?? "")
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
+  return resolveCorsOrigins(raw);
 }
 
 /**

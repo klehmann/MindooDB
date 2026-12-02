@@ -12,7 +12,7 @@
   "cloudflare": {
     "bindings": {
       "MINDOODB_CORS_ORIGIN": {
-        "description": "Comma-separated browser origins allowed to call the server, e.g. https://haven.example.com. Leave empty to disable CORS."
+        "description": "Comma-separated browser origins allowed to call the server, e.g. https://haven.example.com; replaces the built-in Haven origins. Leave empty for the built-in ones, none to disable CORS."
       },
       "MINDOODB_JSON_BODY_LIMIT": {
         "description": "Maximum JSON request body, e.g. 5mb."

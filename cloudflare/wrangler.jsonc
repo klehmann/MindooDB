@@ -50,7 +50,8 @@
   "triggers": { "crons": ["* * * * *"] },
 
   "vars": {
-    // Comma-separated origins allowed to call the API from a browser (e.g. Haven).
+    // Browser origins allowed to call the API. Empty: the built-in Haven origins
+    // (src/server/corsOrigins.ts). A comma-separated list replaces them; "none" = off.
     "MINDOODB_CORS_ORIGIN": "",
     "MINDOODB_JSON_BODY_LIMIT": "5mb"
   },

@@ -131,9 +131,12 @@ path, so the host name only needs to reach the Worker.
 
 ### Browser clients
 
-Set `MINDOODB_CORS_ORIGIN` in `wrangler.jsonc` to the origins of your web
-apps, comma-separated, e.g.
-`"https://haven.example.com,http://localhost:4174"`, and deploy. Set it in
+Left empty, `MINDOODB_CORS_ORIGIN` allows the built-in origins
+(`http://localhost:4173`, `http://localhost:4174`, `http://localhost:4175`, `https://haven.mindoodb.com`, `https://mindoodb-haven-develop.pages.dev`, `https://haven-ext.mindoodb.com`). To allow others, set it in `wrangler.jsonc` to the
+origins of your web apps, comma-separated, e.g.
+`"https://haven.example.com,http://localhost:4174"`, and deploy: the list
+replaces the defaults (repeat the ones you want to keep); `none` turns CORS
+off. Set it in
 `wrangler.jsonc` rather than in the dashboard: every `wrangler deploy`
 replaces the dashboard's variables with the ones in the file. Native apps and
 Node clients do not need it.

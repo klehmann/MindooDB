@@ -813,7 +813,7 @@ extra field) for human-readable notes. Entries are matched solely by
 | `MINDOODB_SERVER_PASSWORD_FILE` | No | Path to a file whose contents are the server password (trimmed). If set, **used instead of** `MINDOODB_SERVER_PASSWORD`. Prefer for Docker: env only holds the path, not the secret. |
 | `MINDOODB_DEFAULT_STORE_TYPE` | No | Store type written into the `config.json` of a **newly registered** tenant: `sqlite` (default), `file` or `inmemory`. Existing tenants keep the type in their `config.json`. See [Store types](#store-types-defaultstoretype-databasestores). |
 | `MINDOODB_SYSTEM_ADMIN_PASSWORD` | No | For `server:add-to-network`: password for `--identity` (if not using `--password-file` or interactive prompt). May be visible in `ps` on shared hosts. |
-| `MINDOODB_CORS_ORIGIN` | No | Allowed CORS origin or comma-separated allowlist (e.g., `https://app.example.com` or `http://localhost:4174,https://otherserver.com`). If not set, CORS is disabled. |
+| `MINDOODB_CORS_ORIGIN` | No | Browser origins allowed to call the API (CORS). Not set or empty: the built-in defaults `http://localhost:4173`, `http://localhost:4174`, `http://localhost:4175`, `https://haven.mindoodb.com`, `https://mindoodb-haven-develop.pages.dev`, `https://haven-ext.mindoodb.com` (Haven, its develop preview, the guest pages of secured links, Haven's local dev servers). A comma-separated list **replaces** the defaults (e.g. `https://app.example.com` or `http://localhost:4174,https://otherserver.com`; repeat the defaults you want to keep). `none` turns CORS off. |
 | `MINDOODB_ACCEPT_LEGACY_CHALLENGE_SIGNATURES` | No | `0` or `false` refuses logins from clients that predate the v2 login-challenge signing domain (MindooDB before 0.0.87). Unset, they are accepted and the server logs each kind of such login (sync, device discovery, system admin, peer) at most once an hour with a count. Switch it off once that log line stays away. |
 | `MINDOODB_ADMIN_ALLOWED_IPS` | No | Optional comma-separated client IPs/CIDRs allowed to call **`/system/*`** (all system admin routes, including `/system/auth/*`). If unset or `*`, any source IP may reach `/system/*` (JWT + `config.json` capabilities still apply). Example: `127.0.0.1,::1,172.23.248.0/24,2001:db8::/32`. Behind a reverse proxy, set `MINDOODB_TRUST_PROXY` so `req.ip` is the real client. |
 | `MINDOODB_TRUST_PROXY` | Behind a proxy | Express `trust proxy` setting, so `req.ip` is the client rather than the proxy. Use the number of proxies in front of the server (`1` behind Cloudflare alone, `2` when nginx also fronts the origin), a comma-separated list of trusted addresses/CIDRs, or `loopback`. Unset means no proxy is trusted. Avoid `true`: it trusts the whole `X-Forwarded-For` chain, letting a client spoof its address and bypass per-IP limits. |
@@ -1011,7 +1011,7 @@ The server includes the following hardening measures:
 - **Input validation** -- all identifiers (tenantId, dbId, serverName) are validated to prevent path traversal. Only lowercase alphanumeric characters and hyphens are allowed, max 64 characters. Tenant IDs that collide with server route prefixes (`admin`, `health`, `statics`) are rejected as reserved names.
 - **Rate limiting** -- tiered limits returning `429 Too Many Requests` when exceeded. Auth (120/min) and sync (3000/min) are keyed on tenant + authenticated principal + client address, so users behind one NAT or CDN do not spend each other's budgets; system endpoints (30/min) and the global fallback are keyed on the address alone. See [Rate limits](#rate-limits).
 - **Security headers** -- `helmet` middleware sets X-Content-Type-Options, X-Frame-Options, Content-Security-Policy, Strict-Transport-Security, and others.
-- **CORS** -- disabled by default. Set `MINDOODB_CORS_ORIGIN` to allow one specific origin or a comma-separated allowlist of origins.
+- **CORS** -- allows the built-in Haven origins by default (see `MINDOODB_CORS_ORIGIN`). Set `MINDOODB_CORS_ORIGIN` to a comma-separated allowlist to replace them, or to `none` to turn CORS off.
 - **Constant-time key comparison** -- tenant creation API keys are compared using `crypto.timingSafeEqual()` where applicable.
 - **Error sanitization** -- internal errors never leak file paths or stack traces to clients. Only known auth/validation errors return specific messages.
 - **Request size limits** -- JSON body limited to 5MB. Array sizes capped (100k IDs, 10k entries for putEntries).
@@ -1271,7 +1271,8 @@ Environment variables and CLI flags can be added to `docker-compose.override.yml
 services:
   mindoodb:
     environment:
-      MINDOODB_CORS_ORIGIN: "http://localhost:4174,https://otherserver.com"
+      # Replaces the built-in Haven origins; leave it out to keep them.
+      MINDOODB_CORS_ORIGIN: "https://haven.mindoodb.com,https://haven-ext.mindoodb.com,https://otherserver.com"
       MINDOODB_ADMIN_ALLOWED_IPS: "127.0.0.1,10.0.0.0/8"
       # One proxy in front (e.g. Cloudflare); use 2 if nginx also fronts the origin.
       MINDOODB_TRUST_PROXY: "1"
