@@ -2738,12 +2738,85 @@ export class BaseMindooDB implements MindooDB {
       written++;
     }
 
+    await this.advanceCursorPastLocalWrites();
+
     // Write metadata checkpoint
     const meta = this.exportMetadataCheckpoint();
     await store.put("db-meta", prefix, meta);
     written++;
 
     return written;
+  }
+
+  /**
+   * Move {@link processedEntryCursor} past entries this instance wrote and
+   * indexed itself.
+   *
+   * Local writes index their documents directly but leave the cursor where
+   * the last {@link syncStoreChanges} put it, so the next sync (at the latest
+   * on the next open) re-reads every local entry since then: after a bulk
+   * import of a million documents, one full store scan. Here the cursor
+   * walks forward over the entries right behind it as long as each one is a
+   * local entry that is indexed already; the first other entry (from a pull,
+   * another writer, or a local write that has not been indexed yet) stops
+   * the walk and is left to the next sync.
+   *
+   * Runs inside the sync coalescing slot, so it never interleaves with a
+   * sync run over the same cursor.
+   */
+  private async advanceCursorPastLocalWrites(): Promise<void> {
+    if (
+      this.locallyIndexedEntryIds.size === 0 ||
+      this.isTimeTravelMode() ||
+      this.sealedIngestDepth > 0 ||
+      this.syncStoreChangesInFlight !== null ||
+      !this.supportsCursorScan(this.store)
+    ) {
+      return;
+    }
+    const run = (async () => {
+      let cursor = this.processedEntryCursor;
+      let advanced = false;
+      while (this.locallyIndexedEntryIds.size > 0) {
+        const page = await this.store.scanEntriesSince!(cursor, 1000);
+        let blocked = false;
+        for (const entry of page.entries) {
+          if (!this.isIndexedLocalEntry(entry) || entry.receiptOrder === undefined) {
+            blocked = true;
+            break;
+          }
+          this.locallyIndexedEntryIds.delete(entry.id);
+          cursor = { receiptOrder: entry.receiptOrder, id: entry.id };
+          advanced = true;
+        }
+        if (blocked || !page.hasMore || page.entries.length === 0) {
+          break;
+        }
+      }
+      if (advanced) {
+        this.processedEntryCursor = cursor;
+        this.cacheMetaDirty = true;
+      }
+    })();
+    this.syncStoreChangesInFlight = run.finally(() => {
+      this.syncStoreChangesInFlight = null;
+    });
+    await this.syncStoreChangesInFlight;
+  }
+
+  /** Whether `entry` was written by this instance and its document indexed with it. */
+  private isIndexedLocalEntry(entry: StoreEntryMetadata): boolean {
+    if (!this.locallyIndexedEntryIds.has(entry.id)) {
+      return false;
+    }
+    if (this.getDocIndexPosition(entry.docId) === undefined) {
+      return false;
+    }
+    if (!this.isDocumentReplayEntry(entry)) {
+      return true;
+    }
+    const parsed = parseDocEntryId(entry.id);
+    return parsed !== null && this.getEntryIdForAutomergeHash(entry.docId, parsed.automergeHash) === entry.id;
   }
 
   /**
