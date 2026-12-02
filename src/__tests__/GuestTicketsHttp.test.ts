@@ -604,4 +604,19 @@ describe("guest tickets on a real server (HTTP)", () => {
       }),
     ).rejects.toThrow();
   });
+
+  test("a read ticket and its reply ticket pushed together both sign in, in any order", async () => {
+    const t = await setup();
+    const share = await openDb(t.jane, t.janeShare);
+    const shared = await share.createDocument({ initialValues: { subject: "Ihr Befund" } });
+    await push(t.jane, t.janeShare);
+    const directory = (await t.jane.openDirectory()) as MindooTenantDirectory;
+    const common = { displayName: "Jane Doe", pin: PIN, pinParams: PIN_PARAMS, expiresAt: Date.now() + 24 * 60 * 60 * 1000 };
+    const read = await directory.createGuestTicket!({ ...common, mode: "read", dbId: t.janeShare, docId: shared.getId(), maxUses: 25 } as never);
+    const reply = await directory.createGuestTicket!({ ...common, mode: "deposit", dbId: t.janeMail, maxDocs: 10 } as never);
+    // One push carries both tickets (what Haven does for a secured message).
+    await push(t.jane, USER_DIRECTORY_DB_ID);
+    expect((await signIn(t, read.privateKeyPkcs8!)).ticketId).toBe(read.ticketId);
+    expect((await signIn(t, reply.privateKeyPkcs8!)).ticketId).toBe(reply.ticketId);
+  });
 });
