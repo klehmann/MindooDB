@@ -218,9 +218,10 @@ async function timed<T>(work: () => Promise<T>): Promise<{ ms: number; value?: T
 }
 
 /** BENCH_PROFILE=<dir>: write a CPU profile of a phase there. */
-async function startProfile(): Promise<(label: string) => Promise<void>> {
+async function startProfile(phase: string): Promise<(label: string) => Promise<void>> {
   const dir = process.env.BENCH_PROFILE;
-  if (!dir) return async () => {};
+  const phases = (process.env.BENCH_PROFILE_PHASES ?? "warm").split(",");
+  if (!dir || !phases.includes(phase)) return async () => {};
   const session = new Session();
   session.connect();
   await session.post("Profiler.enable");
@@ -308,7 +309,7 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       storeFactory = new NodeSqliteStoreFactory(dir);
       docStateTable = INDEX_SQLITE ? openDocStateTable(dir) : null;
       let heap0 = heapMb();
-      const stop = await startProfile();
+      const stop = await startProfile("warm");
       const warm = await timed(async () => {
         const t0 = performance.now();
         tenant = (await openTenant(storeFactory, cacheStoreFor(), identity)).tenant;
@@ -340,7 +341,9 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       // Summary
       heap0 = heapMb();
       const summary = db.getSummaryStore!();
+      const stopSummary = await startProfile("summary");
       const built = await timed(async () => summary.update());
+      await stopSummary("summary");
       log(`summary build: ${s(built.ms)}, ${summary.getSize()} entries, heap +${(heapMb() - heap0).toFixed(0)} MB${built.error ? `, FAILED ${built.error}` : ""}`);
 
       // Query
