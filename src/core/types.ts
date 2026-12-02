@@ -2522,6 +2522,17 @@ export interface IterateChangesOptions {
    * persisted regardless, since it fills L2 anyway.
    */
   persistLoadedDocuments?: boolean;
+
+  /**
+   * @internal In-process consumers only (not serializable). Called for each
+   * visible document before it is loaded; a value other than `undefined`
+   * means the caller already holds what it needs for this state
+   * (`changeSeq`) of the document. The document is then not loaded: the
+   * result carries a placeholder document and the value as
+   * {@link ProcessChangesResult.prepared}. Used by the summary buffer for
+   * documents it extracted when they were written.
+   */
+  preparedDocument?: (docId: string, changeSeq: number) => unknown;
 }
 
 /**
@@ -4880,6 +4891,13 @@ export interface ProcessChangesResult {
    * The cursor position of this document
    */
   cursor: ProcessChangesCursor;
+
+  /**
+   * @internal Set when {@link IterateChangesOptions.preparedDocument}
+   * returned a value for this document: `doc` is then a placeholder without
+   * data.
+   */
+  prepared?: unknown;
 }
 
 /**
