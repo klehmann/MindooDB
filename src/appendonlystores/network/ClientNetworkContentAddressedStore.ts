@@ -884,6 +884,19 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
   }
 
   /**
+   * A 5-minute ticket for the server operator's mail relay, with this store's
+   * authenticated session (server/relayTickets.ts). Throws when the server
+   * does not issue tickets (503) or the transport cannot ask for one.
+   */
+  async requestRelayTicket(): Promise<{ ticket: string; expiresAt: number }> {
+    if (!this.transport.requestRelayTicket) {
+      throw new Error("This connection cannot request relay tickets");
+    }
+    const token = await this.ensureAuthenticated();
+    return await this.transport.requestRelayTicket(token);
+  }
+
+  /**
    * Ensure we have a valid access token, authenticating if necessary.
    */
   /**

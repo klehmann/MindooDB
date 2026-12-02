@@ -48,6 +48,13 @@ import type {
  */
 export interface NetworkTransport {
   /**
+   * A short-lived ticket for the server operator's mail relay
+   * (`POST /:tenantId/relay-tickets`, server/relayTickets.ts). Optional:
+   * transports that cannot reach it leave it out.
+   */
+  requestRelayTicket?(token: string): Promise<{ ticket: string; expiresAt: number }>;
+
+  /**
    * Optional stable identifier for this transport (e.g. the server URL).
    * Used for local cache scoping so the same DB opened against different
    * servers produces different cache entries.

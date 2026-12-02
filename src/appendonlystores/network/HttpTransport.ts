@@ -207,6 +207,21 @@ export class HttpTransport implements NetworkTransport {
     };
   }
 
+  async requestRelayTicket(token: string): Promise<{ ticket: string; expiresAt: number }> {
+    const response = await fetch(`${this.baseUrl}/relay-tickets`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { error?: string } | null;
+      throw new NetworkError(
+        response.status === 401 ? NetworkErrorType.INVALID_TOKEN : NetworkErrorType.SERVER_ERROR,
+        body?.error ?? `Relay ticket request failed (${response.status})`,
+      );
+    }
+    return (await response.json()) as { ticket: string; expiresAt: number };
+  }
+
   async getCapabilities(token: string): Promise<NetworkSyncCapabilities> {
     try {
       const response = await this.fetchWithRetry(
