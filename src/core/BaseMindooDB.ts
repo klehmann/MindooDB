@@ -6718,6 +6718,7 @@ export class BaseMindooDB implements MindooDB {
         internalDoc.awaitingWitness ?? false,
         internalDoc.witnessed ?? false,
       );
+      this.prepareSummaryEntry(internalDoc);
       results[index] = this.wrapDocument(internalDoc);
     }
 
@@ -7218,6 +7219,7 @@ export class BaseMindooDB implements MindooDB {
       awaitingWitness,
       witnessed,
     );
+    this.prepareSummaryEntry(internalDoc);
     this.markDocDirty(docId);
 
     this.logger.info(`Document ${docId} created successfully`);
@@ -14776,6 +14778,7 @@ export class BaseMindooDB implements MindooDB {
       internalDoc.witnessed,
       true,
     );
+    this.prepareSummaryEntry(internalDoc);
     if (recipients) {
       internalDoc.sealedRecipients = recipients;
     }
@@ -15213,6 +15216,7 @@ export class BaseMindooDB implements MindooDB {
     lookahead: { reader: ChangefeedReader<DocumentIndexEntry> | null },
     idPrefix?: readonly string[],
     persist: boolean = true,
+    preparedDocument?: (docId: string, changeSeq: number) => unknown,
   ): Promise<number> {
     const windowSize = this.iteratePrefetchWindowDocs;
     if (windowSize <= 0) {
@@ -15250,6 +15254,10 @@ export class BaseMindooDB implements MindooDB {
       }
       const docId = entry.docId;
       if (seen.has(docId) || this.docCache.has(docId)) {
+        continue;
+      }
+      // The iteration will not load documents its caller already prepared.
+      if (preparedDocument?.(docId, entry.changeSeq) !== undefined) {
         continue;
       }
       seen.add(docId);
@@ -15835,6 +15843,7 @@ export class BaseMindooDB implements MindooDB {
     };
     const idPrefix = this.normalizeIdPrefixFilter(options?.idPrefix);
     const persistLoaded = options?.persistLoadedDocuments !== false;
+    const preparedDocument = options?.preparedDocument;
     this.logger.debug(
       `Starting iteration from cursor ${JSON.stringify(actualCursor)}`,
     );
@@ -15857,6 +15866,7 @@ export class BaseMindooDB implements MindooDB {
         lookahead,
         idPrefix,
         persistLoaded,
+        preparedDocument,
       );
     };
     await prefetchAhead();
@@ -15906,6 +15916,24 @@ export class BaseMindooDB implements MindooDB {
           };
           yieldedDocuments++;
           yield { doc: this.buildDeletedDoc(entry), cursor: deletedCursor };
+          await prefetchAhead();
+          continue;
+        }
+
+        const prepared = preparedDocument?.(entry.docId, entry.changeSeq);
+        if (prepared !== undefined) {
+          // The caller extracted this state when it was written: no load.
+          yieldedDocuments++;
+          yield {
+            doc: this.buildPreparedDoc(entry),
+            cursor: {
+              changeSeq: entry.changeSeq,
+              lastModified: entry.lastModified,
+              docId: entry.docId,
+              feedEpoch: this.changeFeedEpoch,
+            },
+            prepared,
+          };
           await prefetchAhead();
           continue;
         }
@@ -19122,6 +19150,41 @@ export class BaseMindooDB implements MindooDB {
    * that need the last state of a deleted document can use
    * {@link iterateDocumentHistory} or {@link getDocumentAtTimestamp}.
    */
+  /** Shared empty payload of placeholder documents (never changed). */
+  private emptyPayload: AutomergeTypes.Doc<MindooDocPayload> | null = null;
+
+  /** Placeholder for a document its iteration consumer prepared (no data). */
+  private buildPreparedDoc(entry: DocumentIndexEntry): MindooDoc {
+    this.emptyPayload ??= Automerge.init<MindooDocPayload>();
+    return this.wrapDocument({
+      id: entry.docId,
+      doc: this.emptyPayload,
+      createdAt: 0,
+      lastModified: entry.lastModified,
+      decryptionKeyId: entry.decryptionKeyId,
+      isDeleted: false,
+      awaitingWitness: entry.awaitingWitness ?? false,
+      witnessed: entry.witnessed ?? false,
+    });
+  }
+
+  /**
+   * Hand a document the user just wrote to the summary buffer while it is
+   * in memory (see DocumentSummaryStore.prepareDocument). Call after
+   * updateIndex, so the index holds the document's new changefeed position.
+   */
+  private prepareSummaryEntry(internalDoc: InternalDoc): void {
+    const store = this.summaryStore;
+    if (!store || internalDoc.isDeleted) {
+      return;
+    }
+    const entry = this.index.get(internalDoc.id);
+    if (!entry || entry.isDeleted || entry.accessState !== "visible" || entry.lastModified !== internalDoc.lastModified) {
+      return;
+    }
+    store.prepareDocument(internalDoc.id, this.wrapDocument(internalDoc), entry.changeSeq);
+  }
+
   private buildDeletedDoc(entry: DocumentIndexEntry): MindooDoc {
     const internalDoc: InternalDoc = {
       id: entry.docId,

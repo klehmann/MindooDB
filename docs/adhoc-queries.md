@@ -245,6 +245,14 @@ changes arrive:
   several pages converge: a materialization that started before a later page
   was indexed is not cached, and the re-emitted change is picked up by the next
   run.
+- **Local writes** (`createDocument(s)`, `changeDoc`) are extracted right when
+  they are written, while the document is in memory. The following catch-up
+  run takes that result instead of loading the document again, so a bulk import
+  (which writes far more documents than the document cache holds) does not
+  materialize every document a second time. 50,000 mails: 29.0 s writing plus
+  11.9 s building the summary afterwards, versus 32.4 s writing with the summary
+  following along. Up to 20,000 such documents wait for the next run; beyond
+  that the oldest are loaded from the store as before.
 - A database that has no summary store yet **auto-activates** one when its
   `dbsetup` document carries a `summarySetup` configuration — whether the
   configuration was just written locally, arrived via sync, or synced long ago
@@ -257,10 +265,15 @@ changes arrive:
   paths.
 
 ```typescript
-db.setSummaryAutoUpdateEnabled(false);  // e.g. around a bulk import
-// ... import thousands of documents ...
+db.setSummaryAutoUpdateEnabled(false);  // pause the background runs
+// ... work that should not compete with summary extraction ...
 db.setSummaryAutoUpdateEnabled(true);   // schedules one catch-up run
 ```
+
+For a local bulk import, leaving auto-follow on is usually cheaper: the
+documents are extracted while they are written (see above), whereas after a
+pause of more than 20,000 written documents the catch-up has to load the rest
+from the store.
 
 ### Cold start / initial replication
 

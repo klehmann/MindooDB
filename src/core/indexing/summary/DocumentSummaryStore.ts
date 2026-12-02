@@ -43,6 +43,21 @@ const LOST_SEQ_JUMP = 2 ** 30;
  * long catch-up. Idle flushes and forced (shutdown) flushes are not deferred.
  */
 const DEFAULT_MIN_FLUSH_INTERVAL_DURING_UPDATE_MS = 30000;
+/**
+ * Most documents prepared from local writes (see prepareDocument) kept until
+ * an update run takes them. A larger backlog (auto-update off, a long bulk
+ * import) drops the oldest: those are loaded from the store as before.
+ */
+const MAX_PREPARED_DOCUMENTS = 20000;
+
+/** Summary fields of a document extracted when it was written locally. */
+interface PreparedSummaryEntry {
+  changeSeq: number;
+  configFingerprint: string;
+  fields: Record<string, unknown>;
+  lastModified: number;
+  decryptionKeyId: string | null;
+}
 
 /** Simple deterministic string hash (djb2) used for bucket assignment. */
 function hashDocId(docId: string): number {
@@ -136,6 +151,16 @@ export class DocumentSummaryStore implements ICacheable {
 
   // --- single-flight update ---
   private updatePromise: Promise<void> | null = null;
+
+  /** Documents written locally, extracted at write time (see prepareDocument). */
+  private prepared: Map<string, PreparedSummaryEntry> = new Map();
+  /** Changefeed hook: the prepared entry for this document state, if any. */
+  private readonly preparedLookup = (docId: string, changeSeq: number): PreparedSummaryEntry | undefined => {
+    const entry = this.prepared.get(docId);
+    return entry && entry.changeSeq === changeSeq && entry.configFingerprint === this.configFingerprint
+      ? entry
+      : undefined;
+  };
 
   constructor(
     db: MindooDB,
@@ -388,8 +413,15 @@ export class DocumentSummaryStore implements ICacheable {
     }
 
     // Pass 1: incremental changefeed consumption from the main cursor.
-    for await (const { doc, cursor } of this.db.iterateChangesSince(this.cursor, this.scanOptions())) {
-      this.applyDocument(doc.getId(), doc, cursor);
+    // Documents written locally since the last run were extracted when they
+    // were written: the feed hands back that result instead of loading them.
+    const pass1Options = { ...this.scanOptions(), preparedDocument: this.preparedLookup };
+    for await (const { doc, cursor, prepared } of this.db.iterateChangesSince(this.cursor, pass1Options)) {
+      if (prepared) {
+        this.applyPrepared(doc.getId(), prepared as PreparedSummaryEntry, cursor);
+      } else {
+        this.applyDocument(doc.getId(), doc, cursor);
+      }
       this.cursor = cursor;
       processed++;
       processedInBatch++;
@@ -482,18 +514,86 @@ export class DocumentSummaryStore implements ICacheable {
       return;
     }
 
+    this.prepared.delete(docId);
+    this.setEntry(
+      docId,
+      extractSummaryFields(doc.getData(), this.config),
+      doc.getLastModified(),
+      cursor.changeSeq ?? 0,
+      doc.getDecryptionKeyId(),
+    );
+  }
+
+  /** Apply a document extracted at write time (see prepareDocument). */
+  private applyPrepared(docId: string, prepared: PreparedSummaryEntry, cursor: ProcessChangesCursor): void {
+    if (this.prepared.get(docId) === prepared) {
+      this.prepared.delete(docId);
+    }
+    const scope = this.config.idPrefixes;
+    if (scope && !matchesAnyDocIdPrefix(docId, scope)) {
+      return;
+    }
+    // A configuration change in between schedules a backfill, which
+    // extracts the document again with the new configuration.
+    this.setEntry(docId, prepared.fields, prepared.lastModified, cursor.changeSeq ?? 0, prepared.decryptionKeyId);
+  }
+
+  private setEntry(
+    docId: string,
+    fields: Record<string, unknown>,
+    lastModified: number,
+    changeSeq: number,
+    decryptionKeyId: string | null,
+  ): void {
     const updateSeq = ++this.updateSeq;
     this.entries.set(docId, this.interner.internEntry({
       docId,
-      fields: extractSummaryFields(doc.getData(), this.config),
-      lastModified: doc.getLastModified(),
-      changeSeq: cursor.changeSeq ?? 0,
-      decryptionKeyId: doc.getDecryptionKeyId(),
+      fields,
+      lastModified,
+      changeSeq,
+      decryptionKeyId,
       updateSeq,
     }));
     this.seqLogSeqs.push(updateSeq);
     this.seqLogDocIds.push(docId);
     this.markBucketDirty(docId);
+  }
+
+  /**
+   * Extract the summary fields of a document the user just wrote, while it
+   * is still in memory. The next update run takes the result from here
+   * instead of loading the document again: a bulk import writes far more
+   * documents than the document cache holds, so without this the summary
+   * would materialize each one a second time.
+   *
+   * `changeSeq` is the document's changefeed position after the write; a
+   * later change of the document makes the prepared state stale (the run
+   * then loads it as usual).
+   */
+  prepareDocument(
+    docId: string,
+    doc: { getData(): Record<string, unknown>; getLastModified(): number; getDecryptionKeyId(): string | null },
+    changeSeq: number,
+  ): void {
+    if (docId === DB_SETUP_DOC_ID) {
+      return;
+    }
+    const scope = this.config.idPrefixes;
+    if (scope && !matchesAnyDocIdPrefix(docId, scope)) {
+      return;
+    }
+    this.prepared.delete(docId);
+    this.prepared.set(docId, {
+      changeSeq,
+      configFingerprint: this.configFingerprint,
+      fields: extractSummaryFields(doc.getData(), this.config),
+      lastModified: doc.getLastModified(),
+      decryptionKeyId: doc.getDecryptionKeyId(),
+    });
+    if (this.prepared.size > MAX_PREPARED_DOCUMENTS) {
+      const oldest = this.prepared.keys().next().value;
+      if (oldest !== undefined) this.prepared.delete(oldest);
+    }
   }
 
   private recordRemoval(docId: string): void {
@@ -604,6 +704,7 @@ export class DocumentSummaryStore implements ICacheable {
    * update run).
    */
   removeDocument(docId: string): void {
+    this.prepared.delete(docId);
     if (this.entries.delete(docId)) {
       this.recordRemoval(docId);
       this.markBucketDirty(docId);
@@ -614,6 +715,7 @@ export class DocumentSummaryStore implements ICacheable {
   /** Drop all entries and cursors (e.g. after the underlying store was cleared). */
   reset(): void {
     this.entries.clear();
+    this.prepared.clear();
     this.cursor = null;
     // Delta readers must rescan: start a new modification generation.
     this.generation = generateRandomUuid();

@@ -11,6 +11,8 @@
  * - BENCH_INDEX=sqlite: keep the per-document state as rows of a
  *   DocStateTable (`<dir>/index.db`) instead of the `db-meta` checkpoint
  * - BENCH_SKIP_QUERY=1: stop after the open phases (no summary, no query)
+ * - BENCH_SUMMARY_DURING_SEED=1: activate the summary before writing, so it
+ *   follows the writes (auto-update) instead of being built afterwards
  *
  * Phases:
  * - seed: create the documents (500 per call), documents per second
@@ -48,6 +50,7 @@ const DOCS = Number(process.env.BENCH_DOCS ?? 10_000);
 const KEEP_DIR = process.env.BENCH_DIR;
 const INDEX_SQLITE = process.env.BENCH_INDEX === "sqlite";
 const SKIP_QUERY = process.env.BENCH_SKIP_QUERY === "1";
+const SUMMARY_DURING_SEED = process.env.BENCH_SUMMARY_DURING_SEED === "1";
 const TENANT_ID = "bench-large";
 const gc = (globalThis as unknown as { gc?: () => void }).gc;
 
@@ -256,19 +259,31 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       const identity = opened.identity;
       let db: MindooDB = await tenant.openDB("mail", { autoIndexing: false } as never);
       const text = textGenerator(42);
+      if (SUMMARY_DURING_SEED) {
+        // The bench opens with autoIndexing: false; follow the writes here.
+        (db as any).setSummaryAutoUpdateEnabled(true);
+        db.getSummaryStore!();
+      }
       const seedStart = performance.now();
       const heapBefore = heapMb();
       let nextReport = DOCS / 10;
       for (let start = 0; start < DOCS; start += 500) {
         const n = Math.min(500, DOCS - start);
         await db.createDocuments(Array.from({ length: n }, (_, k) => ({ initialValues: mail(start + k, text) })));
+        // Give timers a turn, as an app between import batches would: the
+        // change event (and with it the summary auto-update) fires on a timer.
+        if (SUMMARY_DURING_SEED) await new Promise((resolve) => setTimeout(resolve, Number(process.env.BENCH_SEED_PAUSE_MS ?? 0)));
         if (start + n >= nextReport) {
           const elapsed = performance.now() - seedStart;
-          log(`  seeded ${start + n} (${s(elapsed)}, ${Math.round(((start + n) * 1000) / elapsed)} docs/s, heap ${heapMb().toFixed(0)} MB)`);
+          log(`  seeded ${start + n} (${s(elapsed)}, ${Math.round(((start + n) * 1000) / elapsed)} docs/s, heap ${heapMb().toFixed(0)} MB${SUMMARY_DURING_SEED ? `, summary ${db.getSummaryStore!().getSize()}` : ""})`);
           nextReport += DOCS / 10;
         }
       }
       log(`seed: ${s(performance.now() - seedStart)}, heap +${(heapMb() - heapBefore).toFixed(0)} MB`);
+      if (SUMMARY_DURING_SEED) {
+        const rest = await timed(async () => db.getSummaryStore!().update());
+        log(`summary after seed (rest of the auto-update): ${s(rest.ms)}, ${db.getSummaryStore!().getSize()} entries`);
+      }
 
       // Locally created documents do not move the store cursor; the first
       // sync scans the store once and advances it (what a device does after

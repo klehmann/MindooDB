@@ -309,16 +309,21 @@ describe("Ephemeral views across databases and tenants (queryViewAcross)", () =>
     });
     expect((await collectRows(view)).map((r) => r.salary)).toEqual([200, 100]);
 
-    // A write in EITHER source database reaches the rebound view
+    // A write in EITHER source database reaches the rebound view. seedDb
+    // creates the document first and fills it in a second change, so the
+    // view may show the empty document for one update before the filled one.
     await seedDb(dbB, [{ name: "Carol", salary: 300 }]);
     const start = Date.now();
-    while (view.getView().getRoot().getDescendantDocumentCount() < 3) {
+    let salaries: unknown[] = [];
+    for (;;) {
+      salaries = (await collectRows(view)).map((r) => r.salary);
+      if (salaries.length === 3 && salaries[0] === 300) break;
       if (Date.now() - start > 5000) {
-        throw new Error("live update across sources did not arrive");
+        throw new Error(`live update across sources did not arrive: ${JSON.stringify(salaries)}`);
       }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    expect((await collectRows(view)).map((r) => r.salary)).toEqual([300, 200, 100]);
+    expect(salaries).toEqual([300, 200, 100]);
     view.dispose();
   }, 30000);
 
