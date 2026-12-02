@@ -18,7 +18,8 @@
  * - summary: build the summary buffer, time and retained heap
  * - query: filtered + sorted page (top-k), first page and a deep page
  */
-import { mkdtempSync, mkdirSync, rmSync } from "fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { Session } from "node:inspector/promises";
 import { tmpdir } from "os";
 import * as path from "path";
 import { BaseMindooTenantFactory } from "../core/BaseMindooTenantFactory";
@@ -184,6 +185,22 @@ async function timed<T>(work: () => Promise<T>): Promise<{ ms: number; value?: T
   }
 }
 
+/** BENCH_PROFILE=<dir>: write a CPU profile of a phase there. */
+async function startProfile(): Promise<(label: string) => Promise<void>> {
+  const dir = process.env.BENCH_PROFILE;
+  if (!dir) return async () => {};
+  const session = new Session();
+  session.connect();
+  await session.post("Profiler.enable");
+  await session.post("Profiler.setSamplingInterval", { interval: 1000 });
+  await session.post("Profiler.start");
+  return async (label) => {
+    const { profile } = await session.post("Profiler.stop");
+    writeFileSync(path.join(dir, `${label}-${DOCS}.cpuprofile`), JSON.stringify(profile));
+    session.disconnect();
+  };
+}
+
 const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
 
 (RUN ? describe : describe.skip)("large database benchmark", () => {
@@ -216,6 +233,12 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       }
       log(`seed: ${s(performance.now() - seedStart)}, heap +${(heapMb() - heapBefore).toFixed(0)} MB`);
 
+      // Locally created documents do not move the store cursor; the first
+      // sync scans the store once and advances it (what a device does after
+      // a bulk import). Without it, every open would rescan the store.
+      const catchUp = await timed(async () => db.syncStoreChanges());
+      log(`first sync after seed (store scan): ${s(catchUp.ms)}${catchUp.error ? `, FAILED ${catchUp.error}` : ""}`);
+
       // Checkpoint
       cacheStore.metaPuts = [];
       const flush = await timed(async () => tenant.getCacheManager()!.flush());
@@ -231,11 +254,17 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       // Warm open
       storeFactory = new NodeSqliteStoreFactory(dir);
       let heap0 = heapMb();
+      const stop = await startProfile();
       const warm = await timed(async () => {
+        const t0 = performance.now();
         tenant = (await openTenant(storeFactory, cacheStore, identity)).tenant;
+        const t1 = performance.now();
         db = await tenant.openDB("mail", { autoIndexing: false } as never);
+        const t2 = performance.now();
         await db.syncStoreChanges();
+        log(`  warm: openTenant ${s(t1 - t0)}, openDB ${s(t2 - t1)}, syncStoreChanges ${s(performance.now() - t2)}`);
       });
+      await stop("warm");
       log(`warm open (checkpoint): ${s(warm.ms)}, heap +${(heapMb() - heap0).toFixed(0)} MB${warm.error ? `, FAILED ${warm.error}` : ""}`);
       await tenant.disposeCacheManager();
       storeFactory.close();

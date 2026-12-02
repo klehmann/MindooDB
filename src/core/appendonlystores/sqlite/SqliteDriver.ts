@@ -367,9 +367,12 @@ export function createSqlBackend(executor: SqliteExecutor, options: SqlBackendOp
         );
         return rows.map((row) => String(row.metadata_json));
       }
+      // Row-value comparison: SQLite seeks the (receipt_order, id) index to
+      // the cursor. The equivalent `a > ? OR (a = ? AND b > ?)` makes it scan
+      // the index from the start for every page (quadratic over a full scan).
       const rows = await executor.all(
-        `SELECT metadata_json FROM ${prefix}entries WHERE receipt_order > ? OR (receipt_order = ? AND id > ?) ORDER BY receipt_order ASC, id ASC LIMIT ?`,
-        [cursorReceiptOrder, cursorReceiptOrder, cursorId, limit],
+        `SELECT metadata_json FROM ${prefix}entries WHERE (receipt_order, id) > (?, ?) ORDER BY receipt_order ASC, id ASC LIMIT ?`,
+        [cursorReceiptOrder, cursorId, limit],
       );
       return rows.map((row) => String(row.metadata_json));
     },
