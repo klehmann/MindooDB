@@ -1991,8 +1991,11 @@ await directory.setDefaultAccessPolicy({
 
 Open core, like §6.11; the policy holds while the master switch is on.
 
-**CORS.** A guest page served from another origin (haven-ext) needs the server
-to allow it: `MINDOODB_CORS_ORIGIN=https://haven.example.com,https://haven-ext.mindoodb.com`.
+**CORS.** A guest page served from another origin needs the server to allow
+it. `https://haven-ext.mindoodb.com` is one of the built-in origins
+(`src/server/corsOrigins.ts`); a server that sets `MINDOODB_CORS_ORIGIN`
+replaces them and has to list it again, as does a tenant hosting the guest
+pages on a domain of its own.
 
 **Limits.**
 

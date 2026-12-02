@@ -27,6 +27,7 @@ import cors from "cors";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { jsonCompressionMiddleware } from "./compressionMiddleware";
 import { SyncEventBus } from "../../server/SyncEventBus";
+import { resolveCorsOrigins } from "../../server/corsOrigins";
 import { ClusterManager } from "../../server/peer/ClusterManager";
 import { FileClusterAuditStorage } from "./peer/FileClusterAuditStorage";
 import { IrohPeerLink } from "./peer/IrohPeerLink";
@@ -445,9 +446,12 @@ export class MindooDBServer {
     this.applyTrustProxySetting();
     this.app.use(helmet());
 
-    const corsOrigin = this.readCorsOriginsFromEnv();
+    // Defaults when MINDOODB_CORS_ORIGIN is not set; a list replaces them; "none" turns CORS off.
+    const corsOrigins = resolveCorsOrigins(process.env.MINDOODB_CORS_ORIGIN);
+    console.log(`[MindooDBServer] CORS origins: ${corsOrigins.length ? corsOrigins.join(", ") : "none"}`);
     this.app.use(cors({
-      origin: corsOrigin || false,
+      // One origin is always sent (as before); of several, the one that matches.
+      origin: corsOrigins.length === 0 ? false : corsOrigins.length === 1 ? corsOrigins[0] : corsOrigins,
       methods: ["GET", "POST", "PUT", "DELETE"],
       allowedHeaders: ["Content-Type", "Authorization"],
     }));
@@ -527,22 +531,6 @@ export class MindooDBServer {
     } else {
       console.log(`[MindooDBServer] trust proxy set to ${JSON.stringify(value)}`);
     }
-  }
-
-  /** Parse MINDOODB_CORS_ORIGIN env var; supports comma-separated multiple origins. */
-  private readCorsOriginsFromEnv(): string | string[] | undefined {
-    const raw = process.env.MINDOODB_CORS_ORIGIN?.trim();
-    if (!raw) {
-      return undefined;
-    }
-    const origins = raw
-      .split(",")
-      .map((entry) => entry.trim())
-      .filter((entry) => entry.length > 0);
-    if (origins.length <= 1) {
-      return origins[0];
-    }
-    return origins;
   }
 
   /**

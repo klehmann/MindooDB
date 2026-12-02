@@ -79,3 +79,4 @@ export {
   type PeerHttpDeps,
 } from "./peer/clusterHttp";
 export * from "./peer/types";
+export { DEFAULT_CORS_ORIGINS, resolveCorsOrigins } from "./corsOrigins";
