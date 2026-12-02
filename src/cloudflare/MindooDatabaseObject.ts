@@ -365,6 +365,7 @@ export class MindooDatabaseObject {
       reloadConfig: () => undefined,
       syncEvents,
       tsaProviders: this.settings.tsaProviders,
+      relayTicketKey: this.settings.relayTicketKey,
       jsonBodyLimit: this.settings.jsonBodyLimit,
       allowInsecureSyncUrls: this.settings.allowInsecureSyncUrls,
       runInBackground: (task) => this.ctx.waitUntil(task),
@@ -624,6 +625,7 @@ export class MindooDatabaseObject {
       route.kind !== "tenantAuth" &&
       route.kind !== "guestTicketStatus" &&
       route.kind !== "timestamp" &&
+      route.kind !== "relayTicket" &&
       route.kind !== "sync" &&
       route.kind !== "joinRequest" &&
       route.kind !== "tenantNotFound"
@@ -688,6 +690,18 @@ export class MindooDatabaseObject {
         );
         if (limited) return limited;
         return toResponse(await core.timestampRequest(req));
+      }
+
+      case "relayTicket": {
+        const denied = await core.timestampAuthGuard(req);
+        if (denied) return toResponse(denied);
+        const limited = await rateLimited(
+          this.env.MINDOODB_RATE_LIMIT_RELAY_TICKET,
+          `relayticket:${req.tenantId}:${req.timestampPrincipal ?? ""}`,
+          "Too many relay ticket requests, please try again shortly",
+        );
+        if (limited) return limited;
+        return toResponse(await core.relayTicket(req));
       }
 
       case "sync":

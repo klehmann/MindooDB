@@ -333,4 +333,6 @@ npm run config -- --url http://localhost:8787 get
 | `MINDOODB_CORS_ORIGIN` | var | you |
 | `MINDOODB_JSON_BODY_LIMIT` | var | default `5mb` |
 | `MINDOODB_TSA_PROVIDERS` | var | optional, as on Node |
+| `MINDOODB_RELAY_TICKET_KEY` | secret | optional; Ed25519 private key (PKCS#8 PEM) that signs tickets for the operator's mail relay (`POST /:tenantId/relay-tickets`, `src/server/relayTickets.ts`) |
+| `MINDOODB_RATE_LIMIT_RELAY_TICKET` | rate-limit binding | optional; per member device, e.g. 30 per 60 s |
 | `MINDOODB_LARGE_ENTRIES` | R2 binding | optional; entries of 1 MB and more |

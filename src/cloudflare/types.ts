@@ -90,6 +90,8 @@ export interface MindooCloudflareEnv {
   MINDOODB_JSON_BODY_LIMIT?: string;
   /** RFC 3161 providers, same syntax as on Node. */
   MINDOODB_TSA_PROVIDERS?: string;
+  /** Ed25519 private key for relay tickets (server/relayTickets.ts); secret. */
+  MINDOODB_RELAY_TICKET_KEY?: string;
   MINDOODB_ALLOW_INSECURE_SYNC_URLS?: string;
   /** `0`/`false` refuses pre-v2 login challenge signatures, like on Node. */
   MINDOODB_ACCEPT_LEGACY_CHALLENGE_SIGNATURES?: string;
@@ -100,6 +102,7 @@ export interface MindooCloudflareEnv {
   MINDOODB_RATE_LIMIT_SYNC?: RateLimitBinding;
   MINDOODB_RATE_LIMIT_SYSTEM?: RateLimitBinding;
   MINDOODB_RATE_LIMIT_TIMESTAMP?: RateLimitBinding;
+  MINDOODB_RATE_LIMIT_RELAY_TICKET?: RateLimitBinding;
   MINDOODB_RATE_LIMIT_PEER?: RateLimitBinding;
   /** Invitation reads and join-request writes (unauthenticated). */
   MINDOODB_RATE_LIMIT_INVITE?: RateLimitBinding;

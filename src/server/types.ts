@@ -308,6 +308,12 @@ export const ENV_VARS = {
    */
   TSA_PROVIDERS: "MINDOODB_TSA_PROVIDERS",
   /**
+   * Ed25519 private key (PKCS#8 PEM or base64 DER) that signs relay tickets
+   * for the operator's mail relay (`POST /:tenantId/relay-tickets`, see
+   * server/relayTickets.ts). Unset disables the endpoint.
+   */
+  RELAY_TICKET_KEY: "MINDOODB_RELAY_TICKET_KEY",
+  /**
    * `0`/`false` refuses logins from clients that predate the v2 challenge
    * signing domain (they sign the challenge raw). Unset or `1`/`true` accepts
    * them and logs each kind of such login at most once an hour, so the

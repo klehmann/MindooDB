@@ -55,6 +55,7 @@ import {
   TIMESTAMP_QUERY_CONTENT_TYPE,
   type TsaProviderConfig,
 } from "../../server/timestampProxy";
+import { importRelayTicketKey } from "../../server/relayTickets";
 import {
   buildAuthRateLimitKey,
   buildSyncRateLimitKey,
@@ -248,6 +249,10 @@ export class MindooDBServer {
       getServerConfig: () => this.serverConfig,
       reloadConfig: (newConfig) => this.reloadConfig(newConfig),
       tsaProviders: this.tsaProviders,
+      relayTicketKey: importRelayTicketKey(process.env[ENV_VARS.RELAY_TICKET_KEY]).then((key) => {
+        if (key) console.log("[MindooDBServer] Relay tickets enabled");
+        return key;
+      }),
       jsonBodyLimit: this.jsonBodyLimit,
       allowInsecureSyncUrls,
       cluster: {
@@ -802,6 +807,15 @@ export class MindooDBServer {
       route((req) => core.timestampRequest(req)),
     );
 
+    // Tickets for the operator's mail relay; members only, and limited per
+    // device so a script cannot mint them by the thousand.
+    router.post(
+      "/relay-tickets",
+      guard((req) => core.timestampAuthGuard(req)),
+      this.createRelayTicketRateLimit(),
+      route((req) => core.relayTicket(req)),
+    );
+
     for (const storeKind of SYNC_STORE_KINDS) {
       for (const syncRoute of SYNC_ROUTES) {
         const routePath = `/sync/${storeKind}/${syncRoute.name}`;
@@ -857,6 +871,18 @@ export class MindooDBServer {
    * Both key on tenant + principal + IP. The principal is present because the
    * timestamp auth guard runs first.
    */
+  /** 30 relay tickets per device and minute; Haven asks once per 5-minute ticket. */
+  private createRelayTicketRateLimit() {
+    return rateLimit({
+      windowMs: 60_000,
+      max: 30,
+      standardHeaders: true,
+      legacyHeaders: false,
+      keyGenerator: (req: Request) =>
+        `relayticket:${req.tenantId}:${req.timestampPrincipal ?? ""}:${this.getClientIpForRateLimit(req)}`,
+    });
+  }
+
   private createTimestampRateLimit(tier: "burst" | "daily") {
     const config = this.rateLimitPolicy().timestamp;
     const windowMs = tier === "burst" ? config.windowMs : TIMESTAMP_DAILY_WINDOW_MS;

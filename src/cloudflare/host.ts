@@ -4,6 +4,7 @@
 
 import { parseBodySizeLimitToBytes } from "../server/http/MindooDBServerCore";
 import { parseTsaProviders, type TsaProviderConfig } from "../server/timestampProxy";
+import { importRelayTicketKey } from "../server/relayTickets";
 import { configureLegacyChallengeSignatures } from "../server/legacyChallengeSignatures";
 import type { ServerDataStore } from "../server/ServerDataStore";
 import { base64ToBytes } from "../core/utils/base64";
@@ -24,6 +25,8 @@ export interface HostSettings {
   jsonBodyLimit: string;
   jsonBodyLimitBytes: number | null;
   tsaProviders: TsaProviderConfig[];
+  /** Resolves to null when MINDOODB_RELAY_TICKET_KEY is unset. */
+  relayTicketKey: Promise<CryptoKey | null>;
   allowInsecureSyncUrls: boolean;
 }
 
@@ -38,6 +41,7 @@ export function createHostSettings(env: MindooCloudflareEnv): HostSettings {
     tsaProviders: parseTsaProviders(env.MINDOODB_TSA_PROVIDERS, {
       allowInsecureUrls: allowInsecureSyncUrls,
     }),
+    relayTicketKey: importRelayTicketKey(env.MINDOODB_RELAY_TICKET_KEY),
     allowInsecureSyncUrls,
   };
 }

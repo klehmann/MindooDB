@@ -48,6 +48,7 @@ export type MatchedRoute =
   | { kind: "peer"; path: string }
   | { kind: "tenantAuth"; tenantId: string; phase: "challenge" | "authenticate" }
   | { kind: "timestamp"; tenantId: string }
+  | { kind: "relayTicket"; tenantId: string }
   | { kind: "guestTicketStatus"; tenantId: string }
   | { kind: "sync"; tenantId: string; storeKind: StoreKind; name: SyncRouteName }
   | { kind: "joinRequest"; tenantId: string; op: JoinRequestOp; id?: string }
@@ -112,6 +113,9 @@ export function matchRoute(method: string, pathname: string): MatchedRoute {
   }
   if (m === "POST" && lower.length === 3 && lower[1] === "timestamps" && lower[2] === "rfc3161") {
     return { kind: "timestamp", tenantId };
+  }
+  if (m === "POST" && lower.length === 2 && lower[1] === "relay-tickets") {
+    return { kind: "relayTicket", tenantId };
   }
   if (lower[1] === "invitations" && m === "GET" && lower.length === 3) {
     return { kind: "joinRequest", tenantId, op: "invitation", id: segments[2] };

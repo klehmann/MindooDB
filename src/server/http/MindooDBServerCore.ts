@@ -88,6 +88,7 @@ import {
   TIMESTAMP_REPLY_CONTENT_TYPE,
   type TsaProviderConfig,
 } from "../timestampProxy";
+import { issueRelayTicket } from "../relayTickets";
 import {
   jsonResponse,
   type BackgroundTaskScheduler,
@@ -156,6 +157,11 @@ export interface MindooDBServerCoreOptions {
   reloadConfig(config: ServerConfig): void;
   /** Upstream TSAs; empty when the timestamp proxy is disabled. */
   tsaProviders: TsaProviderConfig[];
+  /**
+   * Signing key for relay tickets (`MINDOODB_RELAY_TICKET_KEY`, see
+   * server/relayTickets.ts); null or absent disables `POST /:tenantId/relay-tickets`.
+   */
+  relayTicketKey?: Promise<CryptoKey | null> | CryptoKey | null;
   /** JSON body limit as configured (e.g. "5mb"), advertised to clients. */
   jsonBodyLimit: string;
   /** Allow plain-http and private trusted-server URLs (development). */
@@ -1076,6 +1082,25 @@ export class MindooDBServerCore {
    * the token chains to a trusted root. That is what reduces a hostile proxy —
    * ours or anyone's — from a forgery risk to a denial-of-service risk.
    */
+  /**
+   * `POST /:tenantId/relay-tickets`: a short-lived ticket for the operator's
+   * mail relay (server/relayTickets.ts). Runs after {@link timestampAuthGuard},
+   * which admits members only and records their device key as the principal.
+   */
+  async relayTicket(req: ServerRequest): Promise<ServerResponse> {
+    let key: CryptoKey | null;
+    try {
+      key = (await this.options.relayTicketKey) ?? null;
+    } catch (error) {
+      console.error("[MindooDBServer] MINDOODB_RELAY_TICKET_KEY is not a usable Ed25519 key", error);
+      key = null;
+    }
+    if (!key) return jsonResponse(503, { error: "Relay tickets are not enabled on this server" });
+    if (!req.tenantId || !req.timestampPrincipal) return jsonResponse(401, { error: "Invalid or expired token" });
+    const issued = await issueRelayTicket({ key, tenantId: req.tenantId, principal: req.timestampPrincipal });
+    return jsonResponse(200, issued);
+  }
+
   async timestampRequest(req: ServerRequest): Promise<ServerResponse> {
     const providers = this.options.tsaProviders;
     if (providers.length === 0) {
