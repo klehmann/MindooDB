@@ -2,6 +2,7 @@ import type { IterateChangesOptions, MindooDB, ProcessChangesCursor } from "../.
 import type { LocalCacheStore } from "../../cache/LocalCacheStore";
 import { isPreEpochFeedCursor } from "../../utils/feedCursor";
 import type { CacheManager, ICacheable } from "../../cache/CacheManager";
+import { getSummaryTable, type SummaryTable } from "../../cache/SummaryTable";
 import type { VirtualViewUpdateOptions } from "../virtualviews/IVirtualViewDataProvider";
 import type {
   DocumentSummaryEntry,
@@ -31,6 +32,8 @@ import { extractSummaryFields, isFieldPathCovered } from "./extractSummaryFields
 const SCAN = { persistLoadedDocuments: false } as const;
 
 const DEFAULT_BUCKET_COUNT = 64;
+/** Rows read per call when the summary is restored from a SummaryTable. */
+const TABLE_READ_PAGE = 5000;
 /** Keep at most this many removals for delta readers (older readers rescan). */
 const MAX_TOMBSTONES = 5000;
 /** Sequence jump on restore (see lostSeqRanges). */
@@ -119,6 +122,20 @@ export class DocumentSummaryStore implements ICacheable {
   // --- persistence state ---
   private cacheManager: CacheManager | null = null;
   private cachePrefix: string | null = null;
+  /**
+   * Whether the summary may keep its rows in the cache store's SummaryTable
+   * (see attachCache). With a table, flushes write changed rows instead of
+   * bucket snapshots and journal segments, and queries filter and sort in SQL.
+   */
+  private tableAllowed: boolean = false;
+  /** The table holds exactly the entries in memory as of the last table write. */
+  private tableInSync: boolean = false;
+  /** JSON of the sort fields the table rows carry keys for (`null`: none usable). */
+  private tableSortFields: string | null = null;
+  /** Bucket/journal records of this summary may still exist (removed after the first full table write). */
+  private legacyRecordsMayExist: boolean = true;
+  /** Table writes, one after the other. */
+  private tableWrites: Promise<unknown> = Promise.resolve();
   private readonly bucketCount: number = DEFAULT_BUCKET_COUNT;
   /** Buckets changed since the last snapshot (rewritten by the next snapshot). */
   private dirtyBuckets: Set<number> = new Set();
@@ -242,10 +259,17 @@ export class DocumentSummaryStore implements ICacheable {
   private applyConfig(config?: SummaryConfig): void {
     const resolved = resolveSummaryConfig(config);
     const fingerprint = computeSummaryConfigFingerprint(resolved);
+    const indexesChanged = JSON.stringify(resolved.indexes) !== JSON.stringify(this.config.indexes);
+    this.config = resolved;
+    if (indexesChanged) {
+      // Indexes never re-extract documents; changed sort fields rewrite the
+      // rows on the next table write (see tableNeedsFullWrite).
+      this.metaDirty = true;
+      this.cacheManager?.markDirty();
+    }
     if (fingerprint === this.configFingerprint) {
       return;
     }
-    this.config = resolved;
     this.configFingerprint = fingerprint;
     this.pruneOutOfScope();
     if (this.entries.size > 0 || this.cursor !== null) {
@@ -728,6 +752,7 @@ export class DocumentSummaryStore implements ICacheable {
     this.lostSeqRanges = [];
     this.needsBackfill = false;
     this.backfillCursor = null;
+    this.tableInSync = false;
     for (let i = 0; i < this.bucketCount; i++) {
       this.dirtyBuckets.add(i);
     }
@@ -749,10 +774,59 @@ export class DocumentSummaryStore implements ICacheable {
    * CacheManager for periodic flushing; the persisted state is restored
    * lazily on the first `update()` call.
    */
-  attachCache(cacheManager: CacheManager, cachePrefix: string): void {
+  attachCache(cacheManager: CacheManager, cachePrefix: string, options?: { useTable?: boolean }): void {
     this.cacheManager = cacheManager;
     this.cachePrefix = cachePrefix;
+    this.tableAllowed = options?.useTable === true;
     cacheManager.register(this);
+  }
+
+  /**
+   * Fields whose sort keys the table rows carry: the fields of the declared
+   * indexes (`_lastModified` has a column of its own).
+   */
+  getSortFields(): string[] {
+    const fields = new Set<string>();
+    for (const index of this.config.indexes) {
+      for (const field of index) {
+        if (field !== "_lastModified") fields.add(field);
+      }
+    }
+    return [...fields].sort();
+  }
+
+  /** Whether the next table write must replace every row. */
+  private tableNeedsFullWrite(): boolean {
+    return !this.tableInSync || this.tableSortFields !== JSON.stringify(this.getSortFields());
+  }
+
+  /** The SummaryTable the rows are kept in, or `null` for bucket snapshots. */
+  private getTable(store?: LocalCacheStore | null): SummaryTable | null {
+    if (!this.tableAllowed) return null;
+    return getSummaryTable(store ?? this.cacheManager?.getStore());
+  }
+
+  /**
+   * Bring the SummaryTable up to date with the entries in memory and return
+   * it, for queries that filter and sort in SQL. `null` when the summary has
+   * no table (or the write failed): the caller scans the entries instead.
+   *
+   * @internal Used by executeQuery.
+   */
+  async syncTable(): Promise<SummaryTable | null> {
+    await this.ensureRestored();
+    const table = this.getTable();
+    if (!table) return null;
+    try {
+      if (this.tableNeedsFullWrite() || this.journalPending.size > 0) {
+        await this.writeTable(table, false);
+      } else {
+        await this.tableWrites;
+      }
+    } catch {
+      return null;
+    }
+    return this.tableNeedsFullWrite() ? null : table;
   }
 
   getCachePrefix(): string {
@@ -760,6 +834,10 @@ export class DocumentSummaryStore implements ICacheable {
   }
 
   hasDirtyState(): boolean {
+    if (this.getTable()) {
+      // Before the restore, an out-of-sync table only means "not read yet".
+      return this.journalPending.size > 0 || this.metaDirty || (this.restored && this.tableNeedsFullWrite());
+    }
     return this.journalPending.size > 0 || this.metaDirty || (!this.ownSnapshot && this.dirtyBuckets.size > 0);
   }
 
@@ -808,6 +886,14 @@ export class DocumentSummaryStore implements ICacheable {
       this.flushHandledDirty = true;
       this.cacheManager?.markDirty();
       return 0;
+    }
+
+    const table = this.getTable(store);
+    if (table) {
+      // A full write before the restore would replace the stored rows with
+      // the few entries changed since the start.
+      await this.ensureRestored();
+      return this.writeTable(table, true, store);
     }
 
     // Snapshot + journal: normally only the entries changed since the last
@@ -909,6 +995,93 @@ export class DocumentSummaryStore implements ICacheable {
     return written;
   }
 
+  /**
+   * Write the entries changed since the last write to the SummaryTable (all
+   * entries, replacing the stored rows, when the table is not in sync), with
+   * the meta record in the same transaction.
+   */
+  private writeTable(table: SummaryTable, fromCacheManager: boolean, store?: LocalCacheStore): Promise<number> {
+    // Take the state synchronously: rows and meta must describe the same
+    // state, and changes made while the write is in flight stay pending.
+    const replaceAll = this.tableNeedsFullWrite();
+    const pending = this.journalPending;
+    const tombstones = this.pendingTombstones;
+    this.journalPending = new Map();
+    this.pendingTombstones = [];
+    this.dirtyBuckets.clear();
+    this.metaDirty = false;
+    if (fromCacheManager) this.flushHandledDirty = true;
+    const upserts: DocumentSummaryEntry[] = [];
+    const deletes: string[] = [];
+    if (replaceAll) {
+      for (const entry of this.entries.values()) upserts.push(entry);
+    } else {
+      for (const [docId, entry] of pending) {
+        if (entry) upserts.push(entry);
+        else deletes.push(docId);
+      }
+    }
+    const meta: SummaryMetaPayload = {
+      cursor: this.cursor,
+      configFingerprint: this.configFingerprint,
+      bucketCount: this.bucketCount,
+      needsBackfill: this.needsBackfill,
+      backfillCursor: this.backfillCursor,
+      generation: this.generation,
+      updateSeq: this.updateSeq,
+      tombstoneHorizon: this.tombstoneHorizon,
+      tombstones: this.tombstones,
+      lostSeqRanges: this.lostSeqRanges,
+    };
+    const prefix = this.getCachePrefix();
+    const sortFields = this.getSortFields();
+    // A failed write of the full table must be retried in full.
+    if (replaceAll) {
+      this.tableInSync = true;
+      this.tableSortFields = JSON.stringify(sortFields);
+    }
+    const write = this.tableWrites.then(async () => {
+      try {
+        await table.write(prefix, {
+          metaJson: JSON.stringify(meta),
+          upserts,
+          deletes,
+          replaceAll,
+          sortFields,
+          indexes: this.config.indexes,
+        });
+      } catch (error) {
+        if (replaceAll) this.tableInSync = false;
+        this.restorePending(pending, tombstones);
+        this.metaDirty = true;
+        if (fromCacheManager) this.flushHandledDirty = false;
+        throw error;
+      }
+      if (replaceAll && this.legacyRecordsMayExist) {
+        this.legacyRecordsMayExist = false;
+        await this.deleteLegacyRecords(store ?? this.cacheManager?.getStore() ?? null, prefix);
+      }
+      this.lastFlushAt = Date.now();
+      return upserts.length + deletes.length + 1;
+    });
+    this.tableWrites = write.catch(() => undefined);
+    return write;
+  }
+
+  /** Remove bucket snapshots and journal segments the table replaces. */
+  private async deleteLegacyRecords(store: LocalCacheStore | null, prefix: string): Promise<void> {
+    if (!store) return;
+    try {
+      for (const type of ["summary", "summaryj"]) {
+        for (const id of await store.list(type)) {
+          if (id.startsWith(`${prefix}/`)) await store.delete(type, id);
+        }
+      }
+    } catch {
+      // Left-over records are ignored: the table's meta wins on restore.
+    }
+  }
+
   /** Append the entries changed since the last flush as one journal segment. */
   private async flushJournalSegment(store: LocalCacheStore, prefix: string): Promise<number> {
     const pending = this.journalPending;
@@ -992,6 +1165,11 @@ export class DocumentSummaryStore implements ICacheable {
     }
     const prefix = this.getCachePrefix();
 
+    const table = this.getTable(store);
+    if (table && (await this.restoreFromTable(table, prefix))) {
+      return;
+    }
+
     let meta: SummaryMetaPayload;
     try {
       const metaBytes = await store.get("summary", `${prefix}/meta`);
@@ -1070,7 +1248,48 @@ export class DocumentSummaryStore implements ICacheable {
     // This instance continues with its own chain: its first flush writes a
     // snapshot (the buckets the replay touched plus meta).
     this.ownSnapshot = false;
+    this.applyRestoredMeta(meta);
+  }
 
+  /**
+   * Restore entries and meta from the SummaryTable. Returns false when the
+   * table holds nothing for this summary (first start with a table: the
+   * bucket snapshot is restored and the first flush writes every row).
+   */
+  private async restoreFromTable(table: SummaryTable, prefix: string): Promise<boolean> {
+    let meta: SummaryMetaPayload;
+    let sortFields: string[] | null;
+    try {
+      const stored = await table.readMeta(prefix);
+      if (!stored) return false;
+      meta = JSON.parse(stored.metaJson) as SummaryMetaPayload;
+      sortFields = stored.sortFields;
+      let after: string | null = null;
+      for (;;) {
+        const page = await table.readEntries(prefix, after, TABLE_READ_PAGE);
+        for (const entry of page) {
+          this.entries.set(entry.docId, this.interner.internEntry(entry));
+        }
+        if (page.length < TABLE_READ_PAGE) break;
+        after = page[page.length - 1].docId;
+      }
+    } catch {
+      // An unreadable table only loses cached summaries: rebuild from the
+      // changefeed and rewrite every row.
+      this.entries.clear();
+      this.cursor = null;
+      this.tableInSync = false;
+      return true;
+    }
+    this.tableInSync = true;
+    this.tableSortFields = sortFields ? JSON.stringify(sortFields) : null;
+    this.legacyRecordsMayExist = false;
+    this.applyRestoredMeta(meta);
+    return true;
+  }
+
+  /** Continue from a restored meta record (sequences, cursor, configuration). */
+  private applyRestoredMeta(meta: SummaryMetaPayload): void {
     this.cursor = meta.cursor ?? null;
     // Rescan once: the cursor may belong to an older numbering of the feed.
     if (isPreEpochFeedCursor(this.cursor)) {

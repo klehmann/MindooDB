@@ -1,4 +1,5 @@
 import { getDocStateTable, type DocStateTable } from "./DocStateTable";
+import { getSummaryTable, type SummaryTable } from "./SummaryTable";
 import { LocalCacheStore } from "./LocalCacheStore";
 import { CryptoAdapter } from "../crypto/CryptoAdapter";
 import { DEFAULT_PBKDF2_ITERATIONS, resolvePbkdf2Iterations } from "../crypto/pbkdf2Iterations";
@@ -272,6 +273,10 @@ export class EncryptedLocalCacheStore implements LocalCacheStore {
    */
   getDocStateTable(): DocStateTable | null {
     return getDocStateTable(this.inner);
+  }
+
+  getSummaryTable(): SummaryTable | null {
+    return getSummaryTable(this.inner);
   }
 
   async clear(): Promise<void> {

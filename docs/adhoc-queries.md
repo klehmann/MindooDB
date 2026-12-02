@@ -218,6 +218,11 @@ the whole buffer. Periodic flushes are therefore throttled to one per 30 s while
 a run is active (constructor option `minFlushIntervalDuringUpdateMs`); the final
 state is flushed right after the run, and shutdown flushes are never deferred.
 
+When the cache store offers a `SummaryTable` (see
+[cachesupport.md](cachesupport.md)), the entries are kept as one SQLite row per
+document instead of buckets: a flush writes only the changed rows, and queries
+can filter and sort in SQL (see "Cost model" below).
+
 The store registers with the tenant's `CacheManager` like other caches and is
 restored lazily on first use. Purge paths (`purgeDocument`, key revocation) also
 remove summary entries immediately, so plaintext values never outlive access.
@@ -564,6 +569,22 @@ the relevance score explicitly via `{ special: "textScore", direction: "descendi
 - `db.query()` first brings the summary up to date (incremental changefeed
   consumption; batching/progress/cancellation options are passed through), then runs
   a **linear in-memory scan** over the summary entries.
+- With a `SummaryTable`, from 2,000 entries on, and when a **field index** finds
+  the rows, the query runs in SQL instead (rows not yet written to the table are
+  written first). Indexes are declared in the summary configuration
+  (`indexes: [["folder", "receivedAt"], "subject"]`, also in `summarySetup`);
+  `type` and `_lastModified` are always indexed. An index is used when the
+  filter pins its first field with `eq` (outside `or`/`not`), when the query
+  sorts by its first field, or for `idPrefix`. Without an index the in-memory
+  scan is faster than a scan of the table, so it stays.
+- The filter is compiled to an SQL condition that is never stricter than the
+  filter: `and`, `or`, `not`, `eq`/`neq` against literals,
+  `gt`/`gte`/`lt`/`lte`, `exists`/`notExists`, `v.docId()`, `_lastModified`
+  and `idPrefix`; anything else counts as "true". When the condition is exact
+  and `sortBy` names indexed top-level fields, SQL counts, sorts and pages
+  (`offset`, `limit`, `after`), and only the rows of the page are built.
+  Otherwise SQL narrows the candidates and the scan below runs on them. Either
+  way the result is the same as the in-memory scan's.
 - There is deliberately no per-field B-tree/inverted index: for the target scale
   (10k–100k documents) a linear scan over in-memory entries is fast, and it keeps
   every write path cheap (no index amplification).

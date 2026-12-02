@@ -1849,6 +1849,7 @@ export class BaseMindooDB implements MindooDB {
     this.summaryStore?.attachCache(
       cacheManager,
       `${this.getCachePrefix()}/summary`,
+      { useTable: this.summaryTableAllowed() },
     );
     this.fulltextIndex?.attachCache(
       cacheManager,
@@ -1951,6 +1952,15 @@ export class BaseMindooDB implements MindooDB {
   }
 
   /**
+   * Whether the summary may keep its rows in the cache store's SummaryTable.
+   * Time-travel snapshots keep bucket records: the tenant lists and purges
+   * their caches by record type.
+   */
+  private summaryTableAllowed(): boolean {
+    return !this.isTimeTravelMode();
+  }
+
+  /**
    * Get (lazily creating) the document summary buffer for this database.
    *
    * The summary is a changefeed-maintained map of queryable field values
@@ -1970,6 +1980,7 @@ export class BaseMindooDB implements MindooDB {
         this.summaryStore.attachCache(
           this.cacheManager,
           `${this.getCachePrefix()}/summary`,
+          { useTable: this.summaryTableAllowed() },
         );
       }
     } else if (config !== undefined) {

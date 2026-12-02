@@ -97,6 +97,10 @@ export function withDocStateTable(
       await table.clearAll();
     },
     getDocStateTable: () => table,
+    // Keep a SummaryTable of `store` (see withSummaryTable).
+    ...(typeof (store as { getSummaryTable?: unknown }).getSummaryTable === "function"
+      ? { getSummaryTable: () => (store as unknown as { getSummaryTable(): unknown }).getSummaryTable() }
+      : {}),
   };
 }
 

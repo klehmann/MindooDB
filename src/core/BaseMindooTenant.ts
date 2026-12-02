@@ -2424,6 +2424,7 @@ export class BaseMindooTenant implements MindooTenant {
     "db-meta",
     "doc",
     "summary",
+    "summaryj",
     "fulltext",
     "vv",
   ] as const;

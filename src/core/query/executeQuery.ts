@@ -17,6 +17,16 @@ import {
 } from "../expressions";
 import { decryptEncryptedField } from "../crypto/encryptedFields";
 import type { DocumentSummaryStore } from "../indexing/summary/DocumentSummaryStore";
+import type { DocumentSummaryEntry } from "../indexing/summary/types";
+import type { SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
+import {
+  compileAfter,
+  compileIdPrefixes,
+  compileOrderBy,
+  compileSummaryFilter,
+  toSqlSortKeys,
+  type CompiledSqlCondition,
+} from "../indexing/summary/summarySql";
 import { buildSummaryEvaluationDoc } from "../indexing/summary/extractSummaryFields";
 import type { DocumentFullTextIndex } from "../indexing/fulltext/DocumentFullTextIndex";
 import {
@@ -256,6 +266,127 @@ function sortAndPage(
 }
 
 /**
+ * Summaries with fewer entries are scanned in JavaScript: below this size a
+ * scan is faster than the SQL round trips.
+ */
+let summarySqlMinEntries = 2000;
+
+/** @internal For tests and benchmarks: summaries from this size on are queried in SQL. */
+export function setSummarySqlMinEntries(entries: number): void {
+  summarySqlMinEntries = entries;
+}
+
+type QueryPage = { rows: MindooQueryRow[]; total: number; paged: CandidateRow[]; nextCursor?: string };
+
+function toRows(paged: CandidateRow[]): MindooQueryRow[] {
+  return paged.map(({ docId, fields, lastModified, textScore }) =>
+    textScore === undefined ? { docId, fields, lastModified } : { docId, fields, lastModified, textScore }
+  );
+}
+
+/**
+ * Answer the query with the summary's SQL table (see summarySql.ts), or
+ * `null` when the summary has no table (or is small) and the entries are
+ * scanned instead. The result is the same as the scan's:
+ *
+ * - When the filter compiles exactly and the order is plain fields, SQL
+ *   counts, sorts and pages; only the rows of the page are built.
+ * - Otherwise SQL narrows the candidates (its condition is never stricter
+ *   than the filter), and they are filtered, sorted and paged like a scan.
+ */
+async function selectWithSql(
+  summary: DocumentSummaryStore,
+  query: ParsedMindooQuery,
+  sortKeys: MindooQuerySortKey[],
+  idPrefixes: string[] | undefined,
+  toCandidate: (entry: DocumentSummaryEntry) => CandidateRow | null
+): Promise<QueryPage | null> {
+  if (summary.getSize() < summarySqlMinEntries || typeof summary.syncTable !== "function") {
+    return null;
+  }
+  const table = await summary.syncTable();
+  if (!table) {
+    return null;
+  }
+  const config = summary.getConfig();
+  const sortFields = new Set(summary.getSortFields());
+  const sqlContext = {
+    // A configured nested path below `path` makes the evaluator see an object there.
+    isPlainField: (path: string) => !config.include.some((included) => included.startsWith(`${path}.`)),
+    isSortField: (field: string) => sortFields.has(field),
+    collation: table.collation,
+  };
+  const conditions: CompiledSqlCondition[] = [];
+  if (idPrefixes) {
+    conditions.push(compileIdPrefixes(idPrefixes));
+  }
+  const filter = query.filter ? compileSummaryFilter(query.filter, sqlContext) : null;
+  if (filter && (filter.exact || filter.sql !== "1")) {
+    conditions.push(filter);
+  }
+  const filterExact = filter === null || filter.exact;
+  const sqlSortKeys = toSqlSortKeys(sortKeys, sqlContext);
+
+  // SQL only pays off where an index finds the rows: a scan of the table is
+  // slower than the scan of the entries in memory.
+  const leadingFields = new Set(config.indexes.map((index) => index[0]));
+  const indexed =
+    idPrefixes !== undefined ||
+    (filter?.pinned ?? []).some((field) => leadingFields.has(field)) ||
+    (filterExact && sqlSortKeys !== null && sqlSortKeys.length > 0 && leadingFields.has(sqlSortKeys[0].key));
+  if (!indexed) {
+    return null;
+  }
+
+  const key = summary.getCachePrefix();
+  const where = conditions.length > 0 ? conditions.map((c) => `(${c.sql})`).join(" AND ") : null;
+  const params: SqliteValue[] = conditions.flatMap((c) => c.params);
+
+  const pageFromIds = (ids: string[]): CandidateRow[] => {
+    const rows: CandidateRow[] = [];
+    for (const docId of ids) {
+      const entry = summary.getEntry(docId);
+      // Re-checked in JavaScript: a document that changed after the table
+      // write is judged by its current entry.
+      const candidate = entry ? toCandidate(entry) : null;
+      if (candidate) rows.push(candidate);
+    }
+    return rows;
+  };
+
+  if (filterExact && sqlSortKeys) {
+    const after = query.after !== undefined
+      ? compileAfter(sqlSortKeys, decodeQueryCursor(query.after, sortKeys), table.collation)
+      : null;
+    if (query.after === undefined || after) {
+      const total = await table.count(key, { where, params, orderBy: null });
+      const offset = Math.max(0, query.offset ?? 0);
+      const limit = query.limit === undefined ? undefined : Math.max(0, query.limit);
+      const pageWhere = after ? (where ? `${where} AND (${after.sql})` : after.sql) : where;
+      const pageParams = after ? [...params, ...after.params] : params;
+      const ids = await table.selectDocIds(key, {
+        where: pageWhere,
+        params: pageParams,
+        orderBy: compileOrderBy(sqlSortKeys),
+        // One row more tells whether another page follows.
+        limit: limit === undefined ? undefined : limit + 1,
+        offset,
+      });
+      const hasMore = limit !== undefined && ids.length > limit;
+      const paged = pageFromIds(limit === undefined ? ids : ids.slice(0, limit));
+      const last = paged[paged.length - 1];
+      const nextCursor = hasMore && last
+        ? encodeQueryCursor(sortKeys, { sortValues: last.sortValues, docId: last.docId })
+        : undefined;
+      return { rows: toRows(paged), total, paged, nextCursor };
+    }
+  }
+
+  const ids = await table.selectDocIds(key, { where, params, orderBy: null });
+  return sortAndPage(pageFromIds(ids), query, sortKeys);
+}
+
+/**
  * Execute an ad-hoc query against the document summary buffer.
  *
  * Ensures the summary is up to date (passing through progress/cancellation
@@ -341,17 +472,17 @@ export async function executeQuery(
 
   const origin = queryOrigin(db);
   const sortKeys = effectiveSortKeys(query);
-  const candidates: CandidateRow[] = [];
 
-  for (const entry of summary.getAllEntries()) {
+  /** The entry as a result candidate, or `null` when the query does not select it. */
+  const toCandidate = (entry: DocumentSummaryEntry): CandidateRow | null => {
     if (idPrefixes && !matchesAnyDocIdPrefix(entry.docId, idPrefixes)) {
-      continue;
+      return null;
     }
     let textScore: number | undefined;
     if (textMatch) {
       textScore = textMatch.scores.get(entry.docId);
       if (textScore === undefined) {
-        continue;
+        return null;
       }
     }
 
@@ -367,20 +498,29 @@ export async function executeQuery(
     };
 
     if (query.filter && !expressionToBoolean(evaluateExpression(query.filter, context))) {
-      continue;
+      return null;
     }
 
-    candidates.push({
+    return {
       docId: entry.docId,
       fields: projectFields(evaluationDoc, query.fields),
       lastModified: entry.lastModified,
       textScore,
       sortValues: computeSortValues(sortKeys, context, textScore),
       evaluationDoc,
-    });
-  }
+    };
+  };
 
-  const { rows, total, paged, nextCursor } = sortAndPage(candidates, query, sortKeys);
+  let page = textMatch ? null : await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate);
+  if (!page) {
+    const candidates: CandidateRow[] = [];
+    for (const entry of summary.getAllEntries()) {
+      const candidate = toCandidate(entry);
+      if (candidate) candidates.push(candidate);
+    }
+    page = sortAndPage(candidates, query, sortKeys);
+  }
+  const { rows, total, paged, nextCursor } = page;
   // Coverage is the minimum of the summary and full-text coverage: while
   // either side is still backfilling, results may be incomplete.
   let coverage: MindooQueryResult["coverage"] =

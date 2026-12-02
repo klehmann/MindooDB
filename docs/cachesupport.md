@@ -124,6 +124,29 @@ const factory = new BaseMindooTenantFactory(storeFactory, crypto, logger, withDo
 
 The rows are not encrypted by MindooDB (the encryption wrapper of the cache passes the table through): on devices the table belongs in an encrypted database (SQLCipher). Give it its own connection, writes run in `BEGIN IMMEDIATE`. On Expo use `createExpoSqliteExecutor`.
 
+**Summary rows (`SummaryTable`)**
+
+The summary buffer of ad-hoc queries (see [adhoc-queries.md](adhoc-queries.md)) can keep its entries as rows of a `SummaryTable` instead of bucket snapshots and journal segments:
+
+- table `summary_row`: one row per document with the summary fields as JSON (`fields`), one sort key per field (`sort_keys`, ordered like `compareValues` with the [collation keys](collation.md) of the device locale) and a key of the document id (`doc_key`)
+- table `summary_meta`: cursor, configuration fingerprint, sequences and tombstones of the summary, plus the collation of the stored sort keys
+- a flush writes the rows of documents that changed since the last write, and the meta, in one transaction; the first write with a table writes every row and removes the bucket and journal records
+- queries filter, sort, count and page in SQL where they can (see "Cost model" in adhoc-queries.md)
+- when the device locale changes, the stored sort keys no longer match: every row is rewritten on the next write
+- time-travel snapshots keep bucket records
+
+```typescript
+import { SqliteSummaryTable, withSummaryTable, withDocStateTable } from "mindoodb";
+
+const db = new DatabaseSync("index.db");
+const store = withSummaryTable(
+  withDocStateTable(cacheStore, new SqliteDocStateTable(createNodeSqliteExecutor(db))),
+  new SqliteSummaryTable(createNodeSqliteExecutor(db)),
+);
+```
+
+Like the doc-state rows, the summary rows are not encrypted by MindooDB and belong in an encrypted database (SQLCipher) on devices. `withSummaryTable` and `withDocStateTable` can be combined in either order.
+
 #### Cache key scoping
 
 Each database's cache entries are scoped by a prefix constructed from the tenant ID and a store identity:

@@ -451,6 +451,16 @@ export {
   type SqliteDocStateTableOptions,
 } from "./cache/DocStateTable";
 export {
+  SqliteSummaryTable,
+  getSummaryTable,
+  withSummaryTable,
+  type SqliteSummaryTableOptions,
+  type SummaryCapableCacheStore,
+  type SummaryTable,
+  type SummaryTableSelect,
+  type SummaryTableWrite,
+} from "./cache/SummaryTable";
+export {
   collationKey,
   compareCollated,
   resolveCollation,
