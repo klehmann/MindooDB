@@ -215,8 +215,9 @@ describe("server sqlite store", () => {
 });
 
 describe("MINDOODB_DEFAULT_STORE_TYPE", () => {
-  it("defaults new tenants to file and accepts sqlite, case-insensitively", () => {
-    expect(defaultStoreTypeFromEnv({})).toBe("file");
+  it("defaults new tenants to sqlite and accepts file, case-insensitively", () => {
+    expect(defaultStoreTypeFromEnv({})).toBe("sqlite");
+    expect(defaultStoreTypeFromEnv({ MINDOODB_DEFAULT_STORE_TYPE: " File " })).toBe("file");
     expect(defaultStoreTypeFromEnv({ MINDOODB_DEFAULT_STORE_TYPE: " SQLite " })).toBe("sqlite");
   });
 

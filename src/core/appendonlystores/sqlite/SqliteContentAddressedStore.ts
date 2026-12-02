@@ -1,7 +1,10 @@
 import { MissingDependencyError } from "../../errors";
 import { generateRandomUuid } from "../../utils/idGeneration";
 import { planAttachmentReadByWalkingMetadata } from "../AttachmentReadPlanner";
-import { createIdBloomSummary } from "../bloom";
+import { createIdBloomSummary, createIdBloomSummaryFromPages } from "../bloom";
+
+/** Ids per page when the bloom summary walks all entry ids. */
+const ID_SCAN_PAGE_SIZE = 10_000;
 import { computeBatchMaterializationPlan, computeDocumentMaterializationPlan } from "../MaterializationPlanner";
 import { scanDocScopedEntries } from "../scanUtils";
 import type {
@@ -264,6 +267,10 @@ export class SqliteContentAddressedStore implements ContentAddressedStore {
     creationDateUntil: number | null,
   ): Promise<StoreEntryMetadata[]> {
     await this.ready;
+    if (this.backend.getMetadataJsonByType) {
+      // Served from the (entry_type, created_at) index instead of a full scan.
+      return (await this.backend.getMetadataJsonByType(type, creationDateFrom, creationDateUntil)).map(deserializeMetadata);
+    }
     return (await this.allMetadata()).filter((metadata) => {
       if (metadata.entryType !== type) {
         return false;
@@ -333,7 +340,25 @@ export class SqliteContentAddressedStore implements ContentAddressedStore {
   }
 
   async getIdBloomSummary(): Promise<StoreIdBloomSummary> {
-    return createIdBloomSummary(await this.getAllIds());
+    await this.ready;
+    const backend = this.backend;
+    if (!backend.scanIds) {
+      return createIdBloomSummary(await this.getAllIds());
+    }
+    const scanIds = backend.scanIds.bind(backend);
+    // Walk the ids in pages: a large store's ids do not fit in memory at once
+    // (Durable Objects: 128 MB per isolate).
+    async function* pages(): AsyncGenerator<string[]> {
+      let afterId: string | null = null;
+      for (;;) {
+        const page = await scanIds(afterId, ID_SCAN_PAGE_SIZE);
+        if (page.length === 0) return;
+        yield page;
+        if (page.length < ID_SCAN_PAGE_SIZE) return;
+        afterId = page[page.length - 1];
+      }
+    }
+    return createIdBloomSummaryFromPages(await backend.countEntries(), pages());
   }
 
   async getStoreHead(): Promise<StoreHead> {
@@ -354,7 +379,11 @@ export class SqliteContentAddressedStore implements ContentAddressedStore {
     options?: MaterializationPlanOptions,
   ): Promise<DocumentMaterializationBatchPlan> {
     await this.ready;
-    return computeBatchMaterializationPlan(await this.allMetadata(), docIds, options);
+    // Only the requested documents' metadata, not the whole store.
+    const metadata = this.backend.getMetadataJsonByDocs
+      ? (await this.backend.getMetadataJsonByDocs(docIds)).map(deserializeMetadata)
+      : (await Promise.all(Array.from(new Set(docIds), (docId) => this.metadataForDoc(docId)))).flat();
+    return computeBatchMaterializationPlan(metadata, docIds, options);
   }
 
   async resolveDependencies(startId: string, options?: Record<string, unknown>): Promise<string[]> {

@@ -35,6 +35,7 @@
  * @module
  */
 
+import { maxOf, minOf } from "../utils/largeArrays";
 import { orderDagEntriesCausally } from "../DocumentDagAnalysis";
 import {
   base64ToBytes,
@@ -346,8 +347,8 @@ function summarize(
     chunkCount: chunks.length,
     attachmentCount: new Set(chunks.map((chunk) => chunk.attachmentId ?? "")).size,
     headEntryIds: heads.map((entry) => entry.id).sort(),
-    firstCreatedAt: times.length ? Math.min(...times) : 0,
-    lastCreatedAt: times.length ? Math.max(...times) : 0,
+    firstCreatedAt: times.length ? minOf(times, (t) => t) : 0,
+    lastCreatedAt: times.length ? maxOf(times, (t) => t) : 0,
     deleted: latest?.entryType === "doc_delete",
   };
 }

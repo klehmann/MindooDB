@@ -180,6 +180,40 @@ function bloomIndexes(id: string, bitCount: number, hashCount: number, salt: str
  * @param falsePositiveRate Target false-positive probability (default 1 %).
  * @returns A serializable bloom filter summary (base64-encoded bitset).
  */
+/**
+ * Builds a bloom summary from ids that arrive in pages, so a store never
+ * holds all of its ids at once (a million-document database has ~3 million
+ * entry ids, about 0.5 GB as JS strings). `expectedCount` sizes the filter;
+ * ids beyond it are still inserted (only the false-positive rate rises).
+ * The result is bit-for-bit what {@link createIdBloomSummary} builds for the
+ * same ids when `expectedCount` equals their number.
+ */
+export async function createIdBloomSummaryFromPages(
+  expectedCount: number,
+  pages: AsyncIterable<readonly string[]>,
+  falsePositiveRate: number = DEFAULT_FALSE_POSITIVE_RATE,
+): Promise<StoreIdBloomSummary> {
+  const { bitCount, hashCount } = computeBloomShape(expectedCount, falsePositiveRate);
+  const bitset = new Uint8Array(Math.ceil(bitCount / 8));
+  let totalIds = 0;
+  for await (const page of pages) {
+    for (const id of page) {
+      for (const idx of bloomIndexes(id, bitCount, hashCount, DEFAULT_SALT)) {
+        setBit(bitset, idx);
+      }
+      totalIds++;
+    }
+  }
+  return {
+    version: "bloom-v1",
+    totalIds,
+    bitCount,
+    hashCount,
+    salt: DEFAULT_SALT,
+    bitsetBase64: uint8ArrayToBase64(bitset),
+  };
+}
+
 export function createIdBloomSummary(ids: string[], falsePositiveRate: number = DEFAULT_FALSE_POSITIVE_RATE): StoreIdBloomSummary {
   const { bitCount, hashCount } = computeBloomShape(ids.length, falsePositiveRate);
   const bitset = new Uint8Array(Math.ceil(bitCount / 8));
