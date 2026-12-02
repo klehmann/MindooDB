@@ -751,7 +751,7 @@ describe("BaseMindooDB background L2 warmer", () => {
   // ---------------------------------------------------------------------------
 
   function changeSeqsById(db: any): Map<string, number> {
-    return new Map(db.index.map((entry: any) => [entry.docId, entry.changeSeq]));
+    return new Map(db.index.toArray().map((entry: any) => [entry.docId, entry.changeSeq]));
   }
 
   it("syncStoreChanges does not re-sequence uncached, locally written docs", async () => {
@@ -782,6 +782,56 @@ describe("BaseMindooDB background L2 warmer", () => {
     expect(changeSeqsById(db)).toEqual(before);
     expect(events).toEqual([]);
     expect((db as any).locallyIndexedEntryIds.size).toBe(0);
+  }, 60000);
+
+  it("moves the store cursor past indexed local writes on flush", async () => {
+    const db = await tenant.openDB("localcursor", { documentCacheConfig: { maxEntries: 2 } });
+    for (let i = 0; i < 5; i++) {
+      const d = await db.createDocument();
+      await db.changeDoc(d, (doc: MindooDoc) => {
+        doc.getData().idx = i;
+      });
+    }
+    expect((db as any).locallyIndexedEntryIds.size).toBeGreaterThan(0);
+    await ((tenant as any).cacheManager as CacheManager).flush();
+    expect((db as any).locallyIndexedEntryIds.size).toBe(0);
+
+    // The next sync finds nothing new: no store rescan after local writes.
+    const store = db.getStore() as any;
+    const scan = jest.spyOn(store, "scanEntriesSince");
+    await db.syncStoreChanges();
+    const scanned = await Promise.all(scan.mock.results.map((r: any) => r.value));
+    expect(scanned.reduce((n: number, page: any) => n + page.entries.length, 0)).toBe(0);
+    scan.mockRestore();
+  }, 60000);
+
+  it("stops the cursor at the first entry it did not index itself", async () => {
+    const db = await tenant.openDB("localcursorstop", { documentCacheConfig: { maxEntries: 2 } });
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const d = await db.createDocument();
+      ids.push(d.getId());
+    }
+    const local: Set<string> = (db as any).locallyIndexedEntryIds;
+    const all = Array.from(local);
+    // Pretend the third entry arrived from elsewhere (e.g. a pull).
+    const foreign = all[2];
+    local.delete(foreign);
+    await ((tenant as any).cacheManager as CacheManager).flush();
+
+    expect((db as any).processedEntryCursor?.id).toBe(all[1]);
+    expect(all.slice(3).every((id) => local.has(id))).toBe(true);
+
+    // The next sync reads the entries behind the cursor once and catches up.
+    const store = db.getStore() as any;
+    const scan = jest.spyOn(store, "scanEntriesSince");
+    await db.syncStoreChanges();
+    const scanned = await Promise.all(scan.mock.results.map((r: any) => r.value));
+    // First call: the sync's cursor scan (later ones are per-document reads).
+    expect(scanned[0].entries.map((e: any) => e.id)).toEqual(all.slice(2));
+    scan.mockRestore();
+    expect(local.size).toBe(0);
+    expect((db as any).processedEntryCursor?.id).toBe(all[all.length - 1]);
   }, 60000);
 
   it("keeps changeSeqs of locally written docs across a restart", async () => {

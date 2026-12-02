@@ -192,7 +192,7 @@ describe("author-trust reconcile after delayed directory sync", () => {
 
     // Baseline changeSeq of the (still stale) index entry, to prove the
     // heal bumps it for iterateChangesSince consumers (virtual views etc.).
-    const indexBefore = ((contactsA as any).index as Array<{ docId: string; changeSeq: number }>)
+    const indexBefore = ((contactsA as any).index.toArray() as Array<{ docId: string; changeSeq: number }>)
       .find((entry) => entry.docId === docId);
     expect(indexBefore).toBeTruthy();
     const seqBefore = indexBefore!.changeSeq;
@@ -218,7 +218,7 @@ describe("author-trust reconcile after delayed directory sync", () => {
 
     // The doc got force-re-emitted: changeSeq bumped and delivered by
     // iterateChangesSince from the pre-heal cursor.
-    const indexAfter = ((contactsA as any).index as Array<{ docId: string; changeSeq: number }>)
+    const indexAfter = ((contactsA as any).index.toArray() as Array<{ docId: string; changeSeq: number }>)
       .find((entry) => entry.docId === docId);
     expect(indexAfter!.changeSeq).toBeGreaterThan(seqBefore);
 

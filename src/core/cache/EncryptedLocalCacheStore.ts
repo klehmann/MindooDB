@@ -1,3 +1,4 @@
+import { getDocStateTable, type DocStateTable } from "./DocStateTable";
 import { LocalCacheStore } from "./LocalCacheStore";
 import { CryptoAdapter } from "../crypto/CryptoAdapter";
 import { DEFAULT_PBKDF2_ITERATIONS, resolvePbkdf2Iterations } from "../crypto/pbkdf2Iterations";
@@ -263,6 +264,14 @@ export class EncryptedLocalCacheStore implements LocalCacheStore {
 
   async list(type: string): Promise<string[]> {
     return this.inner.list(type);
+  }
+
+  /**
+   * Passes the inner store's {@link DocStateTable} through (see
+   * `withDocStateTable`): its rows are not encrypted here.
+   */
+  getDocStateTable(): DocStateTable | null {
+    return getDocStateTable(this.inner);
   }
 
   async clear(): Promise<void> {

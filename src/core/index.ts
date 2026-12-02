@@ -441,6 +441,16 @@ export type { LocalCacheStore } from "./cache/LocalCacheStore";
 export { InMemoryLocalCacheStore } from "./cache/LocalCacheStore";
 export { EncryptedLocalCacheStore } from "./cache/EncryptedLocalCacheStore";
 export {
+  SqliteDocStateTable,
+  getDocStateTable,
+  withDocStateTable,
+  type DocStateCapableCacheStore,
+  type DocStateRow,
+  type DocStateTable,
+  type DocStateWrite,
+  type SqliteDocStateTableOptions,
+} from "./cache/DocStateTable";
+export {
   CacheManager,
   type ICacheable,
   type CacheManagerOptions,
