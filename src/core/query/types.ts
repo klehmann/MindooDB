@@ -144,9 +144,26 @@ export interface MindooQuery {
    * summary-backed queries must pass prefixes inside that scope.
    */
   idPrefix?: string | string[];
+  /**
+   * Order of the rows. Rows with equal sort values are ordered by document
+   * id; a paged query (`limit` or `after`) without `sortBy` is ordered by
+   * document id alone.
+   */
   sortBy?: MindooQuerySortKey[];
   limit?: number;
+  /**
+   * Rows to skip. Every skipped row is still selected, so for paging
+   * through large results prefer {@link after}.
+   */
   offset?: number;
+  /**
+   * Keyset paging: the {@link MindooQueryResult.nextCursor} of the previous
+   * page. The page starts right after the last row of that page, so each
+   * page costs the same however deep it is. The query must keep the same
+   * `sortBy`; `filter`, `fields` and `limit` may change. `offset` still
+   * applies, counted from the cursor.
+   */
+  after?: string;
   /**
    * Projection: restrict the fields returned per row. Defaults to all
    * summary fields of the matching document.
@@ -230,8 +247,13 @@ export type MindooQueryCoverage = SummaryCoverage | "full-scan";
 
 export interface MindooQueryResult<TIncludes extends MindooQueryIncludeSlots = MindooQueryIncludeSlots> {
   rows: MindooQueryRow<TIncludes>[];
-  /** Number of matching documents before `offset`/`limit` were applied. */
+  /** Number of matching documents before `after`/`offset`/`limit` were applied. */
   total: number;
+  /**
+   * Opaque cursor for the next page (pass it as {@link MindooQuery.after}).
+   * Present when the query had a `limit` and more rows follow this page.
+   */
+  nextCursor?: string;
   /**
    * Which data answered the query. With `include` lookups this is the
    * MINIMUM over every involved summary — one child summary still

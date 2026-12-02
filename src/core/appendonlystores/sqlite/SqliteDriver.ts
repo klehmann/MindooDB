@@ -34,6 +34,16 @@ export interface SqliteStoreBackend {
   getAllMetadataJson(): Promise<string[]>;
   getMetadataJsonByDoc(docId: string): Promise<string[]>;
   getAllIds(): Promise<string[]>;
+  /**
+   * Up to `limit` entry ids after `afterId` in id order (`null` = from the
+   * start). Lets callers walk all ids in pages instead of loading them at
+   * once. Optional for backward compatibility with external backends.
+   */
+  scanIds?(afterId: string | null, limit: number): Promise<string[]>;
+  /** Metadata JSON of every entry of the given documents. Optional, see {@link scanIds}. */
+  getMetadataJsonByDocs?(docIds: string[]): Promise<string[]>;
+  /** Metadata JSON of entries of one type, optionally within `[from, until)` by `created_at`. Optional, see {@link scanIds}. */
+  getMetadataJsonByType?(entryType: string, createdFrom: number | null, createdUntil: number | null): Promise<string[]>;
   scanMetadataJson(cursorReceiptOrder: number | null, cursorId: string | null, limit: number): Promise<string[]>;
   deleteEntries(ids: string[]): Promise<number>;
   getContent(hash: string): Promise<{ data: Uint8Array; refCount: number } | null>;
@@ -312,6 +322,43 @@ export function createSqlBackend(executor: SqliteExecutor, options: SqlBackendOp
       return rows.map((row) => String(row.id));
     },
 
+    async scanIds(afterId, limit) {
+      const rows = afterId === null
+        ? await executor.all(`SELECT id FROM ${prefix}entries ORDER BY id ASC LIMIT ?`, [limit])
+        : await executor.all(`SELECT id FROM ${prefix}entries WHERE id > ? ORDER BY id ASC LIMIT ?`, [afterId, limit]);
+      return rows.map((row) => String(row.id));
+    },
+
+    async getMetadataJsonByType(entryType, createdFrom, createdUntil) {
+      let sql = `SELECT metadata_json FROM ${prefix}entries WHERE entry_type = ?`;
+      const params: SqliteValue[] = [entryType];
+      if (createdFrom !== null) {
+        sql += " AND created_at >= ?";
+        params.push(createdFrom);
+      }
+      if (createdUntil !== null) {
+        sql += " AND created_at < ?";
+        params.push(createdUntil);
+      }
+      const rows = await executor.all(sql, params);
+      return rows.map((row) => String(row.metadata_json));
+    },
+
+    async getMetadataJsonByDocs(docIds) {
+      const result: string[] = [];
+      for (const slice of chunks(Array.from(new Set(docIds)), inListChunk)) {
+        const placeholders = slice.map(() => "?").join(", ");
+        const rows = await executor.all(
+          `SELECT metadata_json FROM ${prefix}entries WHERE doc_id IN (${placeholders})`,
+          slice,
+        );
+        for (const row of rows) {
+          result.push(String(row.metadata_json));
+        }
+      }
+      return result;
+    },
+
     async scanMetadataJson(cursorReceiptOrder, cursorId, limit) {
       if (cursorReceiptOrder === null || cursorId === null) {
         const rows = await executor.all(
@@ -320,9 +367,12 @@ export function createSqlBackend(executor: SqliteExecutor, options: SqlBackendOp
         );
         return rows.map((row) => String(row.metadata_json));
       }
+      // Row-value comparison: SQLite seeks the (receipt_order, id) index to
+      // the cursor. The equivalent `a > ? OR (a = ? AND b > ?)` makes it scan
+      // the index from the start for every page (quadratic over a full scan).
       const rows = await executor.all(
-        `SELECT metadata_json FROM ${prefix}entries WHERE receipt_order > ? OR (receipt_order = ? AND id > ?) ORDER BY receipt_order ASC, id ASC LIMIT ?`,
-        [cursorReceiptOrder, cursorReceiptOrder, cursorId, limit],
+        `SELECT metadata_json FROM ${prefix}entries WHERE (receipt_order, id) > (?, ?) ORDER BY receipt_order ASC, id ASC LIMIT ?`,
+        [cursorReceiptOrder, cursorId, limit],
       );
       return rows.map((row) => String(row.metadata_json));
     },
@@ -511,6 +561,24 @@ export function createMemorySqliteBackend(): SqliteStoreBackend {
     },
     async getAllIds() {
       return Array.from(entries.keys());
+    },
+    async scanIds(afterId, limit) {
+      return Array.from(entries.keys())
+        .filter((id) => afterId === null || id > afterId)
+        .sort()
+        .slice(0, limit);
+    },
+    async getMetadataJsonByType(entryType, createdFrom, createdUntil) {
+      return Array.from(entries.values())
+        .filter((row) =>
+          row.entryType === entryType &&
+          (createdFrom === null || row.createdAt >= createdFrom) &&
+          (createdUntil === null || row.createdAt < createdUntil))
+        .map((row) => row.metadataJson);
+    },
+    async getMetadataJsonByDocs(docIds) {
+      const wanted = new Set(docIds);
+      return Array.from(entries.values()).filter((row) => wanted.has(row.docId)).map((row) => row.metadataJson);
     },
     async scanMetadataJson(cursorReceiptOrder, cursorId, limit) {
       const sorted = Array.from(entries.values()).sort((a, b) =>

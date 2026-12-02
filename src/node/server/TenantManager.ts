@@ -55,12 +55,16 @@ const STORE_TYPES: readonly StoreType[] = ["file", "sqlite", "inmemory"];
 
 /**
  * Store type for newly registered tenants from `MINDOODB_DEFAULT_STORE_TYPE`
- * (`file` when unset). Existing tenants keep the type in their config.json.
+ * (`sqlite` when unset). Existing tenants keep the type in their config.json.
+ *
+ * `sqlite` is the default because the file store keeps two files per entry in
+ * flat directories and an in-memory index of every entry, which does not
+ * scale to databases with millions of entries; `file` stays selectable.
  */
 export function defaultStoreTypeFromEnv(env: NodeJS.ProcessEnv = process.env): StoreType {
   const raw = env.MINDOODB_DEFAULT_STORE_TYPE?.trim().toLowerCase();
   if (!raw) {
-    return "file";
+    return "sqlite";
   }
   if (!(STORE_TYPES as readonly string[]).includes(raw)) {
     throw new Error(

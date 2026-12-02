@@ -1,0 +1,310 @@
+/**
+ * Opt-in benchmark for large local databases (stage 0 of the "one million
+ * documents" work): writes N mail-like documents into SQLite stores and
+ * reports the numbers the later stages have to improve.
+ *
+ *   BENCH=1 NODE_OPTIONS=--expose-gc npm test -- LargeScaleBench
+ *
+ * Environment:
+ * - BENCH_DOCS (default 10000): number of documents
+ * - BENCH_DIR: keep the stores there (default: a temp dir, removed afterwards)
+ *
+ * Phases:
+ * - seed: create the documents (500 per call), documents per second
+ * - checkpoint: flush the tenant cache; size and time of the `db-meta` entry
+ *   (one JSON value with the whole changefeed index)
+ * - warm open: reopen the database with the cache (checkpoint restore)
+ * - cold open: reopen with an empty cache (index rebuilt from the store)
+ * - summary: build the summary buffer, time and retained heap
+ * - query: filtered + sorted page (top-k), first page and a deep page
+ */
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { Session } from "node:inspector/promises";
+import { tmpdir } from "os";
+import * as path from "path";
+import { BaseMindooTenantFactory } from "../core/BaseMindooTenantFactory";
+import type { BaseMindooTenant } from "../core/BaseMindooTenant";
+import { KeyBag } from "../core/keys/KeyBag";
+import { DEFAULT_TENANT_KEY_ID, PUBLIC_INFOS_KEY_ID, type MindooDB, type PrivateUserId } from "../core/types";
+import { InMemoryLocalCacheStore, type LocalCacheStore } from "../core/cache/LocalCacheStore";
+import { MindooLogger, LogLevel } from "../core/logging";
+import { createViewLanguage } from "../core/expressions";
+import { MindooValue } from "../core/values";
+import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
+import { openNodeSqliteStore, type NodeSqliteStoreHandle } from "../node/appendonlystores/sqlite/NodeSqliteStore";
+import { StoreKind, type ContentAddressedStoreFactory, type CreateStoreResult } from "../core/appendonlystores/types";
+
+const RUN = process.env.BENCH === "1";
+const DOCS = Number(process.env.BENCH_DOCS ?? 10_000);
+const KEEP_DIR = process.env.BENCH_DIR;
+const TENANT_ID = "bench-large";
+const gc = (globalThis as unknown as { gc?: () => void }).gc;
+
+function heapMb(): number {
+  gc?.();
+  gc?.();
+  return process.memoryUsage().heapUsed / 1048576;
+}
+
+/** One SQLite file per database and store kind below `dir`. */
+class NodeSqliteStoreFactory implements ContentAddressedStoreFactory {
+  private readonly handles = new Map<string, CreateStoreResult>();
+  private readonly open: NodeSqliteStoreHandle[] = [];
+  constructor(private readonly dir: string) {}
+
+  createStore(dbId: string): CreateStoreResult {
+    let result = this.handles.get(dbId);
+    if (!result) {
+      const base = path.join(this.dir, dbId.replace(/[^a-zA-Z0-9_-]/g, "_"));
+      const docs = path.join(base, "docs");
+      const attachments = path.join(base, "attachments");
+      mkdirSync(docs, { recursive: true });
+      mkdirSync(attachments, { recursive: true });
+      const d = openNodeSqliteStore(docs, dbId, StoreKind.docs);
+      const a = openNodeSqliteStore(attachments, dbId, StoreKind.attachments);
+      this.open.push(d, a);
+      result = { docStore: d.store, attachmentStore: a.store };
+      this.handles.set(dbId, result);
+    }
+    return result;
+  }
+
+  close(): void {
+    for (const handle of this.open) handle.close();
+    this.open.length = 0;
+    this.handles.clear();
+  }
+}
+
+/** Cache store that records the size and write time of every `db-meta` checkpoint. */
+class MeasuringCacheStore extends InMemoryLocalCacheStore {
+  metaPuts: Array<{ bytes: number }> = [];
+  override async put(type: string, id: string, value: Uint8Array): Promise<void> {
+    if (type === "db-meta") this.metaPuts.push({ bytes: value.length });
+    return super.put(type, id, value);
+  }
+}
+
+function textGenerator(seed: number): (length: number) => string {
+  let state = seed;
+  const words =
+    "lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore meeting project invoice offer review update".split(
+      " ",
+    );
+  const next = () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return (chars) => {
+    const out: string[] = [];
+    let len = 0;
+    while (len < chars) {
+      const w = words[Math.floor(next() * words.length)];
+      out.push(w);
+      len += w.length + 1;
+    }
+    return out.join(" ").slice(0, chars);
+  };
+}
+
+const FOLDERS = ["Inbox", "Archive", "Sent", "Projects", "Customers", "Invoices", "Newsletter", "Team", "Travel", "Private"];
+
+function mail(i: number, text: (n: number) => string): Record<string, unknown> {
+  const a = (value: string) => MindooValue.atomic(value);
+  return {
+    type: a("message"),
+    subject: a(text(50)),
+    from: a(`${text(14)} <sender${i % 500}@example.com>`),
+    receivedAt: a(new Date(Date.UTC(2020, 0, 1) + i * 60_000).toISOString()),
+    folder: a(FOLDERS[i % FOLDERS.length]),
+    isRead: i % 4 !== 0,
+    size: 2000 + (i % 7000),
+    preview: a(text(140)),
+  };
+}
+
+interface Identity {
+  admin: PrivateUserId;
+  user: PrivateUserId;
+  keyBag: KeyBag;
+}
+
+const ADMIN_PW = "admin-bench-pw";
+const USER_PW = "user-bench-pw";
+
+async function openTenant(
+  storeFactory: ContentAddressedStoreFactory,
+  cacheStore: LocalCacheStore,
+  identity?: Identity,
+): Promise<{ tenant: BaseMindooTenant; identity: Identity }> {
+  const crypto = new NodeCryptoAdapter();
+  const factory = new BaseMindooTenantFactory(storeFactory, crypto, new MindooLogger(LogLevel.ERROR, "Bench", true), cacheStore);
+  if (identity) {
+    const tenant = await factory.openTenant(
+      TENANT_ID,
+      identity.admin.userSigningKeyPair.publicKey,
+      identity.admin.userEncryptionKeyPair.publicKey,
+      identity.user,
+      USER_PW,
+      identity.keyBag,
+    );
+    return { tenant: tenant as BaseMindooTenant, identity };
+  }
+  const admin = await factory.createUserId(`CN=admin/O=${TENANT_ID}`, ADMIN_PW);
+  const user = await factory.createUserId(`CN=user/O=${TENANT_ID}`, USER_PW);
+  const adminKeyBag = new KeyBag(admin.userEncryptionKeyPair.privateKey, ADMIN_PW, crypto);
+  const keyBag = new KeyBag(user.userEncryptionKeyPair.privateKey, USER_PW, crypto);
+  await adminKeyBag.createDocKey(TENANT_ID, PUBLIC_INFOS_KEY_ID);
+  await adminKeyBag.createTenantKey(TENANT_ID);
+  await keyBag.set("doc", TENANT_ID, PUBLIC_INFOS_KEY_ID, (await adminKeyBag.get("doc", TENANT_ID, PUBLIC_INFOS_KEY_ID))!);
+  await keyBag.set("doc", TENANT_ID, DEFAULT_TENANT_KEY_ID, (await adminKeyBag.get("doc", TENANT_ID, DEFAULT_TENANT_KEY_ID))!);
+  const tenant = await factory.openTenant(
+    TENANT_ID,
+    admin.userSigningKeyPair.publicKey,
+    admin.userEncryptionKeyPair.publicKey,
+    user,
+    USER_PW,
+    keyBag,
+  );
+  const directory = await tenant.openDirectory();
+  await directory.registerUser(factory.toPublicUserId(admin), admin.userSigningKeyPair.privateKey, ADMIN_PW);
+  await directory.registerUser(factory.toPublicUserId(user), admin.userSigningKeyPair.privateKey, ADMIN_PW);
+  return { tenant: tenant as BaseMindooTenant, identity: { admin, user, keyBag } };
+}
+
+async function timed<T>(work: () => Promise<T>): Promise<{ ms: number; value?: T; error?: string }> {
+  const started = performance.now();
+  try {
+    const value = await work();
+    return { ms: performance.now() - started, value };
+  } catch (e) {
+    return { ms: performance.now() - started, error: e instanceof Error ? `${e.name}: ${e.message}` : String(e) };
+  }
+}
+
+/** BENCH_PROFILE=<dir>: write a CPU profile of a phase there. */
+async function startProfile(): Promise<(label: string) => Promise<void>> {
+  const dir = process.env.BENCH_PROFILE;
+  if (!dir) return async () => {};
+  const session = new Session();
+  session.connect();
+  await session.post("Profiler.enable");
+  await session.post("Profiler.setSamplingInterval", { interval: 1000 });
+  await session.post("Profiler.start");
+  return async (label) => {
+    const { profile } = await session.post("Profiler.stop");
+    writeFileSync(path.join(dir, `${label}-${DOCS}.cpuprofile`), JSON.stringify(profile));
+    session.disconnect();
+  };
+}
+
+const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
+
+(RUN ? describe : describe.skip)("large database benchmark", () => {
+  it(`${DOCS} documents in SQLite stores`, async () => {
+    const dir = KEEP_DIR ?? mkdtempSync(path.join(tmpdir(), "mindoodb-large-"));
+    mkdirSync(dir, { recursive: true });
+    const log = (line: string) => void process.stdout.write(line + "\n");
+    log(`large database benchmark: ${DOCS} documents, dir ${dir}`);
+    const v = createViewLanguage<Record<string, unknown>>();
+    try {
+      // Seed
+      let storeFactory = new NodeSqliteStoreFactory(dir);
+      const cacheStore = new MeasuringCacheStore();
+      const opened = await openTenant(storeFactory, cacheStore);
+      let tenant = opened.tenant;
+      const identity = opened.identity;
+      let db: MindooDB = await tenant.openDB("mail", { autoIndexing: false } as never);
+      const text = textGenerator(42);
+      const seedStart = performance.now();
+      const heapBefore = heapMb();
+      let nextReport = DOCS / 10;
+      for (let start = 0; start < DOCS; start += 500) {
+        const n = Math.min(500, DOCS - start);
+        await db.createDocuments(Array.from({ length: n }, (_, k) => ({ initialValues: mail(start + k, text) })));
+        if (start + n >= nextReport) {
+          const elapsed = performance.now() - seedStart;
+          log(`  seeded ${start + n} (${s(elapsed)}, ${Math.round(((start + n) * 1000) / elapsed)} docs/s, heap ${heapMb().toFixed(0)} MB)`);
+          nextReport += DOCS / 10;
+        }
+      }
+      log(`seed: ${s(performance.now() - seedStart)}, heap +${(heapMb() - heapBefore).toFixed(0)} MB`);
+
+      // Locally created documents do not move the store cursor; the first
+      // sync scans the store once and advances it (what a device does after
+      // a bulk import). Without it, every open would rescan the store.
+      const catchUp = await timed(async () => db.syncStoreChanges());
+      log(`first sync after seed (store scan): ${s(catchUp.ms)}${catchUp.error ? `, FAILED ${catchUp.error}` : ""}`);
+
+      // Checkpoint
+      cacheStore.metaPuts = [];
+      const flush = await timed(async () => tenant.getCacheManager()!.flush());
+      const metaBytes = Math.max(0, ...cacheStore.metaPuts.map((p) => p.bytes));
+      log(
+        `checkpoint flush: ${s(flush.ms)}, largest db-meta ${(metaBytes / 1048576).toFixed(1)} MB` +
+          (DOCS ? ` (${Math.round(metaBytes / DOCS)} B/doc)` : "") +
+          (flush.error ? `, FAILED ${flush.error}` : ""),
+      );
+      await tenant.disposeCacheManager();
+      storeFactory.close();
+
+      // Warm open
+      storeFactory = new NodeSqliteStoreFactory(dir);
+      let heap0 = heapMb();
+      const stop = await startProfile();
+      const warm = await timed(async () => {
+        const t0 = performance.now();
+        tenant = (await openTenant(storeFactory, cacheStore, identity)).tenant;
+        const t1 = performance.now();
+        db = await tenant.openDB("mail", { autoIndexing: false } as never);
+        const t2 = performance.now();
+        await db.syncStoreChanges();
+        log(`  warm: openTenant ${s(t1 - t0)}, openDB ${s(t2 - t1)}, syncStoreChanges ${s(performance.now() - t2)}`);
+      });
+      await stop("warm");
+      log(`warm open (checkpoint): ${s(warm.ms)}, heap +${(heapMb() - heap0).toFixed(0)} MB${warm.error ? `, FAILED ${warm.error}` : ""}`);
+      await tenant.disposeCacheManager();
+      storeFactory.close();
+
+      // Cold open
+      storeFactory = new NodeSqliteStoreFactory(dir);
+      heap0 = heapMb();
+      const cold = await timed(async () => {
+        tenant = (await openTenant(storeFactory, new InMemoryLocalCacheStore(), identity)).tenant;
+        db = await tenant.openDB("mail", { autoIndexing: false } as never);
+        await db.syncStoreChanges();
+      });
+      log(`cold open (no cache): ${s(cold.ms)}, heap +${(heapMb() - heap0).toFixed(0)} MB${cold.error ? `, FAILED ${cold.error}` : ""}`);
+
+      // Summary
+      heap0 = heapMb();
+      const summary = db.getSummaryStore!();
+      const built = await timed(async () => summary.update());
+      log(`summary build: ${s(built.ms)}, ${summary.getSize()} entries, heap +${(heapMb() - heap0).toFixed(0)} MB${built.error ? `, FAILED ${built.error}` : ""}`);
+
+      // Query
+      for (const [label, offset] of [["first page", 0], ["deep page", Math.floor(DOCS / 20)]] as const) {
+        const q = await timed(async () =>
+          db.query!({
+            filter: v.eq(v.field("folder"), "Inbox"),
+            sortBy: [{ field: "receivedAt", direction: "descending" }],
+            offset,
+            limit: 50,
+          }),
+        );
+        log(
+          `query ${label} (Inbox, receivedAt desc, offset ${offset}, limit 50): ${q.ms.toFixed(0)} ms` +
+            (q.value ? `, total ${q.value.total}, rows ${q.value.rows.length}` : "") +
+            (q.error ? `, FAILED ${q.error}` : ""),
+        );
+      }
+      await tenant.disposeCacheManager();
+      storeFactory.close();
+    } finally {
+      if (!KEEP_DIR) rmSync(dir, { recursive: true, force: true });
+    }
+  }, 24 * 3600_000);
+});

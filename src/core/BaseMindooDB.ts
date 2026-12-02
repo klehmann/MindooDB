@@ -318,6 +318,7 @@ import type {
 import { executeQueryLive } from "./query/queryLive";
 import type { MindooQuerySubscription } from "./query/queryLive";
 import type { VirtualViewUpdateOptions } from "./indexing/virtualviews/IVirtualViewDataProvider";
+import { maxOf, minOf, pushAll } from "./utils/largeArrays";
 import { BackgroundTaskTracker } from "./BackgroundTaskTracker";
 
 /**
@@ -3280,7 +3281,7 @@ export class BaseMindooDB implements MindooDB {
       }
       if (this.index.length > 0 && this.nextChangeSeq <= this.index.length) {
         this.nextChangeSeq =
-          Math.max(...this.index.map((e) => e.changeSeq)) + 1;
+          maxOf(this.index, (e) => e.changeSeq, 0) + 1;
       }
       // A checkpoint without an epoch predates epochs: its cursors (held by
       // views, summaries, filing indexes) cannot be trusted, give it a new one.
@@ -5604,7 +5605,7 @@ export class BaseMindooDB implements MindooDB {
               representative?.decryptionKeyId ?? existing.decryptionKeyId;
             const batchLastModified =
               entryMetadataList.length > 0
-                ? Math.max(...entryMetadataList.map((entry) => entry.createdAt))
+                ? maxOf(entryMetadataList, (entry) => entry.createdAt)
                 : 0;
             const lastModified = Math.max(
               existing.lastModified,
@@ -5648,23 +5649,30 @@ export class BaseMindooDB implements MindooDB {
       }
     };
 
+    // Sort keys per document, computed once: the comparator runs
+    // O(n log n) times, and a cold rebuild sorts every document.
+    const minReceiptByDoc = new Map<string, number>();
+    const minCreatedAtByDoc = new Map<string, number>();
+    for (const [docId, list] of entriesByDoc) {
+      minReceiptByDoc.set(
+        docId,
+        minOf(list, (e) => e.receiptOrder ?? Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER),
+      );
+      minCreatedAtByDoc.set(docId, minOf(list, (e) => e.createdAt));
+    }
     const documentEntries = Array.from(entriesByDoc.entries()).sort((a, b) => {
       // Prefer the store's receiptOrder (unique, reflects the actual write
       // order) so a cold rebuild assigns changeSeqs in the same order the
       // live session did — `createdAt` has millisecond resolution and ties
       // for same-ms writes, which would otherwise flip the feed order to
       // the docId tie-break after a restart.
-      const aMinReceipt = Math.min(
-        ...a[1].map((e) => e.receiptOrder ?? Number.MAX_SAFE_INTEGER),
-      );
-      const bMinReceipt = Math.min(
-        ...b[1].map((e) => e.receiptOrder ?? Number.MAX_SAFE_INTEGER),
-      );
+      const aMinReceipt = minReceiptByDoc.get(a[0])!;
+      const bMinReceipt = minReceiptByDoc.get(b[0])!;
       if (aMinReceipt !== bMinReceipt) {
         return aMinReceipt - bMinReceipt;
       }
-      const aMinCreatedAt = Math.min(...a[1].map((e) => e.createdAt));
-      const bMinCreatedAt = Math.min(...b[1].map((e) => e.createdAt));
+      const aMinCreatedAt = minCreatedAtByDoc.get(a[0])!;
+      const bMinCreatedAt = minCreatedAtByDoc.get(b[0])!;
       if (aMinCreatedAt !== bMinCreatedAt) {
         return aMinCreatedAt - bMinCreatedAt;
       }
@@ -5681,7 +5689,7 @@ export class BaseMindooDB implements MindooDB {
     // cursor-capable stores track progress via processedEntryCursor, so we
     // avoid growing an unbounded in-memory id list.
     if (!this.supportsCursorScan(this.store)) {
-      this.processedEntryIds.push(...newEntryMetadata.map((em) => em.id));
+      pushAll(this.processedEntryIds, newEntryMetadata.map((em) => em.id));
     }
     for (const entryMeta of newEntryMetadata) {
       this.locallyIndexedEntryIds.delete(entryMeta.id);
@@ -5914,7 +5922,7 @@ export class BaseMindooDB implements MindooDB {
         1000,
         effectiveFilters,
       );
-      all.push(...page.entries);
+      pushAll(all, page.entries);
       cursor = page.nextCursor;
       if (!page.hasMore) {
         break;
@@ -5957,7 +5965,7 @@ export class BaseMindooDB implements MindooDB {
         1000,
         this.mergeTimeTravelScanFilters(),
       );
-      allNew.push(...page.entries);
+      pushAll(allNew, page.entries);
       cursor = page.nextCursor;
       if (!page.hasMore) {
         break;
@@ -6274,7 +6282,7 @@ export class BaseMindooDB implements MindooDB {
           ? new Set(batchRejected.map((entry) => entry.id))
           : null;
       if (rejectedIds) {
-        rejected.push(...batchRejected);
+        pushAll(rejected, batchRejected);
         this.logger.warn(
           `Dense sync: target rejected ${batchRejected.length} of ${entries.length} entries in batch at offset ${offset}`,
         );
@@ -6537,7 +6545,7 @@ export class BaseMindooDB implements MindooDB {
 
     const allEntries: StoreEntry[] = [];
     for (const preparedDoc of prepared) {
-      allEntries.push(...preparedDoc.entries);
+      pushAll(allEntries, preparedDoc.entries);
     }
     if (allEntries.length > 0) {
       await this.putLocalEntries(allEntries);
@@ -16683,7 +16691,7 @@ export class BaseMindooDB implements MindooDB {
   getQuarantineLog(): readonly QuarantineRecord[] {
     const flat: QuarantineRecord[] = [];
     for (const records of this.quarantineLog.values()) {
-      flat.push(...records);
+      pushAll(flat, records);
     }
     return flat;
   }
