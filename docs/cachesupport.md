@@ -102,6 +102,28 @@ One cache entry per database containing:
 
 The metadata checkpoint is what enables delta processing: on restore, the database resumes scanning from the saved cursor position instead of replaying every entry from the beginning.
 
+**Doc-state rows (index backend "sqlite")**
+
+The checkpoint above is one value that is rewritten on every flush and parsed on every open: about 390 bytes per document, so 370 MB at a million documents. When the cache store offers a `DocStateTable`, a database keeps its per-document state as one row per document instead:
+
+- table `doc_state`: index entry (`changeSeq`, `lastModified`, deleted/witness/access flags, key id) and the L2 bookkeeping (`l2RecordChangeSeqs`, `l2DeltaCounts`) of each document
+- table `doc_state_meta`: the rest of the checkpoint (cursor, `nextChangeSeq`, epoch, small maps), a few KB
+- a flush writes the meta and the rows of documents that changed since the last flush, in one transaction
+- `automergeHashToEntryId` is not persisted: after an open it is read from the store per document, when that document is changed for the first time
+- switching works both ways: an existing `db-meta` checkpoint is restored and written as rows (then deleted); without a table, a database whose state lives in rows is rebuilt from the store once
+- stores without cursor scan and time-travel snapshots keep the checkpoint
+
+```typescript
+import { DatabaseSync } from "node:sqlite";
+import { SqliteDocStateTable, withDocStateTable } from "mindoodb";
+import { createNodeSqliteExecutor } from "mindoodb/node";
+
+const table = new SqliteDocStateTable(createNodeSqliteExecutor(new DatabaseSync("index.db")));
+const factory = new BaseMindooTenantFactory(storeFactory, crypto, logger, withDocStateTable(cacheStore, table));
+```
+
+The rows are not encrypted by MindooDB (the encryption wrapper of the cache passes the table through): on devices the table belongs in an encrypted database (SQLCipher). Give it its own connection, writes run in `BEGIN IMMEDIATE`. On Expo use `createExpoSqliteExecutor`.
+
 #### Cache key scoping
 
 Each database's cache entries are scoped by a prefix constructed from the tenant ID and a store identity:

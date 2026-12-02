@@ -751,7 +751,7 @@ describe("BaseMindooDB background L2 warmer", () => {
   // ---------------------------------------------------------------------------
 
   function changeSeqsById(db: any): Map<string, number> {
-    return new Map(db.index.map((entry: any) => [entry.docId, entry.changeSeq]));
+    return new Map(db.index.toArray().map((entry: any) => [entry.docId, entry.changeSeq]));
   }
 
   it("syncStoreChanges does not re-sequence uncached, locally written docs", async () => {

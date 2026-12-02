@@ -8,6 +8,9 @@
  * Environment:
  * - BENCH_DOCS (default 10000): number of documents
  * - BENCH_DIR: keep the stores there (default: a temp dir, removed afterwards)
+ * - BENCH_INDEX=sqlite: keep the per-document state as rows of a
+ *   DocStateTable (`<dir>/index.db`) instead of the `db-meta` checkpoint
+ * - BENCH_SKIP_QUERY=1: stop after the open phases (no summary, no query)
  *
  * Phases:
  * - seed: create the documents (500 per call), documents per second
@@ -27,16 +30,24 @@ import type { BaseMindooTenant } from "../core/BaseMindooTenant";
 import { KeyBag } from "../core/keys/KeyBag";
 import { DEFAULT_TENANT_KEY_ID, PUBLIC_INFOS_KEY_ID, type MindooDB, type PrivateUserId } from "../core/types";
 import { InMemoryLocalCacheStore, type LocalCacheStore } from "../core/cache/LocalCacheStore";
+import { SqliteDocStateTable, withDocStateTable, type DocStateWrite } from "../core/cache/DocStateTable";
+import { DatabaseSync } from "node:sqlite";
 import { MindooLogger, LogLevel } from "../core/logging";
 import { createViewLanguage } from "../core/expressions";
 import { MindooValue } from "../core/values";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
-import { openNodeSqliteStore, type NodeSqliteStoreHandle } from "../node/appendonlystores/sqlite/NodeSqliteStore";
+import {
+  createNodeSqliteExecutor,
+  openNodeSqliteStore,
+  type NodeSqliteStoreHandle,
+} from "../node/appendonlystores/sqlite/NodeSqliteStore";
 import { StoreKind, type ContentAddressedStoreFactory, type CreateStoreResult } from "../core/appendonlystores/types";
 
 const RUN = process.env.BENCH === "1";
 const DOCS = Number(process.env.BENCH_DOCS ?? 10_000);
 const KEEP_DIR = process.env.BENCH_DIR;
+const INDEX_SQLITE = process.env.BENCH_INDEX === "sqlite";
+const SKIP_QUERY = process.env.BENCH_SKIP_QUERY === "1";
 const TENANT_ID = "bench-large";
 const gc = (globalThis as unknown as { gc?: () => void }).gc;
 
@@ -83,6 +94,27 @@ class MeasuringCacheStore extends InMemoryLocalCacheStore {
     if (type === "db-meta") this.metaPuts.push({ bytes: value.length });
     return super.put(type, id, value);
   }
+}
+
+/** Doc-state table on a SQLite file that records the rows of every write. */
+class MeasuringDocStateTable extends SqliteDocStateTable {
+  writes: Array<{ rows: number; deletes: number; metaBytes: number }> = [];
+  constructor(private readonly db: DatabaseSync) {
+    super(createNodeSqliteExecutor(db));
+  }
+  override async write(dbKey: string, change: DocStateWrite): Promise<void> {
+    this.writes.push({ rows: change.upserts.length, deletes: change.deletes.length, metaBytes: change.metaJson.length });
+    return super.write(dbKey, change);
+  }
+  close(): void {
+    this.db.close();
+  }
+}
+
+function openDocStateTable(dir: string): MeasuringDocStateTable {
+  const db = new DatabaseSync(path.join(dir, "index.db"));
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+  return new MeasuringDocStateTable(db);
 }
 
 function textGenerator(seed: number): (length: number) => string {
@@ -213,8 +245,12 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
     try {
       // Seed
       let storeFactory = new NodeSqliteStoreFactory(dir);
-      const cacheStore = new MeasuringCacheStore();
-      const opened = await openTenant(storeFactory, cacheStore);
+      const measuringStore = new MeasuringCacheStore();
+      let docStateTable = INDEX_SQLITE ? openDocStateTable(dir) : null;
+      const cacheStoreFor = (): LocalCacheStore =>
+        docStateTable ? withDocStateTable(measuringStore, docStateTable) : measuringStore;
+      log(`index backend: ${INDEX_SQLITE ? "sqlite (doc-state rows)" : "checkpoint (db-meta)"}`);
+      const opened = await openTenant(storeFactory, cacheStoreFor());
       let tenant = opened.tenant;
       const identity = opened.identity;
       let db: MindooDB = await tenant.openDB("mail", { autoIndexing: false } as never);
@@ -240,24 +276,42 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       log(`first sync after seed (store scan): ${s(catchUp.ms)}${catchUp.error ? `, FAILED ${catchUp.error}` : ""}`);
 
       // Checkpoint
-      cacheStore.metaPuts = [];
+      const describeFlush = (): string => {
+        const metaBytes = Math.max(0, ...measuringStore.metaPuts.map((p) => p.bytes));
+        const rows = docStateTable?.writes.reduce((n, w) => n + w.rows, 0) ?? 0;
+        const rowMeta = Math.max(0, ...(docStateTable?.writes.map((w) => w.metaBytes) ?? [0]));
+        measuringStore.metaPuts = [];
+        if (docStateTable) docStateTable.writes = [];
+        return docStateTable
+          ? `${rows} rows, meta ${(rowMeta / 1024).toFixed(1)} KB` +
+              (metaBytes ? `, db-meta ${(metaBytes / 1048576).toFixed(1)} MB` : "")
+          : `largest db-meta ${(metaBytes / 1048576).toFixed(1)} MB` +
+              (DOCS ? ` (${Math.round(metaBytes / DOCS)} B/doc)` : "");
+      };
+      measuringStore.metaPuts = [];
       const flush = await timed(async () => tenant.getCacheManager()!.flush());
-      const metaBytes = Math.max(0, ...cacheStore.metaPuts.map((p) => p.bytes));
-      log(
-        `checkpoint flush: ${s(flush.ms)}, largest db-meta ${(metaBytes / 1048576).toFixed(1)} MB` +
-          (DOCS ? ` (${Math.round(metaBytes / DOCS)} B/doc)` : "") +
-          (flush.error ? `, FAILED ${flush.error}` : ""),
-      );
+      log(`checkpoint flush: ${s(flush.ms)}, ${describeFlush()}${flush.error ? `, FAILED ${flush.error}` : ""}`);
+
+      // One more change: what a flush costs for a single changed document.
+      const someId = (await db.getAllDocumentIds())[Math.floor(DOCS / 2)];
+      const one = await db.getDocument(someId);
+      await db.changeDoc(one, (d) => {
+        d.getData().isRead = true;
+      });
+      const flushOne = await timed(async () => tenant.getCacheManager()!.flush());
+      log(`flush after 1 changed doc: ${flushOne.ms.toFixed(0)} ms, ${describeFlush()}${flushOne.error ? `, FAILED ${flushOne.error}` : ""}`);
       await tenant.disposeCacheManager();
       storeFactory.close();
+      docStateTable?.close();
 
       // Warm open
       storeFactory = new NodeSqliteStoreFactory(dir);
+      docStateTable = INDEX_SQLITE ? openDocStateTable(dir) : null;
       let heap0 = heapMb();
       const stop = await startProfile();
       const warm = await timed(async () => {
         const t0 = performance.now();
-        tenant = (await openTenant(storeFactory, cacheStore, identity)).tenant;
+        tenant = (await openTenant(storeFactory, cacheStoreFor(), identity)).tenant;
         const t1 = performance.now();
         db = await tenant.openDB("mail", { autoIndexing: false } as never);
         const t2 = performance.now();
@@ -265,9 +319,13 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
         log(`  warm: openTenant ${s(t1 - t0)}, openDB ${s(t2 - t1)}, syncStoreChanges ${s(performance.now() - t2)}`);
       });
       await stop("warm");
-      log(`warm open (checkpoint): ${s(warm.ms)}, heap +${(heapMb() - heap0).toFixed(0)} MB${warm.error ? `, FAILED ${warm.error}` : ""}`);
+      log(`warm open: ${s(warm.ms)}, heap +${(heapMb() - heap0).toFixed(0)} MB${warm.error ? `, FAILED ${warm.error}` : ""}`);
+      const flushAfterWarm = await timed(async () => tenant.getCacheManager()!.flush());
+      log(`flush after warm open: ${flushAfterWarm.ms.toFixed(0)} ms, ${describeFlush()}`);
       await tenant.disposeCacheManager();
       storeFactory.close();
+      docStateTable?.close();
+      if (SKIP_QUERY) return;
 
       // Cold open
       storeFactory = new NodeSqliteStoreFactory(dir);

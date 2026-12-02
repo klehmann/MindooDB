@@ -320,6 +320,12 @@ import type { MindooQuerySubscription } from "./query/queryLive";
 import type { VirtualViewUpdateOptions } from "./indexing/virtualviews/IVirtualViewDataProvider";
 import { maxOf, minOf, pushAll } from "./utils/largeArrays";
 import { BackgroundTaskTracker } from "./BackgroundTaskTracker";
+import { ChangefeedIndex, type ChangefeedReader } from "./indexing/ChangefeedIndex";
+import {
+  getDocStateTable,
+  type DocStateRow,
+  type DocStateTable,
+} from "./cache/DocStateTable";
 
 /**
  * Default chunk size for attachments: 256KB
@@ -474,6 +480,9 @@ const DOC_DELTA_CACHE_TYPE = "docdelta";
  */
 const L2_DELTA_MIN_BASE_BYTES = 256 * 1024;
 const L2_DELTA_MAX_COUNT = 32;
+
+/** Doc-state rows read per query when a database opens. */
+const DOC_STATE_READ_PAGE = 5000;
 const L2_DELTA_MAX_BASE_RATIO = 0.25;
 
 /** What the writer knows about the L2 record chain of one document. */
@@ -811,23 +820,11 @@ export class BaseMindooDB implements MindooDB {
   private _isAdminOnlyDb: boolean;
   private readonly timeTravelDate: number | null;
 
-  // Internal changefeed index: sorted by (changeSeq, docId) for deterministic iteration.
-  // lastModified remains available for UX metadata but is not the primary cursor key.
-  private index: DocumentIndexEntry[] = [];
-
-  // Lookup map for O(1) access to index entries by docId
-  private indexLookup: Map<string, number> = new Map(); // Map<docId, arrayIndex>
-  /**
-   * Lazily-deferred repair marker for {@link indexLookup}: when set, positions
-   * stored in the map for array indices >= this value may be stale (entries
-   * shifted by an {@link updateIndex} splice). Key presence is always exact.
-   * Reads go through {@link getDocIndexPosition}, which validates a hit
-   * against {@link index} and triggers {@link flushIndexLookupPatch} only when
-   * the position actually moved. This turns the per-update O(index size)
-   * lookup rewrite into a single deferred pass — bulk syncs that append at the
-   * index tail never pay it at all.
-   */
-  private indexLookupStaleFrom: number | null = null;
+  // Internal changefeed index: ordered by (changeSeq, docId) for deterministic
+  // iteration, O(1) lookup by docId and O(1) amortized updates (see
+  // ChangefeedIndex). lastModified remains available for UX metadata but is
+  // not the primary cursor key.
+  private index = new ChangefeedIndex<DocumentIndexEntry>();
   private nextChangeSeq: number = 1;
   /**
    * Identity of this changefeed numbering. Cursors carry it (`feedEpoch`): a
@@ -1132,6 +1129,17 @@ export class BaseMindooDB implements MindooDB {
    */
   private locallyIndexedEntryIds: Set<string> = new Set();
   private cacheMetaDirty: boolean = false;
+  /**
+   * Documents whose persisted state (index entry, L2 bookkeeping) changed
+   * since the last flush. Only used when the cache store offers a
+   * {@link DocStateTable}: the flush then writes just these rows instead of
+   * the whole checkpoint.
+   */
+  private docStateDirty = new Set<string>();
+  /** The next doc-state flush rewrites every row (index rebuilt or migrated). */
+  private docStateReplaceAll = true;
+  /** A `db-meta` checkpoint may still exist next to the doc-state rows. */
+  private docStateLegacyMetaPresent = true;
   /**
    * Per-document fingerprint (`changeSeq:automergeHeads`) of the state last
    * written to the L2 cache by {@link flushDirtyDocToCache}. Lets the periodic
@@ -2740,9 +2748,16 @@ export class BaseMindooDB implements MindooDB {
 
     await this.advanceCursorPastLocalWrites();
 
-    // Write metadata checkpoint
-    const meta = this.exportMetadataCheckpoint();
-    await store.put("db-meta", prefix, meta);
+    // Write metadata: rows of changed documents when the cache store has a
+    // doc-state table, otherwise the whole checkpoint.
+    const docStateTable = this.getDocStateTableFor(store);
+    if (docStateTable) {
+      await this.flushDocState(store, docStateTable, prefix);
+    } else {
+      const meta = this.exportMetadataCheckpoint();
+      await store.put("db-meta", prefix, meta);
+      this.docStateDirty.clear();
+    }
     written++;
 
     return written;
@@ -2809,7 +2824,7 @@ export class BaseMindooDB implements MindooDB {
     if (!this.locallyIndexedEntryIds.has(entry.id)) {
       return false;
     }
-    if (this.getDocIndexPosition(entry.docId) === undefined) {
+    if (!this.index.has(entry.docId)) {
       return false;
     }
     if (!this.isDocumentReplayEntry(entry)) {
@@ -2834,7 +2849,7 @@ export class BaseMindooDB implements MindooDB {
    * (if any) still need to be applied to bring the persisted doc current.
    *
    * Both fields are derived inline (no extra index lookups beyond the
-   * O(1) `indexLookup`) so this stays cheap to call from the periodic
+   * O(1) index lookup) so this stays cheap to call from the periodic
    * flush as well as from the upcoming flush-before-evict path.
    */
   private async flushDirtyDocToCache(
@@ -2843,9 +2858,7 @@ export class BaseMindooDB implements MindooDB {
     docId: string,
     internal: InternalDoc,
   ): Promise<void> {
-    const indexEntryIdx = this.getDocIndexPosition(docId);
-    const changeSeq =
-      indexEntryIdx === undefined ? 0 : this.index[indexEntryIdx].changeSeq;
+    const changeSeq = this.index.get(docId)?.changeSeq ?? 0;
     const automergeHeads = Automerge.getHeads(internal.doc);
 
     // Skip the Automerge.save + L2 write when the exact same state was
@@ -2950,6 +2963,7 @@ export class BaseMindooDB implements MindooDB {
     } else {
       this.l2DeltaCounts.delete(docId);
     }
+    this.docStateDirty.add(docId);
     this.cacheMetaDirty = true;
     this.cacheManager?.markDirty();
   }
@@ -3058,6 +3072,7 @@ export class BaseMindooDB implements MindooDB {
     this.lastFlushedDocState.set(docId, flushKey);
     if (this.l2RecordChangeSeqs.get(docId) !== changeSeq) {
       this.l2RecordChangeSeqs.set(docId, changeSeq);
+      this.docStateDirty.add(docId);
       this.cacheMetaDirty = true;
       this.cacheManager?.markDirty();
     }
@@ -3069,26 +3084,37 @@ export class BaseMindooDB implements MindooDB {
     this.l2Chains.delete(docId);
     this.setL2DeltaCount(docId, 0);
     if (this.l2RecordChangeSeqs.delete(docId)) {
+      this.docStateDirty.add(docId);
       this.cacheMetaDirty = true;
       this.cacheManager?.markDirty();
     }
   }
 
-  private exportMetadataCheckpoint(): Uint8Array {
+  /**
+   * The metadata checkpoint as a JSON-ready object. With `docStateRows` the
+   * per-document parts (index, L2 bookkeeping) are left out because they are
+   * stored as rows of a {@link DocStateTable}, and so is the automerge-hash
+   * lookup, which is rebuilt per document from the store on demand (see
+   * {@link ensureAutomergeDepsResolved}).
+   */
+  private buildMetadataCheckpoint(docStateRows: boolean): Record<string, unknown> {
     const checkpoint: Record<string, unknown> = {
       version: 2,
       processedEntryCursor: this.processedEntryCursor,
-      index: this.index,
       nextChangeSeq: this.nextChangeSeq,
       changeFeedEpoch: this.changeFeedEpoch,
     };
-
-    // Serialize automergeHashToEntryId: Map<string, Map<string,string>> -> nested object
-    const hashMap: Record<string, Record<string, string>> = {};
-    for (const [docId, inner] of this.automergeHashToEntryId) {
-      hashMap[docId] = Object.fromEntries(inner);
+    if (docStateRows) {
+      checkpoint.docStateRows = true;
+    } else {
+      checkpoint.index = this.index.toArray();
+      // Serialize automergeHashToEntryId: Map<string, Map<string,string>> -> nested object
+      const hashMap: Record<string, Record<string, string>> = {};
+      for (const [docId, inner] of this.automergeHashToEntryId) {
+        hashMap[docId] = Object.fromEntries(inner);
+      }
+      checkpoint.automergeHashToEntryId = hashMap;
     }
-    checkpoint.automergeHashToEntryId = hashMap;
 
     // Persisted sync scan cursors (sync-v5, phase 1). Additive field: older
     // readers ignore it, older checkpoints simply restore an empty map.
@@ -3111,7 +3137,7 @@ export class BaseMindooDB implements MindooDB {
 
     // Additive field: older checkpoints restore an empty map, which makes
     // the warmer read each record header once (the previous behavior).
-    if (this.l2RecordChangeSeqs.size > 0) {
+    if (!docStateRows && this.l2RecordChangeSeqs.size > 0) {
       checkpoint.l2RecordChangeSeqs = Object.fromEntries(
         this.l2RecordChangeSeqs,
       );
@@ -3121,7 +3147,7 @@ export class BaseMindooDB implements MindooDB {
       checkpoint.l2Tracked = true;
     }
     // Additive field: older readers ignore it and read v3 records not at all.
-    if (this.l2DeltaCounts.size > 0) {
+    if (!docStateRows && this.l2DeltaCounts.size > 0) {
       checkpoint.l2DeltaCounts = Object.fromEntries(this.l2DeltaCounts);
     }
 
@@ -3161,7 +3187,114 @@ export class BaseMindooDB implements MindooDB {
       checkpoint.quarantineLog = Object.fromEntries(this.quarantineLog);
     }
 
-    return new TextEncoder().encode(JSON.stringify(checkpoint));
+    return checkpoint;
+  }
+
+  private exportMetadataCheckpoint(): Uint8Array {
+    return new TextEncoder().encode(
+      JSON.stringify(this.buildMetadataCheckpoint(false)),
+    );
+  }
+
+  /** The doc-state row of `docId`, or `null` when it has no index entry. */
+  private buildDocStateRow(docId: string): DocStateRow | null {
+    const entry = this.index.get(docId);
+    if (!entry) {
+      return null;
+    }
+    return {
+      docId,
+      changeSeq: entry.changeSeq,
+      lastModified: entry.lastModified,
+      isDeleted: entry.isDeleted,
+      decryptionKeyId: entry.decryptionKeyId,
+      accessState: entry.accessState,
+      awaitingWitness: entry.awaitingWitness,
+      witnessed: entry.witnessed,
+      l2ChangeSeq: this.l2RecordChangeSeqs.get(docId) ?? null,
+      l2DeltaCount: this.l2DeltaCounts.get(docId) ?? 0,
+    };
+  }
+
+  /**
+   * Persist the metadata through a {@link DocStateTable}: the small rest of
+   * the checkpoint plus the rows of documents that changed since the last
+   * flush, in one transaction. O(changes) instead of O(documents).
+   */
+  private async flushDocState(
+    store: LocalCacheStore,
+    table: DocStateTable,
+    prefix: string,
+  ): Promise<void> {
+    const replaceAll = this.docStateReplaceAll;
+    const dirty = this.docStateDirty;
+    this.docStateDirty = new Set();
+    this.docStateReplaceAll = false;
+    const upserts: DocStateRow[] = [];
+    const deletes: string[] = [];
+    try {
+      if (replaceAll) {
+        for (const entry of this.index.values()) {
+          upserts.push(this.buildDocStateRow(entry.docId)!);
+        }
+      } else {
+        for (const docId of dirty) {
+          const row = this.buildDocStateRow(docId);
+          if (row) {
+            upserts.push(row);
+          } else {
+            deletes.push(docId);
+          }
+        }
+      }
+      const metaJson = JSON.stringify(this.buildMetadataCheckpoint(true));
+      await table.write(prefix, { metaJson, upserts, deletes, replaceAll });
+    } catch (error) {
+      // Written again by the next flush.
+      for (const docId of dirty) {
+        this.docStateDirty.add(docId);
+      }
+      this.docStateReplaceAll = this.docStateReplaceAll || replaceAll;
+      throw error;
+    }
+    if (this.docStateLegacyMetaPresent) {
+      // A checkpoint left from the "checkpoint" backend would be restored
+      // instead of the rows (it counts as newer, see restoreFromCache).
+      await store.delete("db-meta", prefix);
+      this.docStateLegacyMetaPresent = false;
+    }
+  }
+
+  /**
+   * The doc-state table for this database's metadata, or `null` for the
+   * `db-meta` checkpoint. Stores without cursor scan keep the checkpoint:
+   * their processed-entry list is part of it.
+   */
+  private getDocStateTableFor(store: LocalCacheStore): DocStateTable | null {
+    // Time-travel snapshots keep the checkpoint too: the tenant lists and
+    // purges their caches by record type.
+    if (!this.supportsCursorScan(this.store) || this.isTimeTravelMode()) {
+      return null;
+    }
+    return getDocStateTable(store);
+  }
+
+  /** Read every doc-state row of this database, in changefeed order. */
+  private async readAllDocStateRows(
+    table: DocStateTable,
+    prefix: string,
+  ): Promise<DocStateRow[]> {
+    const rows: DocStateRow[] = [];
+    let after: { changeSeq: number; docId: string } | null = null;
+    for (;;) {
+      const page = await table.readRows(prefix, after, DOC_STATE_READ_PAGE);
+      pushAll(rows, page);
+      if (page.length < DOC_STATE_READ_PAGE) {
+        return rows;
+      }
+      const last = page[page.length - 1];
+      after = { changeSeq: last.changeSeq, docId: last.docId };
+    }
   }
 
   /**
@@ -3171,14 +3304,31 @@ export class BaseMindooDB implements MindooDB {
     const prefix = this.getCachePrefix();
 
     try {
-      // 1. Load metadata checkpoint
+      // 1. Load metadata checkpoint. With a doc-state table, a `db-meta`
+      // checkpoint is newer than the rows (the first row flush deletes it):
+      // restore it and write all rows on the next flush.
+      const docStateTable = this.getDocStateTableFor(store);
       const metaBytes = await store.get("db-meta", prefix);
-      if (!metaBytes) {
-        this.logger.debug("No cache metadata found, will do full rebuild");
-        return false;
+      let checkpoint: Record<string, any>;
+      let docStateRows: DocStateRow[] | null = null;
+      if (metaBytes) {
+        checkpoint = JSON.parse(new TextDecoder().decode(metaBytes));
+        this.docStateReplaceAll = true;
+        this.docStateLegacyMetaPresent = true;
+      } else {
+        const metaJson = docStateTable
+          ? await docStateTable.readMeta(prefix)
+          : null;
+        if (!metaJson) {
+          this.logger.debug("No cache metadata found, will do full rebuild");
+          return false;
+        }
+        checkpoint = JSON.parse(metaJson);
+        docStateRows = await this.readAllDocStateRows(docStateTable!, prefix);
+        this.docStateReplaceAll = false;
+        this.docStateLegacyMetaPresent = false;
       }
-
-      const checkpoint = JSON.parse(new TextDecoder().decode(metaBytes));
+      this.docStateDirty.clear();
       if (checkpoint.version !== 2) {
         this.logger.warn(
           `Unknown cache version ${checkpoint.version}, ignoring cache`,
@@ -3188,7 +3338,18 @@ export class BaseMindooDB implements MindooDB {
 
       // 2. Restore metadata
       this.processedEntryCursor = checkpoint.processedEntryCursor ?? null;
-      this.index = checkpoint.index ?? [];
+      const restoredIndex: DocumentIndexEntry[] = docStateRows
+        ? docStateRows.map((row) => ({
+            docId: row.docId,
+            changeSeq: row.changeSeq,
+            lastModified: row.lastModified,
+            isDeleted: row.isDeleted,
+            decryptionKeyId: row.decryptionKeyId,
+            accessState: row.accessState,
+            awaitingWitness: row.awaitingWitness,
+            witnessed: row.witnessed,
+          }))
+        : (checkpoint.index ?? []);
       this.nextChangeSeq = checkpoint.nextChangeSeq ?? 1;
       if (checkpoint.processedEntryIds) {
         this.processedEntryIds = checkpoint.processedEntryIds;
@@ -3216,6 +3377,19 @@ export class BaseMindooDB implements MindooDB {
       }
       this.l2DeltaCounts.clear();
       this.l2Chains.clear();
+      if (docStateRows) {
+        for (const row of docStateRows) {
+          if (row.l2ChangeSeq !== null) {
+            this.l2RecordChangeSeqs.set(row.docId, row.l2ChangeSeq);
+          }
+          if (row.l2DeltaCount > 0) {
+            this.l2DeltaCounts.set(
+              row.docId,
+              Math.min(row.l2DeltaCount, L2_DELTA_MAX_COUNT),
+            );
+          }
+        }
+      }
       if (checkpoint.l2DeltaCounts && typeof checkpoint.l2DeltaCounts === "object") {
         for (const [docId, count] of Object.entries(
           checkpoint.l2DeltaCounts as Record<string, unknown>,
@@ -3329,32 +3503,31 @@ export class BaseMindooDB implements MindooDB {
           }
         }
       }
-      // Rebuild indexLookup from index
-      this.indexLookup.clear();
-      this.indexLookupStaleFrom = null;
-      for (let i = 0; i < this.index.length; i++) {
-        if (typeof this.index[i].changeSeq !== "number") {
-          this.index[i].changeSeq = i + 1;
+      // Normalize entries of older checkpoints, then load the index.
+      for (let i = 0; i < restoredIndex.length; i++) {
+        const entry = restoredIndex[i];
+        if (typeof entry.changeSeq !== "number") {
+          entry.changeSeq = i + 1;
         }
-        if (!this.index[i].decryptionKeyId) {
-          this.index[i].decryptionKeyId = "default";
+        if (!entry.decryptionKeyId) {
+          entry.decryptionKeyId = "default";
         }
-        if (!this.index[i].accessState) {
-          this.index[i].accessState = "visible";
+        if (!entry.accessState) {
+          entry.accessState = "visible";
         }
-        if (typeof this.index[i].awaitingWitness !== "boolean") {
+        if (typeof entry.awaitingWitness !== "boolean") {
           // Caches written before the witness-aware flag: treat as not awaiting.
-          this.index[i].awaitingWitness = false;
+          entry.awaitingWitness = false;
         }
-        if (typeof this.index[i].witnessed !== "boolean") {
+        if (typeof entry.witnessed !== "boolean") {
           // Caches written before the witness-aware flag: treat as not witnessed.
-          this.index[i].witnessed = false;
+          entry.witnessed = false;
         }
-        this.indexLookup.set(this.index[i].docId, i);
       }
-      if (this.index.length > 0 && this.nextChangeSeq <= this.index.length) {
-        this.nextChangeSeq =
-          maxOf(this.index, (e) => e.changeSeq, 0) + 1;
+      this.index.load(restoredIndex);
+      // New changes must sort after every restored entry.
+      if (this.nextChangeSeq <= this.index.maxSlotSeq) {
+        this.nextChangeSeq = this.index.maxSlotSeq + 1;
       }
       // A checkpoint without an epoch predates epochs: its cursors (held by
       // views, summaries, filing indexes) cannot be trusted, give it a new one.
@@ -3941,27 +4114,10 @@ export class BaseMindooDB implements MindooDB {
   }
 
   /**
-   * Compare two index entries for sorting.
-   * Returns negative if a < b, positive if a > b, 0 if equal.
-   * Sorts by deterministic changeSeq first, then by docId for uniqueness.
-   */
-  private compareIndexEntries(
-    a: { docId: string; changeSeq: number },
-    b: { docId: string; changeSeq: number },
-  ): number {
-    if (a.changeSeq !== b.changeSeq) {
-      return a.changeSeq - b.changeSeq;
-    }
-    return a.docId.localeCompare(b.docId);
-  }
-
-  /**
    * Update the index entry for a document.
    *
-   * When a document changes, it gets a new monotonic sequence and is
-   * moved within the sorted index to maintain `(changeSeq, docId)` order.
-   * The lookup map is only patched for the range of entries that actually
-   * shifted.
+   * When a document changes, it gets a new monotonic sequence and moves to
+   * the end of the `(changeSeq, docId)` order (O(1), see ChangefeedIndex).
    *
    * Idempotent: if every tracked field (`lastModified`, `isDeleted`,
    * `decryptionKeyId`, `accessState`) matches the existing entry the
@@ -4024,11 +4180,10 @@ export class BaseMindooDB implements MindooDB {
       awaitingWitness,
       witnessed,
     };
-    const existingIndex = this.getDocIndexPosition(docId);
+    const existingEntry = this.index.get(docId);
 
     // Check if the entry already exists and hasn't changed position
-    if (existingIndex !== undefined) {
-      const existingEntry = this.index[existingIndex];
+    if (existingEntry !== undefined) {
       // If only metadata flags stayed identical and caller replays same state, skip.
       // `awaitingWitness` is part of this identity so a witness receipt (which
       // changes only `receivedAt`, not Automerge content) still bumps changeSeq
@@ -4047,51 +4202,13 @@ export class BaseMindooDB implements MindooDB {
       ) {
         return; // No change needed
       }
-
-      // Remove from current position; positions after it are repaired lazily
-      // via indexLookupStaleFrom below.
-      this.index.splice(existingIndex, 1);
-      this.indexLookup.delete(docId);
     }
 
-    // Find insertion point using binary search to maintain sorted order
-    let insertIndex = this.index.length; // Default to end
-
-    // Binary search for insertion point
-    let left = 0;
-    let right = this.index.length - 1;
-    while (left <= right) {
-      const mid = Math.floor((left + right) / 2);
-      const cmp = this.compareIndexEntries(newEntry, this.index[mid]);
-      if (cmp < 0) {
-        right = mid - 1;
-        insertIndex = mid;
-      } else {
-        left = mid + 1;
-        insertIndex = mid + 1;
-      }
-    }
-
-    // Insert at the correct position
-    this.index.splice(insertIndex, 0, newEntry);
+    // The new entry has the highest changeSeq, so it goes to the end of the
+    // changefeed; the index supersedes the old position in O(1).
+    this.index.set(newEntry);
     this.nextChangeSeq = assignedSeq + 1;
-    this.indexLookup.set(docId, insertIndex);
-
-    // Entries at/after the first splice point may have shifted. Instead of
-    // rewriting the lookup map here (O(index size) per update — twice, in the
-    // old implementation), record the dirty range and let readers repair it
-    // lazily. A fresh insert at the tail (the common bulk-sync case) shifts
-    // nothing and stays clean.
-    const shiftedFrom =
-      existingIndex !== undefined
-        ? Math.min(existingIndex, insertIndex)
-        : insertIndex;
-    if (shiftedFrom < this.index.length - 1) {
-      this.indexLookupStaleFrom =
-        this.indexLookupStaleFrom === null
-          ? shiftedFrom
-          : Math.min(this.indexLookupStaleFrom, shiftedFrom);
-    }
+    this.docStateDirty.add(docId);
 
     // Reactive support: record the transition for coalesced change events.
     // Reached only when the index actually changed (identical replays
@@ -4100,38 +4217,9 @@ export class BaseMindooDB implements MindooDB {
 
     this.performanceCallback?.onIndexUpdate?.({
       docId,
-      operation: existingIndex === undefined ? "insert" : "update",
+      operation: existingEntry === undefined ? "insert" : "update",
       time: Date.now() - startedAt,
     });
-  }
-
-  /**
-   * Resolve a document's position in the sorted {@link index} through the
-   * lookup map, repairing lazily-deferred staleness (see
-   * {@link indexLookupStaleFrom}) only when the cached position no longer
-   * matches. All `indexLookup.get` reads must go through this accessor.
-   */
-  private getDocIndexPosition(docId: string): number | undefined {
-    const pos = this.indexLookup.get(docId);
-    if (pos === undefined) {
-      return undefined;
-    }
-    if (this.index[pos]?.docId === docId) {
-      return pos;
-    }
-    this.flushIndexLookupPatch();
-    return this.indexLookup.get(docId);
-  }
-
-  /** Rewrite the stale tail of {@link indexLookup} recorded by {@link updateIndex}. */
-  private flushIndexLookupPatch(): void {
-    if (this.indexLookupStaleFrom === null) {
-      return;
-    }
-    for (let i = this.indexLookupStaleFrom; i < this.index.length; i++) {
-      this.indexLookup.set(this.index[i].docId, i);
-    }
-    this.indexLookupStaleFrom = null;
   }
 
   /**
@@ -4273,9 +4361,15 @@ export class BaseMindooDB implements MindooDB {
       return resolvedEntryIds;
     }
 
-    this.logger.warn(
-      `Falling back to metadata scan for unresolved automerge dependency hashes in doc ${docId}`,
-    );
+    if (this.automergeHashToEntryId.has(docId)) {
+      this.logger.warn(
+        `Falling back to metadata scan for unresolved automerge dependency hashes in doc ${docId}`,
+      );
+    } else {
+      // Expected once per document after an open from doc-state rows, which
+      // do not persist this lookup.
+      this.logger.debug(`Loading automerge hash lookup of doc ${docId} from the store`);
+    }
     await this.hydrateAutomergeHashMappingsFromStore(docId);
 
     const recoveredEntryIds = this.resolveAutomergeDepsToEntryIds(
@@ -4589,9 +4683,7 @@ export class BaseMindooDB implements MindooDB {
           origin = entry;
         }
       }
-      const indexPos = this.getDocIndexPosition(docId);
-      const indexEntry =
-        indexPos === undefined ? undefined : this.index[indexPos];
+      const indexEntry = this.index.get(docId);
       results.push({
         docId,
         createdAt: origin?.createdAt ?? indexEntry?.lastModified ?? 0,
@@ -4818,12 +4910,11 @@ export class BaseMindooDB implements MindooDB {
    */
   async forgetPurgedDocument(docId: string): Promise<void> {
     await this.purgeMaterializedDocument(docId);
-    const position = this.getDocIndexPosition(docId);
+    const existing = this.index.get(docId);
     // Already a tombstone (soft-deleted earlier, or purged before): views have
     // removed it, and bumping it again on every repeated purge would only
     // churn the changefeed.
-    if (position !== undefined && !this.index[position].isDeleted) {
-      const existing = this.index[position];
+    if (existing !== undefined && !existing.isDeleted) {
       this.updateIndex(
         docId,
         Math.max(existing.lastModified, semanticNow()),
@@ -4916,9 +5007,7 @@ export class BaseMindooDB implements MindooDB {
         continue;
       }
 
-      const existingIndex = this.getDocIndexPosition(docId);
-      const existing =
-        existingIndex === undefined ? undefined : this.index[existingIndex];
+      const existing = this.index.get(docId);
       await this.ingestSealed(
         visibility.decryptionKeyId,
         metadataByDoc.get(docId)!,
@@ -5246,7 +5335,7 @@ export class BaseMindooDB implements MindooDB {
       ),
     ).sort((left, right) => left.localeCompare(right));
     const missingDocIds = lifecycleDocIds.filter(
-      (docId) => !this.indexLookup.has(docId),
+      (docId) => !this.index.has(docId),
     );
 
     if (missingDocIds.length === 0) {
@@ -5259,9 +5348,9 @@ export class BaseMindooDB implements MindooDB {
         `Rebuilding metadata from local store.`,
     );
 
-    this.index = [];
-    this.indexLookup.clear();
-    this.indexLookupStaleFrom = null;
+    this.index.clear();
+    this.docStateDirty.clear();
+    this.docStateReplaceAll = true;
     this.docCache.clear();
     this.lastFlushedDocState.clear();
     this.l2RecordChangeSeqs.clear();
@@ -5282,7 +5371,7 @@ export class BaseMindooDB implements MindooDB {
 
     this.logger.info(
       `Metadata rebuild complete for ${this.store.getId()} - ` +
-        `index now has ${this.index.length} document(s).`,
+        `index now has ${this.index.size} document(s).`,
     );
   }
 
@@ -5548,11 +5637,7 @@ export class BaseMindooDB implements MindooDB {
               // most of the tenant: the doc is skipped before it ever reaches
               // the index, so record it for `getInaccessibleDocumentCount`.
               this.noteInaccessibleDocument(docId);
-              const existingIndex = this.getDocIndexPosition(docId);
-              const existing =
-                existingIndex === undefined
-                  ? undefined
-                  : this.index[existingIndex];
+              const existing = this.index.get(docId);
               if (existing?.accessState === "visible") {
                 await this.purgeMaterializedDocument(docId);
                 this.updateIndex(
@@ -5655,9 +5740,7 @@ export class BaseMindooDB implements MindooDB {
           // existing index entry (if any). We do NOT need a second pass
           // over the underlying store - the key is missing, so we just
           // record an inaccessibility tombstone.
-          const existingIndex = this.getDocIndexPosition(docId);
-          const existing =
-            existingIndex === undefined ? undefined : this.index[existingIndex];
+          const existing = this.index.get(docId);
           if (existing?.accessState === "visible") {
             const lifecycleEntriesInBatch = entryMetadataList.filter(
               (entry) =>
@@ -5772,7 +5855,7 @@ export class BaseMindooDB implements MindooDB {
     this.cacheManager?.markDirty();
 
     this.logger.debug(
-      `Synced ${newEntryMetadata.length} new entries, index now has ${this.index.length} documents`,
+      `Synced ${newEntryMetadata.length} new entries, index now has ${this.index.size} documents`,
     );
     this.performanceCallback?.onSyncOperation?.({
       operation: "findNewEntries",
@@ -5780,7 +5863,7 @@ export class BaseMindooDB implements MindooDB {
       details: {
         newEntryCount: newEntryMetadata.length,
         documentCount: entriesByDoc.size,
-        indexSize: this.index.length,
+        indexSize: this.index.size,
       },
     });
   }
@@ -6708,12 +6791,12 @@ export class BaseMindooDB implements MindooDB {
    * bare ObjectId without a prefix) that does not collide with any document
    * already present in the local index. A collision is practically impossible
    * (128-bit UUID7), so this is only a cheap O(1) safety net reusing the
-   * existing `indexLookup` map — no extra bookkeeping.
+   * existing index lookup — no extra bookkeeping.
    */
   private generateUnusedDocId(prefix?: string): string {
     for (;;) {
       const candidate = generateDocId(prefix);
-      if (this.getDocIndexPosition(candidate) === undefined) {
+      if (!this.index.has(candidate)) {
         return candidate;
       }
     }
@@ -7964,9 +8047,7 @@ export class BaseMindooDB implements MindooDB {
       return false;
     }
     await this.purgeMaterializedDocument(internalDoc.id);
-    const existingIndex = this.getDocIndexPosition(internalDoc.id);
-    const existing =
-      existingIndex === undefined ? undefined : this.index[existingIndex];
+    const existing = this.index.get(internalDoc.id);
     if (existing?.accessState === "visible") {
       this.updateIndex(
         internalDoc.id,
@@ -10985,7 +11066,7 @@ export class BaseMindooDB implements MindooDB {
     // list of id prefixes (matched on the `<prefix>_` boundary; see matchesDocIdPrefix).
     const idPrefix = this.normalizeIdPrefixFilter(options?.idPrefix);
     const docIds: string[] = [];
-    for (const entry of this.index) {
+    for (const entry of this.index.values()) {
       if (entry.accessState === "visible" && !entry.isDeleted) {
         if (idPrefix && !matchesAnyDocIdPrefix(entry.docId, idPrefix)) continue;
         docIds.push(entry.docId);
@@ -10999,7 +11080,7 @@ export class BaseMindooDB implements MindooDB {
   ): Promise<string[]> {
     const idPrefix = this.normalizeIdPrefixFilter(options?.idPrefix);
     const docIds: string[] = [];
-    for (const entry of this.index) {
+    for (const entry of this.index.values()) {
       if (entry.accessState === "visible" && entry.isDeleted) {
         if (idPrefix && !matchesAnyDocIdPrefix(entry.docId, idPrefix)) continue;
         docIds.push(entry.docId);
@@ -11021,7 +11102,7 @@ export class BaseMindooDB implements MindooDB {
     // and, on a time-travel instance, already reflects existence and deletion
     // at the cutoff (every scan feeding it is bounded by timeTravelDate). So
     // the scan below only has to supply dates, never lifecycle state.
-    const candidates = this.index.filter(
+    const candidates = this.index.toArray().filter(
       (entry) =>
         entry.accessState === "visible" &&
         matchesLifecycle(entry.isDeleted) &&
@@ -15117,53 +15198,46 @@ export class BaseMindooDB implements MindooDB {
    * the cache instead of the store.
    *
    * Called after every yielded document, so it must be cheap when the runway
-   * ahead is still full: `prefetchedThrough` is the index position the
-   * previous window reached, and a call that still has half a window of
-   * runway left returns without touching the store. Without that check the
+   * ahead is still full: `lookahead.reader` is a second reader walking ahead
+   * of the iteration, and a call that still has half a window of runway left
+   * returns without touching the store. Without that check the
    * pass issues a fetch per yielded document, and — because each call would
    * scan past the cached documents to find a full window of uncached ones —
    * it also runs unboundedly ahead of the cursor, materializing the whole
    * changefeed tail and evicting it from L1 before iteration arrives.
    *
-   * Returns the position prefetched through, which the caller threads back in.
+   * Returns the number of documents prefetched.
    */
   private async prefetchIterationWindow(
-    indexSnapshot: Array<{
-      docId: string;
-      changeSeq: number;
-      lastModified: number;
-      isDeleted: boolean;
-      accessState?: DocumentAccessState;
-    }>,
-    startIndex: number,
-    prefetchedThrough: number,
+    iteration: ChangefeedReader<DocumentIndexEntry>,
+    lookahead: { reader: ChangefeedReader<DocumentIndexEntry> | null },
     idPrefix?: readonly string[],
     persist: boolean = true,
-  ): Promise<{ prefetchedThrough: number; prefetchedDocuments: number }> {
+  ): Promise<number> {
     const windowSize = this.iteratePrefetchWindowDocs;
     if (windowSize <= 0) {
-      return { prefetchedThrough: startIndex, prefetchedDocuments: 0 };
+      return 0;
     }
 
-    const from = Math.max(startIndex, prefetchedThrough);
-    if (from - startIndex >= Math.ceil(windowSize / 2)) {
+    let ahead = lookahead.reader;
+    if (!ahead || ahead.consumed < iteration.consumed) {
+      ahead = lookahead.reader = iteration.fork();
+    }
+    if (ahead.consumed - iteration.consumed >= Math.ceil(windowSize / 2)) {
       // Enough runway left; refilling now would trade one batched fetch per
       // window for one per document.
-      return { prefetchedThrough, prefetchedDocuments: 0 };
+      return 0;
     }
 
     const docIds: string[] = [];
     const seen = new Set<string>();
     // Look ahead a bounded number of uncached docs so iteration does not
     // materialize the entire remaining changefeed tail up front.
-    let scannedThrough = from;
-    for (
-      let i = from;
-      i < indexSnapshot.length && docIds.length < windowSize;
-      i++
-    ) {
-      scannedThrough = i + 1;
-      const entry = indexSnapshot[i];
+    while (docIds.length < windowSize) {
+      const entry = ahead.next();
+      if (!entry) {
+        break;
+      }
       // Skip docs that iterateChangesSince will emit as lightweight
       // tombstones anyway: inaccessible docs are never materialized, and
       // deleted docs are yielded without body materialization.
@@ -15183,7 +15257,7 @@ export class BaseMindooDB implements MindooDB {
     }
 
     if (docIds.length === 0) {
-      return { prefetchedThrough: scannedThrough, prefetchedDocuments: 0 };
+      return 0;
     }
 
     // Prefetch is opportunistic: iteration can still fall back to on-demand
@@ -15230,66 +15304,28 @@ export class BaseMindooDB implements MindooDB {
       }
     }
 
-    return {
-      prefetchedThrough: scannedThrough,
-      prefetchedDocuments: docIds.length,
-    };
+    return docIds.length;
   }
 
-  private getStartIndexForCursor(
-    indexSnapshot: Array<{
-      docId: string;
-      changeSeq: number;
-      lastModified: number;
-      isDeleted: boolean;
-    }>,
+  /**
+   * The changefeed position a cursor continues after, or `null` to start at
+   * the beginning.
+   */
+  private changefeedPositionForCursor(
     actualCursor: ProcessChangesCursor,
-  ): number {
-    let startIndex = 0;
-    if (indexSnapshot.length === 0) {
-      return startIndex;
-    }
-
+  ): { docId: string; changeSeq: number } | null {
     const cursorSeq =
       typeof actualCursor.changeSeq === "number" ? actualCursor.changeSeq : 0;
     // A cursor of another numbering, or one past every number this feed ever
     // handed out, cannot be placed: start over rather than skip documents.
     if (
       (actualCursor.feedEpoch !== undefined && actualCursor.feedEpoch !== this.changeFeedEpoch) ||
-      cursorSeq >= this.nextChangeSeq
+      cursorSeq >= this.nextChangeSeq ||
+      cursorSeq <= 0
     ) {
-      return 0;
+      return null;
     }
-
-    let left = 0;
-    let right = indexSnapshot.length - 1;
-
-    while (left <= right) {
-      const mid = Math.floor((left + right) / 2);
-      const entry = indexSnapshot[mid];
-      const cursorComparable = {
-        docId: actualCursor.docId,
-        changeSeq: cursorSeq,
-      };
-      const cmp = this.compareIndexEntries(cursorComparable, entry);
-
-      if (cmp < 0) {
-        right = mid - 1;
-        startIndex = mid;
-      } else {
-        left = mid + 1;
-        startIndex = mid + 1;
-      }
-    }
-
-    if (startIndex < indexSnapshot.length) {
-      const entry = indexSnapshot[startIndex];
-      if (entry.changeSeq === cursorSeq && entry.docId === actualCursor.docId) {
-        startIndex++;
-      }
-    }
-
-    return startIndex;
+    return { docId: actualCursor.docId ?? "", changeSeq: cursorSeq };
   }
 
   private resolveDagTimestamp(timestamp: DocumentDagAnalysisTimestamp): number {
@@ -15707,13 +15743,15 @@ export class BaseMindooDB implements MindooDB {
       docId: "",
     };
     const idPrefix = this.normalizeIdPrefixFilter(options?.idPrefix);
-    const indexSnapshot = [...this.index];
-    const startIndex = this.getStartIndexForCursor(indexSnapshot, actualCursor);
+    // The reader sees the index as it is now, without copying it (see
+    // ChangefeedIndex): changes made while the caller iterates are left for
+    // the next pass.
+    const startPosition = this.changefeedPositionForCursor(actualCursor);
+    const reader = this.index.reader(startPosition);
     let yieldedDocuments = 0;
 
     try {
-      for (let i = startIndex; i < indexSnapshot.length; i++) {
-        const entry = indexSnapshot[i];
+      for (let entry = reader.next(); entry; entry = reader.next()) {
         if (idPrefix && !matchesAnyDocIdPrefix(entry.docId, idPrefix)) continue;
         const currentCursor: ProcessChangesCursor = {
           changeSeq: entry.changeSeq,
@@ -15735,14 +15773,14 @@ export class BaseMindooDB implements MindooDB {
         time: Date.now() - startedAt,
         details: {
           yieldedDocuments,
-          startIndex,
+          startChangeSeq: startPosition?.changeSeq ?? 0,
         },
       });
     }
   }
 
   getLatestChangeCursor(): ProcessChangesCursor | null {
-    const latestEntry = this.index[this.index.length - 1];
+    const latestEntry = this.index.last();
     if (!latestEntry) {
       return null;
     }
@@ -15768,16 +15806,17 @@ export class BaseMindooDB implements MindooDB {
       lastModified: 0,
       docId: "",
     };
-    const startIndex = this.getStartIndexForCursor(this.index, actualCursor);
+    const startPosition = this.changefeedPositionForCursor(actualCursor);
     const idPrefix = this.normalizeIdPrefixFilter(options?.idPrefix);
     if (!idPrefix) {
-      return this.index.length - startIndex;
+      return this.index.countAfter(startPosition);
     }
     // Prefix-filtered count must walk the tail: the index is ordered by
     // (changeSeq, docId), not by docId, so matches are not contiguous.
     let count = 0;
-    for (let i = startIndex; i < this.index.length; i++) {
-      if (matchesAnyDocIdPrefix(this.index[i].docId, idPrefix)) count++;
+    const reader = this.index.reader(startPosition);
+    for (let entry = reader.next(); entry; entry = reader.next()) {
+      if (matchesAnyDocIdPrefix(entry.docId, idPrefix)) count++;
     }
     return count;
   }
@@ -15800,37 +15839,33 @@ export class BaseMindooDB implements MindooDB {
       `Starting iteration from cursor ${JSON.stringify(actualCursor)}`,
     );
 
-    // Use a stable snapshot of the index for this generator run so concurrent
-    // updates do not reorder/skip entries while iterating.
-    const indexSnapshot = [...this.index];
-
-    // Find starting position using binary search
-    // We want to find the first entry that is greater than the cursor.
-    const startIndex = this.getStartIndexForCursor(indexSnapshot, actualCursor);
+    // Read the index as it is now, without copying it (see ChangefeedIndex),
+    // so concurrent updates do not reorder or skip entries while iterating.
+    // Starts right after the cursor position.
+    const startPosition = this.changefeedPositionForCursor(actualCursor);
+    const reader = this.index.reader(startPosition);
 
     let prefetchedDocuments = 0;
-    // How far ahead the prefetch windows have reached. Kept per generator run
-    // so concurrent iterations do not share a runway.
-    let prefetchedThrough = startIndex;
-    const prefetchFrom = async (from: number): Promise<void> => {
-      const result = await this.prefetchIterationWindow(
-        indexSnapshot,
-        from,
-        prefetchedThrough,
+    // The prefetch windows walk ahead with their own reader. Kept per
+    // generator run so concurrent iterations do not share a runway.
+    const lookahead: { reader: ChangefeedReader<DocumentIndexEntry> | null } = {
+      reader: null,
+    };
+    const prefetchAhead = async (): Promise<void> => {
+      prefetchedDocuments += await this.prefetchIterationWindow(
+        reader,
+        lookahead,
         idPrefix,
         persistLoaded,
       );
-      prefetchedThrough = result.prefetchedThrough;
-      prefetchedDocuments += result.prefetchedDocuments;
     };
-    await prefetchFrom(startIndex);
+    await prefetchAhead();
     let yieldedDocuments = 0;
     let loadedDocuments = 0;
 
     try {
-      // Iterate through the stable snapshot and yield documents one at a time.
-      for (let i = startIndex; i < indexSnapshot.length; i++) {
-        const entry = indexSnapshot[i];
+      // Iterate through the index and yield documents one at a time.
+      for (let entry = reader.next(); entry; entry = reader.next()) {
         // Skip entries outside the requested id prefix before any body load,
         // so prefix-filtered iteration never decrypts/materializes unrelated docs.
         if (idPrefix && !matchesAnyDocIdPrefix(entry.docId, idPrefix)) continue;
@@ -15852,7 +15887,7 @@ export class BaseMindooDB implements MindooDB {
             doc: this.buildInaccessibleDoc(entry),
             cursor: inaccessibleCursor,
           };
-          await prefetchFrom(i + 1);
+          await prefetchAhead();
           continue;
         }
 
@@ -15871,7 +15906,7 @@ export class BaseMindooDB implements MindooDB {
           };
           yieldedDocuments++;
           yield { doc: this.buildDeletedDoc(entry), cursor: deletedCursor };
-          await prefetchFrom(i + 1);
+          await prefetchAhead();
           continue;
         }
 
@@ -15917,7 +15952,7 @@ export class BaseMindooDB implements MindooDB {
           // Deleted documents are included so external indexes can handle deletions
           yieldedDocuments++;
           yield { doc, cursor: currentCursor };
-          await prefetchFrom(i + 1);
+          await prefetchAhead();
         } catch (error) {
           if (isDocumentTooLargeError(error)) {
             // Too large to load in this process (setDocumentLoadBudget): emit
@@ -15935,7 +15970,7 @@ export class BaseMindooDB implements MindooDB {
                 feedEpoch: this.changeFeedEpoch,
               },
             };
-            await prefetchFrom(i + 1);
+            await prefetchAhead();
             continue;
           }
           if (isSymmetricKeyNotFound(error)) {
@@ -15959,7 +15994,7 @@ export class BaseMindooDB implements MindooDB {
                 feedEpoch: this.changeFeedEpoch,
               },
             };
-            await prefetchFrom(i + 1);
+            await prefetchAhead();
             continue;
           }
           this.logger.error(`Error processing document ${entry.docId}:`, error);
@@ -15976,7 +16011,7 @@ export class BaseMindooDB implements MindooDB {
           yieldedDocuments,
           prefetchedDocuments,
           loadedDocuments,
-          startIndex,
+          startChangeSeq: startPosition?.changeSeq ?? 0,
         },
       });
     }
@@ -16297,8 +16332,8 @@ export class BaseMindooDB implements MindooDB {
       return null;
     }
 
-    const indexEntryIdx = this.getDocIndexPosition(docId);
-    if (indexEntryIdx === undefined) {
+    const indexEntry = this.index.get(docId);
+    if (indexEntry === undefined) {
       // Doc isn't in the in-memory changefeed index. Either the cache is
       // ahead of the index (very rare race during initial restore) or the
       // L2 record is orphaned. Drop and fall through.
@@ -16313,7 +16348,7 @@ export class BaseMindooDB implements MindooDB {
       return null;
     }
 
-    const currentChangeSeq = this.index[indexEntryIdx].changeSeq;
+    const currentChangeSeq = indexEntry.changeSeq;
     // Later flushes of this document append to the record chain just read.
     this.adoptL2Chain(deserialized);
 
@@ -16582,7 +16617,7 @@ export class BaseMindooDB implements MindooDB {
     // flush-before-evict) persists them anyway. Unknown docs (legacy
     // checkpoint) stay in and are checked against their record header below.
     const docIds: string[] = [];
-    for (const entry of this.index) {
+    for (const entry of this.index.values()) {
       if (
         entry.accessState === "visible" &&
         this.l2RecordChangeSeqs.get(entry.docId) !== entry.changeSeq &&
@@ -16712,12 +16747,11 @@ export class BaseMindooDB implements MindooDB {
    * the doc (legacy checkpoint) from the record header (no Automerge load).
    */
   private async isL2RecordCurrent(docId: string): Promise<boolean> {
-    const indexEntryIdx = this.getDocIndexPosition(docId);
+    const entry = this.index.get(docId);
     const store = this.cacheManager?.getStore() ?? null;
-    if (indexEntryIdx === undefined || !store) {
+    if (entry === undefined || !store) {
       return false;
     }
-    const entry = this.index[indexEntryIdx];
     if (entry.accessState !== "visible") {
       return false;
     }
@@ -18184,11 +18218,7 @@ export class BaseMindooDB implements MindooDB {
     // of whether L1/L2 still hold a cached copy. This keeps the public
     // contract of `loadDocumentInternal` aligned with `getDocument` /
     // `getAllDocumentIds`.
-    const indexEntryIdx = this.getDocIndexPosition(docId);
-    if (
-      indexEntryIdx !== undefined &&
-      this.index[indexEntryIdx].accessState === "inaccessible"
-    ) {
+    if (this.index.get(docId)?.accessState === "inaccessible") {
       return null;
     }
     if (this.docCache.has(docId)) {
@@ -18311,9 +18341,7 @@ export class BaseMindooDB implements MindooDB {
       this.logger.debug(
         `Document ${docId} is sealed and not unwrapable; treating as missing`,
       );
-      const existingIndex = this.getDocIndexPosition(docId);
-      const existing =
-        existingIndex === undefined ? undefined : this.index[existingIndex];
+      const existing = this.index.get(docId);
       if (existing?.accessState === "visible") {
         await this.purgeMaterializedDocument(docId);
         this.updateIndex(
@@ -19064,8 +19092,7 @@ export class BaseMindooDB implements MindooDB {
    */
   private async markUndecryptableDocument(entry: DocumentIndexEntry): Promise<void> {
     this.noteInaccessibleDocument(entry.docId);
-    const position = this.getDocIndexPosition(entry.docId);
-    const current = position === undefined ? undefined : this.index[position];
+    const current = this.index.get(entry.docId);
     if (current?.accessState !== "visible") return;
     await this.purgeMaterializedDocument(entry.docId);
     this.updateIndex(entry.docId, current.lastModified, true, current.decryptionKeyId, "inaccessible");
