@@ -366,6 +366,12 @@ export interface NetworkTransport {
   hasEntries(token: string, ids: string[]): Promise<string[]>;
 
   /**
+   * The server's state of guest tickets the caller owns (wrong PINs, lock,
+   * usage; docs/accesscontrol.md §6.14). Optional: HTTP only.
+   */
+  getGuestTicketStatus?(token: string, ticketIds: string[]): Promise<import("../../guestTickets").GuestTicketStatus[]>;
+
+  /**
    * Get all entry IDs from the remote store.
    * 
    * This is used for synchronization to identify which entries the remote has.

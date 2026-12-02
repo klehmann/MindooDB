@@ -1056,7 +1056,8 @@ export class MindooDBServerCore {
       const token = extractToken(req);
       const authService = await this.tenantManager.getAuthService(req.tenantId!);
       const payload = await authService.validateToken(token);
-      if (!payload || payload.tenantId !== req.tenantId) {
+      // Guests (guest tickets, docs/accesscontrol.md §6.14) are not members.
+      if (!payload || payload.tenantId !== req.tenantId || payload.guestTicketId) {
         return jsonResponse(401, { error: "Invalid or expired token" });
       }
       req.timestampPrincipal = payload.deviceSigningKey ?? payload.sub;
@@ -1163,7 +1164,7 @@ export class MindooDBServerCore {
 
   async authenticate(req: ServerRequest): Promise<ServerResponse> {
     try {
-      const { challenge, signature } = req.body;
+      const { challenge, signature, pin, encryptionPublicKey } = req.body;
 
       if (!challenge || !signature) {
         return jsonResponse(400, { error: "challenge and signature are required" });
@@ -1171,13 +1172,48 @@ export class MindooDBServerCore {
 
       validateStringLength(challenge, MAX_CHALLENGE_LENGTH, "challenge");
       validateStringLength(signature, MAX_SIGNATURE_LENGTH, "signature");
+      // Guest ticket sign-in (docs/accesscontrol.md §6.14): PIN and transport key.
+      if (pin !== undefined && pin !== null) validateStringLength(pin, 256, "pin");
+      if (encryptionPublicKey !== undefined && encryptionPublicKey !== null) {
+        validateStringLength(encryptionPublicKey, 4096, "encryptionPublicKey");
+      }
 
       const authService = await this.tenantManager.getAuthService(req.tenantId!);
-      const result = await authService.authenticate(challenge, base64ToBytes(signature));
+      const result = await authService.authenticate(challenge, base64ToBytes(signature), {
+        ...(typeof pin === "string" ? { pin } : {}),
+        ...(typeof encryptionPublicKey === "string" ? { encryptionPublicKey } : {}),
+      });
 
       // Return 401 on a failed authentication instead of 200 (audit, Low): a
       // failed credential check must not look like a success at the HTTP layer.
       return jsonResponse(result.success ? 200 : 401, result);
+    } catch (error) {
+      return errorResponse(error);
+    }
+  }
+
+  /**
+   * `POST /:tenantId/guest-tickets/status` — the server's state of guest
+   * tickets (docs/accesscontrol.md §6.14): wrong PINs, lock, sign-ins,
+   * deposited documents and bytes. Bearer-authenticated; a member gets the
+   * tickets they own (written by their person, or for a team mailbox they
+   * are a member of), other ids are left out.
+   */
+  async guestTicketStatus(req: ServerRequest): Promise<ServerResponse> {
+    try {
+      const token = extractToken(req);
+      const { ticketIds } = req.body as { ticketIds?: unknown };
+      if (!Array.isArray(ticketIds) || ticketIds.some((id) => typeof id !== "string")) {
+        return jsonResponse(400, { error: "ticketIds must be an array of strings" });
+      }
+      validateArraySize(ticketIds, 500, "ticketIds");
+      const authService = await this.tenantManager.getAuthService(req.tenantId!);
+      const payload = await authService.validateToken(token);
+      if (!payload || payload.tenantId !== req.tenantId || payload.guestTicketId || !payload.deviceSigningKey) {
+        return jsonResponse(401, { error: "Invalid or expired token" });
+      }
+      const statuses = await this.tenantManager.getGuestTicketStatus(req.tenantId!, payload.deviceSigningKey, ticketIds as string[]);
+      return jsonResponse(200, { statuses });
     } catch (error) {
       return errorResponse(error);
     }
@@ -1351,7 +1387,7 @@ export class MindooDBServerCore {
       const token = extractToken(req);
       const validDbId = validateDbId(req.query.dbId);
       const serverStore = await this.serverStore(req, validDbId, storeKind);
-      const capabilities = await serverStore.handleGetCapabilities(token);
+      const capabilities = await serverStore.handleGetCapabilities(token, { allowGuest: true });
       // HTTP-layer features on top of the transport-agnostic capability set:
       // binary octet-stream framing routes (phase 3) and the SSE change feed
       // (phase 5) exist only over HTTP.

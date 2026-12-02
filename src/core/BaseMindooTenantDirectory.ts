@@ -30,6 +30,25 @@ import {
   type PersonalSharesRecord,
 } from "./personalShares";
 import { TEAM_SHARES_DOC_ID_PREFIX, newestTeamShares, parseTeamShares, type TeamSharesRecord } from "./teamShares";
+import {
+  DEFAULT_GUEST_TICKET_LIMITS,
+  GUEST_TICKET_DOC_ID_PREFIX,
+  GUEST_TICKET_FORM,
+  GUEST_TICKET_ID_REGEX,
+  guestTicketDepositPrefix,
+  guestTicketRecordProblem,
+  hashGuestTicketPin,
+  isGuestTicketEntryShape,
+  normalizeGuestTicketKey,
+  parseGuestTicket,
+  type GuestTicketAccess,
+  type GuestTicketInfo,
+  type GuestTicketMode,
+  type GuestTicketPinKind,
+  type GuestTicketRecord,
+} from "./guestTickets";
+import type { Argon2idParams } from "./crypto/argon2id";
+import { Automerge } from "./automerge-adapter";
 import type { StoreEntryMetadata } from "./types";
 import { normalizePublicKeyPem } from "./userkeys/fingerprint";
 import {
@@ -256,6 +275,15 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     byGrant: Map<string, PersonalSharesRecord>;
   } | null = null;
   private buildingPersonalSharesIndex: Promise<Map<string, PersonalSharesRecord>> | null = null;
+  // Guest tickets (`ptkt_`) read from `userdirectory`, by normalized ticket
+  // signing key and by ticket id (docs/accesscontrol.md §6.14).
+  private guestTicketIndex: {
+    stamp: string | null;
+    at: number;
+    byKey: Map<string, GuestTicketInfo>;
+    byId: Map<string, GuestTicketInfo>;
+  } | null = null;
+  private buildingGuestTicketIndex: Promise<{ byKey: Map<string, GuestTicketInfo>; byId: Map<string, GuestTicketInfo> }> | null = null;
   // Remote-wipe directive index (docs/accesscontrol.md §6.5): signing public key
   // targeted for wipe -> id of the admin-signed grant document carrying the
   // directive. Self-contained key values survive key removal, so this stays
@@ -2224,6 +2252,440 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Guest tickets (docs/accesscontrol.md §6.14)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Read every `ptkt_` ticket from the `userdirectory` store. Tickets can be
+   * changed by their owner (revoked, new PIN), so the create and all changes
+   * are applied; changes signed by anyone but the creator's person are
+   * ignored (the server refuses them anyway). Only tickets whose creator was
+   * the owner of the target database when writing them are kept.
+   */
+  private async loadGuestTicketIndex(): Promise<{ byKey: Map<string, GuestTicketInfo>; byId: Map<string, GuestTicketInfo> }> {
+    const empty = { byKey: new Map<string, GuestTicketInfo>(), byId: new Map<string, GuestTicketInfo>() };
+    if (this.buildingGuestTicketIndex) return this.guestTicketIndex ?? (await this.buildingGuestTicketIndex);
+    const baseTenant = this.tenant as BaseMindooTenant;
+    if (typeof baseTenant.getDocStoreForDb !== "function") return empty;
+    let store: ReturnType<BaseMindooTenant["getDocStoreForDb"]>;
+    try {
+      store = baseTenant.getDocStoreForDb(USER_DIRECTORY_DB_ID);
+    } catch {
+      return empty;
+    }
+    const storeHead = await store.getStoreHead?.().catch(() => undefined);
+    const stamp = storeHead ? `${storeHead.epoch}:${storeHead.maxReceiptOrder}` : null;
+    const cached = this.guestTicketIndex;
+    if (cached && stamp !== null && cached.stamp === stamp) return cached;
+    if (cached && stamp === null && Date.now() - cached.at < 2000) return cached;
+
+    const build = (async () => {
+      const byKey = new Map<string, GuestTicketInfo>();
+      const byId = new Map<string, GuestTicketInfo>();
+      const isTicket = (m: StoreEntryMetadata): boolean => m.docId.startsWith(GUEST_TICKET_DOC_ID_PREFIX);
+      const creates = (await store.findEntries("doc_create", null, null)).filter(isTicket);
+      if (creates.length === 0) return { byKey, byId };
+      const deleted = new Set((await store.findEntries("doc_delete", null, null)).filter(isTicket).map((m) => m.docId));
+      const now = Date.now();
+      for (const createMeta of creates) {
+        try {
+          const metas = await store.findNewEntriesForDoc([], createMeta.docId);
+          const createTrusted = entryTrustedTime(createMeta, now);
+          const creatorHash = await this.resolveUsernameHashForSigningKey(createMeta.createdByPublicKey, createTrusted);
+          if (!creatorHash) continue;
+          const changeMetas: StoreEntryMetadata[] = [];
+          for (const meta of metas) {
+            if (meta.entryType !== "doc_change") continue;
+            const signerHash = await this.resolveUsernameHashForSigningKey(meta.createdByPublicKey, entryTrustedTime(meta, now));
+            if (signerHash === creatorHash) changeMetas.push(meta);
+          }
+          const entries = await store.getEntries([createMeta.id, ...changeMetas.map((m) => m.id)]);
+          const createEntry = entries.find((e) => e.id === createMeta.id);
+          if (!createEntry) continue;
+          const createBytes = await baseTenant.decryptPayload(createEntry.encryptedData, createEntry.decryptionKeyId);
+          const changeBytes: Uint8Array[] = [];
+          for (const entry of entries) {
+            if (entry.id === createMeta.id) continue;
+            changeBytes.push(await baseTenant.decryptPayload(entry.encryptedData, entry.decryptionKeyId));
+          }
+          let data: Record<string, unknown> | null = null;
+          try {
+            const [doc] = Automerge.applyChanges(Automerge.init<Record<string, unknown>>(), [createBytes, ...changeBytes]);
+            data = JSON.parse(JSON.stringify(doc)) as Record<string, unknown>;
+          } catch {
+            try {
+              const [doc] = Automerge.applyChanges(Automerge.load<Record<string, unknown>>(createBytes), changeBytes);
+              data = JSON.parse(JSON.stringify(doc)) as Record<string, unknown>;
+            } catch {
+              data = recordFromCreateChangeBytes(createBytes);
+            }
+          }
+          const record = parseGuestTicket(data);
+          if (!record || createMeta.docId !== `${GUEST_TICKET_DOC_ID_PREFIX}${record.ticketId}`) continue;
+          const head = await this.getDirectoryStateHead();
+          if (guestTicketRecordProblem(record, head.defaultPolicy?.personalDatabasePrefixes ?? [])) continue;
+          const owner = await this.guestTicketOwner(record.dbId, createMeta.createdByPublicKey, createTrusted);
+          if (!owner) continue;
+          const info: GuestTicketInfo = {
+            ticketId: record.ticketId,
+            docId: createMeta.docId,
+            record,
+            creatorSigningKey: createMeta.createdByPublicKey,
+            createdAtTrusted: createTrusted,
+            owner,
+            deleted: deleted.has(createMeta.docId),
+          };
+          const key = normalizeGuestTicketKey(record.publicKey);
+          // A key belongs to one ticket; a second document claiming it counts for nothing.
+          if (byKey.has(key)) continue;
+          byKey.set(key, info);
+          byId.set(record.ticketId, info);
+        } catch {
+          // Not readable here or not a ticket.
+        }
+      }
+      return { byKey, byId };
+    })();
+    this.buildingGuestTicketIndex = build;
+    try {
+      const result = await build;
+      this.guestTicketIndex = { stamp, at: Date.now(), ...result };
+      return result;
+    } finally {
+      this.buildingGuestTicketIndex = null;
+    }
+  }
+
+  /**
+   * The owner of `dbId` if `signingKey` acts for them at `trustedTime`: a
+   * device (or certified device) of the person whose grant the personal
+   * database is named after, or a member of a team database's group. Null
+   * otherwise.
+   */
+  private async guestTicketOwner(
+    dbId: string,
+    signingKey: string,
+    trustedTime: number,
+  ): Promise<{ prefix: string; grantDocId: string } | null> {
+    const head = await this.getDirectoryStateHead();
+    const owner = personalDatabaseOwner(dbId, head.defaultPolicy?.personalDatabasePrefixes ?? []);
+    if (!owner) return null;
+    if (isTeamDatabasePrefix(owner.prefix)) {
+      const group = await this.teamMailboxGroup(owner.grantDocId);
+      if (!group) return null;
+      const identity = await this.identitySetForSigningKey(signingKey, head, { trustedTime });
+      return identity.groups.map((name) => this.normalizeGroupName(name)).includes(group) ? owner : null;
+    }
+    const grant = await this.loadGrantDocument(owner.grantDocId);
+    const ownerHash = grant && typeof grant.username_hash === "string" ? grant.username_hash : null;
+    if (!ownerHash) return null;
+    const signerHash = await this.resolveUsernameHashForSigningKey(signingKey, trustedTime);
+    return signerHash === ownerHash ? owner : null;
+  }
+
+  /** A ticket by id (also revoked or expired ones), or null. */
+  async getGuestTicket(ticketId: string): Promise<GuestTicketInfo | null> {
+    return (await this.loadGuestTicketIndex()).byId.get(ticketId) ?? null;
+  }
+
+  /**
+   * The ticket whose key is `signingKey` (also revoked or expired ones), or
+   * null. Readers use it to show who delivered a document ("via secured link,
+   * PIN confirmed", the ticket's display name and id).
+   */
+  async getGuestTicketForSigningKey(signingKey: string): Promise<GuestTicketInfo | null> {
+    return (await this.loadGuestTicketIndex()).byKey.get(normalizeGuestTicketKey(signingKey)) ?? null;
+  }
+
+  /**
+   * Whether `signingKey` acts for the owner of ticket `ticketId` now: a device
+   * of the person whose database it opens, or a member of the team. The sync
+   * server shows a ticket's lock and usage only to them.
+   */
+  async isGuestTicketOwner(ticketId: string, signingKey: string): Promise<boolean> {
+    const info = await this.getGuestTicket(ticketId);
+    if (!info) return false;
+    return !!(await this.guestTicketOwner(info.record.dbId, signingKey, Number.MAX_SAFE_INTEGER));
+  }
+
+  /** The tickets the current user's person wrote, optionally only those for `dbId`. */
+  async listGuestTickets(options?: { dbId?: string }): Promise<GuestTicketInfo[]> {
+    const me = await this.tenant.getCurrentUserId();
+    const myHash = await this.resolveUsernameHashForSigningKey(me.userSigningPublicKey, Number.MAX_SAFE_INTEGER);
+    const result: GuestTicketInfo[] = [];
+    for (const info of (await this.loadGuestTicketIndex()).byId.values()) {
+      if (options?.dbId && info.record.dbId !== options.dbId) continue;
+      const creatorHash = await this.resolveUsernameHashForSigningKey(info.creatorSigningKey, info.createdAtTrusted);
+      const isMine = signingKeysEqual(info.creatorSigningKey, me.userSigningPublicKey) || (!!myHash && creatorHash === myHash);
+      // Team tickets: every current member of the team sees them.
+      const teamMember = isTeamDatabasePrefix(info.owner.prefix)
+        ? !!(await this.guestTicketOwner(info.record.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))
+        : false;
+      if (isMine || teamMember) result.push(info);
+    }
+    return result.sort((a, b) => b.createdAtTrusted - a.createdAtTrusted);
+  }
+
+  /**
+   * Whether a ticket is usable now (the server's check before it lets a guest
+   * sign in or sync): not revoked or deleted, not expired by `now`, its writer
+   * still acts for the owner of the target database, the tenant's
+   * `guestTickets` policy allows it and its lifetime is within the policy's
+   * limit. The PIN and the lock are the server's (it keeps their state).
+   */
+  async evaluateGuestTicket(
+    signingKey: string,
+    now: number = Date.now(),
+  ): Promise<
+    | { ok: true; ticket: GuestTicketInfo; limits: { maxDocs: number; maxUses: number; maxBytes: number } }
+    | { ok: false; reason: string; ticket?: GuestTicketInfo }
+  > {
+    const ticket = await this.getGuestTicketForSigningKey(signingKey);
+    if (!ticket) return { ok: false, reason: "unknown guest ticket" };
+    const { record } = ticket;
+    if (ticket.deleted || record.revoked) return { ok: false, reason: "the guest ticket was revoked", ticket };
+    if (now >= record.expiresAt) return { ok: false, reason: "the guest ticket expired", ticket };
+    const head = await this.getDirectoryStateHead();
+    const policy = head.defaultPolicy;
+    const mode = policy?.guestTickets ?? "off";
+    if (mode === "off") return { ok: false, reason: "guest tickets are switched off in this tenant", ticket };
+    if (!(await this.guestTicketOwner(record.dbId, ticket.creatorSigningKey, Number.MAX_SAFE_INTEGER))) {
+      return { ok: false, reason: "the guest ticket's owner no longer has the database", ticket };
+    }
+    if (mode === "rules") {
+      const decision = await this.evaluateAccessForSigningKey({
+        op: record.mode === "deposit" ? "doc_deposit" : "doc_read",
+        dbid: record.dbId,
+        signingKey: ticket.creatorSigningKey,
+        trustedTime: Number.MAX_SAFE_INTEGER,
+      });
+      if (!decision.allowed || decision.matchedRuleId === undefined) {
+        return { ok: false, reason: "no rule lets this member issue guest tickets", ticket };
+      }
+    }
+    const maxLifetimeMs = policy?.guestTicketLimits?.maxLifetimeMs ?? DEFAULT_GUEST_TICKET_LIMITS.maxLifetimeMs;
+    if (record.expiresAt - ticket.createdAtTrusted > maxLifetimeMs) {
+      return { ok: false, reason: "the guest ticket's lifetime exceeds the tenant limit", ticket };
+    }
+    const policyMaxBytes = policy?.guestTicketLimits?.maxBytes ?? DEFAULT_GUEST_TICKET_LIMITS.maxBytes;
+    return {
+      ok: true,
+      ticket,
+      limits: {
+        maxDocs: record.maxDocs ?? 1,
+        maxUses: record.maxUses ?? 1,
+        maxBytes: Math.min(record.maxBytes ?? policyMaxBytes, policyMaxBytes),
+      },
+    };
+  }
+
+  /**
+   * Whether `entry` in `dbId` is one a deposit ticket wrote: signed by a
+   * ticket's key, a sealed `doc_create` or attachment chunk under the
+   * ticket's prefix in its database. Structure only; whether the ticket was
+   * valid when the entry was deposited is the server's check at that time.
+   * Lets readers and other servers trust these entries like grant-signed ones
+   * (they never count as anything but a delivery).
+   */
+  async isGuestTicketEntry(
+    entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string },
+    dbId: string,
+  ): Promise<boolean> {
+    const ticket = await this.getGuestTicketForSigningKey(entry.createdByPublicKey);
+    return !!ticket && isGuestTicketEntryShape(ticket.record, entry, dbId);
+  }
+
+  /**
+   * Access of a ticket key to `dbid` (the sync server's gate): deposit into
+   * its mailbox, or read-only access to its one document. Null when
+   * `signingKey` is not a ticket key.
+   */
+  private async evaluateGuestTicketAccessMode(input: {
+    dbid: string;
+    signingKey: string;
+  }): Promise<{
+    mode: "read" | "deposit" | "none";
+    readOnly?: boolean;
+    maxRecipients?: number;
+    docIdPrefixes?: string[];
+    guestTicket?: GuestTicketAccess;
+    reason: string;
+  } | null> {
+    const index = await this.loadGuestTicketIndex();
+    if (!index.byKey.has(normalizeGuestTicketKey(input.signingKey))) return null;
+    const evaluation = await this.evaluateGuestTicket(input.signingKey);
+    if (!evaluation.ok) return { mode: "none", reason: evaluation.reason };
+    const { record } = evaluation.ticket;
+    if (record.dbId !== input.dbid) return { mode: "none", reason: "a guest ticket opens one database only" };
+    if (record.mode === "deposit") {
+      return {
+        mode: "deposit",
+        maxRecipients: 1,
+        docIdPrefixes: [guestTicketDepositPrefix(record.ticketId)],
+        guestTicket: {
+          ticketId: record.ticketId,
+          mode: "deposit",
+          maxDocs: evaluation.limits.maxDocs,
+          maxBytes: evaluation.limits.maxBytes,
+        },
+        reason: "guest ticket (deposit)",
+      };
+    }
+    return {
+      mode: "read",
+      readOnly: true,
+      guestTicket: { ticketId: record.ticketId, mode: "read", docId: record.docId! },
+      reason: "guest ticket (read one document)",
+    };
+  }
+
+  /**
+   * Issue a guest ticket for one of the current user's databases
+   * (docs/accesscontrol.md §6.14). Generates the ticket's key pair, hashes the
+   * PIN (Argon2id) and writes `ptkt_<ticketId>` into `userdirectory`
+   * (`$publicinfos`). Push `userdirectory` afterwards so the server knows the
+   * ticket. The private key is returned once and never stored: it goes into
+   * the link for the guest; the PIN goes to them over another channel.
+   */
+  async createGuestTicket(input: {
+    mode: GuestTicketMode;
+    /** `mmail_<grant>` / `tmail_<id>` for deposit, any database of the owner for read. */
+    dbId: string;
+    /** Read: the one document. */
+    docId?: string;
+    displayName: string;
+    pin: string;
+    pinKind?: GuestTicketPinKind;
+    pinHint?: string;
+    expiresAt: number;
+    maxDocs?: number;
+    maxUses?: number;
+    maxBytes?: number;
+    /** Argon2id parameters (tests use smaller ones). */
+    pinParams?: Partial<Argon2idParams>;
+    /**
+     * Bring your own ticket key (Ed25519 SPKI PEM), e.g. one made on another
+     * device; then no private key is returned.
+     */
+    publicKey?: string;
+  }): Promise<{
+    ticketId: string;
+    docId: string;
+    record: GuestTicketRecord;
+    /** SPKI PEM. */
+    publicKey: string;
+    /** PKCS#8 of the Ed25519 private key, base64url (no padding): for the link fragment. Absent with `input.publicKey`. */
+    privateKeyPkcs8?: string;
+  }> {
+    const me = await this.tenant.getCurrentUserId();
+    if (!(await this.guestTicketOwner(input.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))) {
+      throw new Error(`createGuestTicket: "${input.dbId}" is not a database of the current user`);
+    }
+    const head = await this.getDirectoryStateHead();
+    const mode = head.defaultPolicy?.guestTickets ?? "off";
+    if (mode === "off") throw new Error("createGuestTicket: guest tickets are switched off in this tenant");
+    const limits = head.defaultPolicy?.guestTicketLimits ?? {};
+    const maxLifetimeMs = limits.maxLifetimeMs ?? DEFAULT_GUEST_TICKET_LIMITS.maxLifetimeMs;
+    if (input.expiresAt - Date.now() > maxLifetimeMs) {
+      throw new Error(`createGuestTicket: the tenant allows tickets for at most ${Math.floor(maxLifetimeMs / 86400000)} days`);
+    }
+    const policyMaxBytes = limits.maxBytes ?? DEFAULT_GUEST_TICKET_LIMITS.maxBytes;
+    if (input.maxBytes !== undefined && input.maxBytes > policyMaxBytes) {
+      throw new Error(`createGuestTicket: the tenant allows at most ${policyMaxBytes} bytes per ticket`);
+    }
+    const crypto = this.tenant.getCryptoAdapter();
+    const subtle = crypto.getSubtle();
+    let publicKey: string;
+    let privateKeyPkcs8: string | undefined;
+    if (input.publicKey) {
+      publicKey = input.publicKey;
+    } else {
+      const keyPair = (await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+      publicKey = guestTicketPem(new Uint8Array(await subtle.exportKey("spki", keyPair.publicKey)));
+      privateKeyPkcs8 = base64UrlNoPad(new Uint8Array(await subtle.exportKey("pkcs8", keyPair.privateKey)));
+    }
+    if ((await this.getGuestTicketForSigningKey(publicKey)) || (await this.getUserBySigningPublicKey(publicKey))) {
+      throw new Error("createGuestTicket: this key is already in use");
+    }
+    // 20 characters of [a-z0-9] (~103 bits; the modulo bias is irrelevant for an id).
+    const ticketId = Array.from(crypto.getRandomValues(new Uint8Array(20)), (b) => GUEST_TICKET_ID_ALPHABET[b % 36]).join("");
+    const record: GuestTicketRecord = {
+      form: GUEST_TICKET_FORM,
+      ticketId,
+      mode: input.mode,
+      publicKey,
+      dbId: input.dbId,
+      ...(input.mode === "deposit" ? { docIdPrefix: guestTicketDepositPrefix(ticketId), maxDocs: input.maxDocs ?? 1 } : {}),
+      ...(input.mode === "read" ? { docId: input.docId, maxUses: input.maxUses ?? 1 } : {}),
+      ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes } : {}),
+      expiresAt: input.expiresAt,
+      pin: hashGuestTicketPin(input.pin, (n) => crypto.getRandomValues(new Uint8Array(n)), input.pinParams),
+      ...(input.pinKind ? { pinKind: input.pinKind } : {}),
+      ...(input.pinHint ? { pinHint: input.pinHint } : {}),
+      displayName: input.displayName,
+      revoked: false,
+      createdAt: Date.now(),
+    };
+    const problem = guestTicketRecordProblem(record, head.defaultPolicy?.personalDatabasePrefixes ?? []);
+    if (problem) throw new Error(`createGuestTicket: ${problem}`);
+    const docId = `${GUEST_TICKET_DOC_ID_PREFIX}${ticketId}`;
+    const db = await this.tenant.openDB(USER_DIRECTORY_DB_ID);
+    await db.createDocument({
+      id: docId,
+      assumeUniqueId: true,
+      decryptionKeyId: PUBLIC_INFOS_KEY_ID,
+      initialValues: JSON.parse(JSON.stringify(record)) as Record<string, unknown>,
+    });
+    return { ticketId, docId, record, publicKey, ...(privateKeyPkcs8 ? { privateKeyPkcs8 } : {}) };
+  }
+
+  /** Revoke a ticket of the current user's (sets `revoked`; push `userdirectory` afterwards). */
+  async revokeGuestTicket(ticketId: string): Promise<void> {
+    await this.changeOwnGuestTicket(ticketId, (data) => {
+      data.revoked = true;
+    });
+  }
+
+  /**
+   * Give a ticket a new PIN, e.g. after the server locked it for wrong PINs:
+   * the lock belongs to the PIN hash, so a new hash starts with no failed
+   * attempts. Push `userdirectory` afterwards.
+   */
+  async setGuestTicketPin(
+    ticketId: string,
+    pin: string,
+    options?: { pinKind?: GuestTicketPinKind; pinHint?: string; pinParams?: Partial<Argon2idParams> },
+  ): Promise<void> {
+    const crypto = this.tenant.getCryptoAdapter();
+    const hash = hashGuestTicketPin(pin, (n) => crypto.getRandomValues(new Uint8Array(n)), options?.pinParams);
+    await this.changeOwnGuestTicket(ticketId, (data) => {
+      data.pin = JSON.parse(JSON.stringify(hash));
+      if (options?.pinKind) data.pinKind = options.pinKind;
+      if (options?.pinHint !== undefined) data.pinHint = options.pinHint;
+    });
+  }
+
+  private async changeOwnGuestTicket(ticketId: string, mutate: (data: Record<string, unknown>) => void): Promise<void> {
+    if (!GUEST_TICKET_ID_REGEX.test(ticketId)) throw new Error(`guest ticket: invalid id "${ticketId}"`);
+    const db = await this.tenant.openDB(USER_DIRECTORY_DB_ID);
+    await db.syncStoreChanges();
+    const docId = `${GUEST_TICKET_DOC_ID_PREFIX}${ticketId}`;
+    const doc = await db.getDocument(docId);
+    const create = (await db.getStore().findNewEntriesForDoc([], docId)).find((m) => m.entryType === "doc_create");
+    const me = await this.tenant.getCurrentUserId();
+    const myHash = await this.resolveUsernameHashForSigningKey(me.userSigningPublicKey, Number.MAX_SAFE_INTEGER);
+    const creatorHash = create
+      ? await this.resolveUsernameHashForSigningKey(create.createdByPublicKey, entryTrustedTime(create, Date.now()))
+      : null;
+    if (!create || !myHash || creatorHash !== myHash) {
+      throw new Error("guest ticket: only the person who issued a ticket can change it");
+    }
+    await db.changeDoc(doc, (d) => {
+      mutate(d.getData() as Record<string, unknown>);
+    });
+  }
+
   async getTeamShares(mailboxId: string): Promise<TeamSharesRecord | null> {
     const group = await this.teamMailboxGroup(mailboxId);
     if (!group) return null;
@@ -2627,7 +3089,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   async evaluateDbAccessModeForSigningKey(input: {
     dbid: string;
     signingKey: string;
-  }): Promise<{ mode: "read" | "deposit" | "none"; readOnly?: boolean; writeDocIdPrefixes?: string[]; denyWriteDocIdPrefixes?: string[]; maxRecipients?: number; docIdPrefixes?: string[]; internalMail?: Required<InternalMailLimits>; reason?: string }> {
+  }): Promise<{ mode: "read" | "deposit" | "none"; readOnly?: boolean; writeDocIdPrefixes?: string[]; denyWriteDocIdPrefixes?: string[]; maxRecipients?: number; docIdPrefixes?: string[]; internalMail?: Required<InternalMailLimits>; guestTicket?: GuestTicketAccess; reason?: string }> {
     // Join requests (docs/invitations.md): tenant admins only, whatever a
     // policy says. The server writes there with its own key, not via sync.
     if (input.dbid === JOIN_REQUESTS_DB_ID) {
@@ -2635,6 +3097,9 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
         ? { mode: "read", reason: "tenant admin" }
         : { mode: "none", reason: "joinrequests: tenant admins only" };
     }
+    // Guest tickets (§6.14): a ticket key opens its one database, nothing else.
+    const guest = await this.evaluateGuestTicketAccessMode(input);
+    if (guest) return guest;
     // Built-in personal-database invariant (§6.11): decides first, and a
     // configured policy can only take away what it grants.
     const personal = await this.evaluatePersonalDatabaseAccess(input);
@@ -6544,4 +7009,19 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     }
     return bytes;
   }
+}
+const GUEST_TICKET_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+function guestTicketPem(spki: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < spki.length; i++) binary += String.fromCharCode(spki[i]);
+  const b64 = btoa(binary);
+  const lines = b64.match(/.{1,64}/g) ?? [b64];
+  return `-----BEGIN PUBLIC KEY-----\n${lines.join("\n")}\n-----END PUBLIC KEY-----`;
+}
+
+function base64UrlNoPad(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }

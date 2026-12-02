@@ -10,6 +10,28 @@ import { NetworkError, NetworkErrorType } from "./types";
 import { Logger, MindooLogger, getDefaultLogLevel } from "../../logging";
 
 /**
+ * Sign-in of guest ticket keys (docs/accesscontrol.md §6.14), supplied by the
+ * sync server: which ticket a key belongs to and whether it is usable, the PIN
+ * check with its lock, and whether a guest token is still good. Kept as an
+ * interface so the auth service stays independent of where the server keeps
+ * the PIN counters.
+ */
+export interface GuestTicketAuthority {
+  /** `known: false` for a key that is no ticket's; otherwise whether the ticket is usable now. */
+  check(signingPublicKey: string): Promise<{ known: boolean; ok: boolean; ticketId?: string; reason?: string }>;
+  /** Checks the PIN (counting wrong ones, locking at the limit) and counts the sign-in. */
+  signIn(
+    signingPublicKey: string,
+    pin: string,
+  ): Promise<{ ok: true; ticketId: string } | { ok: false; reason: string; locked?: boolean; remainingPinAttempts?: number }>;
+  /** Whether a token issued for `ticketId` is still good (ticket valid, not locked). */
+  isActive(ticketId: string, signingPublicKey: string): Promise<boolean>;
+}
+
+/** Longest accepted guest transport key (RSA SPKI PEM). */
+const MAX_GUEST_ENCRYPTION_KEY_LENGTH = 4096;
+
+/**
  * Authentication service for network sync operations.
  * 
  * Handles:
@@ -48,6 +70,7 @@ export class AuthenticationService {
   private readonly acceptLegacyChallengeSignatures: boolean | undefined;
   private tokenExpirationMs: number;
   private logger: Logger;
+  private guestTickets?: GuestTicketAuthority;
 
   constructor(
     cryptoAdapter: CryptoAdapter,
@@ -64,8 +87,11 @@ export class AuthenticationService {
        * process policy (`setLegacyChallengeSignaturePolicy`), which defaults to true.
        */
       acceptLegacyChallengeSignatures?: boolean;
+      /** Guest ticket sign-in (docs/accesscontrol.md §6.14); absent: guest keys are unknown keys. */
+      guestTickets?: GuestTicketAuthority;
     }
   ) {
+    this.guestTickets = options?.guestTickets;
     this.acceptLegacyChallengeSignatures = options?.acceptLegacyChallengeSignatures;
     this.cryptoAdapter = cryptoAdapter;
     this.directory = directory;
@@ -225,6 +251,17 @@ export class AuthenticationService {
       }
     }
 
+    // A guest ticket key (§6.14): signing in also needs the PIN.
+    if (this.guestTickets) {
+      const ticket = await this.guestTickets.check(signingPublicKey);
+      if (ticket.known) {
+        if (!ticket.ok) {
+          throw new NetworkError(NetworkErrorType.USER_REVOKED, `Guest ticket: ${ticket.reason ?? "not usable"}`);
+        }
+        return this.storeChallenge({ signingPublicKey, guest: true });
+      }
+    }
+
     // No active grant for this key. It may still be the target of a remote-wipe
     // directive on a revoked grant; if the directory can resolve that, allow the
     // challenge so the device can learn it must wipe (§6.5).
@@ -237,7 +274,7 @@ export class AuthenticationService {
   }
 
   /** Persist a fresh challenge and return its string. */
-  private storeChallenge(fields: { username?: string; signingPublicKey?: string }): string {
+  private storeChallenge(fields: { username?: string; signingPublicKey?: string; guest?: boolean }): string {
     const challenge = issueAuthChallenge();
     const now = Date.now();
     const authChallenge: AuthChallenge = {
@@ -248,6 +285,7 @@ export class AuthenticationService {
     };
     if (fields.username) authChallenge.username = fields.username;
     if (fields.signingPublicKey) authChallenge.signingPublicKey = fields.signingPublicKey;
+    if (fields.guest) authChallenge.guest = true;
     this.challenges.set(challenge, authChallenge);
     this.cleanupExpiredChallenges();
     this.evictChallengesOverCap();
@@ -261,7 +299,16 @@ export class AuthenticationService {
    * @param signature The Ed25519 signature of the challenge
    * @returns AuthResult with success status and JWT token
    */
-  async authenticate(challenge: string, signature: Uint8Array): Promise<AuthResult> {
+  async authenticate(
+    challenge: string,
+    signature: Uint8Array,
+    guest?: {
+      /** The guest ticket's PIN (§6.14). */
+      pin?: string;
+      /** RSA-OAEP SPKI PEM the server wraps read entries to (a guest has no grant). */
+      encryptionPublicKey?: string;
+    },
+  ): Promise<AuthResult> {
     this.logger.debug(`Authenticating challenge: ${challenge}`);
     
     // Get and validate challenge
@@ -295,6 +342,10 @@ export class AuthenticationService {
     
     // Mark challenge as used (single-use)
     authChallenge.used = true;
+
+    if (authChallenge.guest && authChallenge.signingPublicKey) {
+      return this.authenticateGuest(challenge, signature, authChallenge.signingPublicKey, guest);
+    }
     
     const username = authChallenge.username;
     // Resolve the principal: a username (legacy) or the device signing key the
@@ -413,6 +464,52 @@ export class AuthenticationService {
   }
 
   /**
+   * Guest ticket sign-in (§6.14): the signature first, so only someone with
+   * the ticket's private key (the link) can spend PIN attempts; then the PIN,
+   * which the authority checks against the ticket's hash and counts.
+   */
+  private async authenticateGuest(
+    challenge: string,
+    signature: Uint8Array,
+    signingPublicKey: string,
+    guest?: { pin?: string; encryptionPublicKey?: string },
+  ): Promise<AuthResult> {
+    if (!this.guestTickets) return { success: false, error: "Guest tickets are not supported by this server" };
+    if (!(await this.verifySignature(challenge, signature, signingPublicKey))) {
+      return { success: false, error: "Invalid signature" };
+    }
+    if (typeof guest?.pin !== "string" || guest.pin.length === 0) {
+      return { success: false, error: "Guest ticket: the PIN is required" };
+    }
+    if (guest.pin.length > 256) return { success: false, error: "Guest ticket: PIN too long" };
+    const encryptionPublicKey = guest.encryptionPublicKey;
+    if (
+      encryptionPublicKey !== undefined &&
+      (typeof encryptionPublicKey !== "string" ||
+        encryptionPublicKey.length > MAX_GUEST_ENCRYPTION_KEY_LENGTH ||
+        !encryptionPublicKey.includes("PUBLIC KEY"))
+    ) {
+      return { success: false, error: "Guest ticket: invalid encryption public key" };
+    }
+    const result = await this.guestTickets.signIn(signingPublicKey, guest.pin);
+    if (!result.ok) {
+      return {
+        success: false,
+        error: `Guest ticket: ${result.reason}`,
+        ...(result.locked ? { locked: true } : {}),
+        ...(result.remainingPinAttempts !== undefined ? { remainingPinAttempts: result.remainingPinAttempts } : {}),
+      };
+    }
+    const token = await this.generateToken(`$guest:${result.ticketId}`, {
+      deviceSigningKey: signingPublicKey,
+      guestTicketId: result.ticketId,
+      ...(encryptionPublicKey ? { guestEncryptionPublicKey: encryptionPublicKey } : {}),
+    });
+    this.logger.info(`Guest ticket sign-in: ${result.ticketId}`);
+    return { success: true, token };
+  }
+
+  /**
    * The refusal for a device whose key an admin revoked (kept on the grant as a
    * revoked pair), or null when the key was never granted. Starts with
    * "Device access revoked" like `DeviceAccessRevokedError`, so clients can
@@ -487,6 +584,12 @@ export class AuthenticationService {
         return null;
       }
       
+      // Guest ticket token (§6.14): good while the ticket is valid and not locked.
+      if (payload.guestTicketId) {
+        if (!this.guestTickets || !payload.deviceSigningKey) return null;
+        return (await this.guestTickets.isActive(payload.guestTicketId, payload.deviceSigningKey)) ? payload : null;
+      }
+
       // Check if user is still valid (not revoked). A wipe-scoped token is the
       // deliberate exception (§6.5): a revoked device must still be able to fetch
       // the admin-signed grant doc carrying its wipe directive, so we honor the
@@ -581,7 +684,7 @@ export class AuthenticationService {
    */
   private async generateToken(
     sub: string,
-    options?: { deviceSigningKey?: string; wipe?: boolean },
+    options?: { deviceSigningKey?: string; wipe?: boolean; guestTicketId?: string; guestEncryptionPublicKey?: string },
   ): Promise<string> {
     const subtle = this.cryptoAdapter.getSubtle();
     
@@ -594,6 +697,8 @@ export class AuthenticationService {
     };
     if (options?.deviceSigningKey) payload.deviceSigningKey = options.deviceSigningKey;
     if (options?.wipe) payload.wipe = true;
+    if (options?.guestTicketId) payload.guestTicketId = options.guestTicketId;
+    if (options?.guestEncryptionPublicKey) payload.guestEncryptionPublicKey = options.guestEncryptionPublicKey;
     
     // Create JWT header and payload
     const header = { alg: "HS256", typ: "JWT" };

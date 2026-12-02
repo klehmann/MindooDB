@@ -43,6 +43,17 @@ describe("KeyBag", () => {
     });
   });
 
+  describe("doc key fingerprint", () => {
+    it("ignores guest share keys, so a secured message does not void every warm-start skip", async () => {
+      await keyBag.set("doc", docTenantId, "named", new Uint8Array(32).fill(1));
+      const before = await keyBag.getDocKeyFingerprint(docTenantId);
+      await keyBag.set("doc", docTenantId, "gshare_0123456789abcdef01234567", new Uint8Array(32).fill(2));
+      expect(await keyBag.getDocKeyFingerprint(docTenantId)).toBe(before);
+      await keyBag.set("doc", docTenantId, "other", new Uint8Array(32).fill(3));
+      expect(await keyBag.getDocKeyFingerprint(docTenantId)).not.toBe(before);
+    });
+  });
+
   describe("set and get", () => {
     it("should set and get a key", async () => {
       const keyId = "test-key-1";

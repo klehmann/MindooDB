@@ -1290,10 +1290,11 @@ export class BasicOnDiskContentAddressedStore implements ContentAddressedStore {
       }
 
       const { encryptedData, receiptOrder: _ignoredReceiptOrder, ...rest } = entry;
-      const metadata: StoreEntryMetadata = {
-        ...rest,
-        receiptOrder: this.nextReceiptOrder++,
-      };
+      // The head (`nextReceiptOrder`) moves only once the entry can be found:
+      // readers that cache by head would otherwise keep a view without it.
+      // Writers hold the lock, so no one else takes this receipt order meanwhile.
+      const receiptOrder = this.nextReceiptOrder;
+      const metadata: StoreEntryMetadata = { ...rest, receiptOrder };
       const serialized = JSON.stringify(serializeMetadata(metadata));
       await this.writeFileAtomic(metadataPath, serialized);
       hasMutation = true;
@@ -1305,6 +1306,7 @@ export class BasicOnDiskContentAddressedStore implements ContentAddressedStore {
           metadata: serializeMetadata(metadata),
         });
       }
+      this.nextReceiptOrder = Math.max(this.nextReceiptOrder, receiptOrder + 1);
     }
 
     if (hasMutation && this.indexingEnabled) {
@@ -1349,13 +1351,15 @@ export class BasicOnDiskContentAddressedStore implements ContentAddressedStore {
         continue;
       }
 
+      const receiptOrder = this.nextReceiptOrder;
       const updated: StoreEntryMetadata = {
         ...existing,
         receivedAt: receipt.receivedAt,
         receivedByPublicKey: receipt.receivedByPublicKey,
         receivedDateSignature: receipt.receivedDateSignature,
         receiptScheme: receipt.receiptScheme,
-        receiptOrder: this.nextReceiptOrder++,
+        // Moved past only once the update is visible (see putEntriesLocked).
+        receiptOrder,
       };
       await this.writeFileAtomic(
         this.metadataPathForId(receipt.id),
@@ -1366,6 +1370,7 @@ export class BasicOnDiskContentAddressedStore implements ContentAddressedStore {
         this.applyMetadataUpsert(updated);
         segmentRecords.push({ op: "upsert", metadata: serializeMetadata(updated) });
       }
+      this.nextReceiptOrder = Math.max(this.nextReceiptOrder, receiptOrder + 1);
     }
 
     if (segmentRecords.length > 0 && this.indexingEnabled) {

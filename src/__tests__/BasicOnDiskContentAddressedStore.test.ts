@@ -38,6 +38,28 @@ describe.each([true, false])(
       expect(entries[0].docId).toBe("doc1");
     });
 
+    test("the store head never counts an entry readers cannot find yet", async () => {
+      // A reader that caches by head (the directory's guest ticket index) would
+      // otherwise keep a view without the entry for good.
+      const store = new BasicOnDiskContentAddressedStore("test-db", StoreKind.docs, undefined, { basePath, indexingEnabled });
+      await store.putEntries([createTestEntry("doc0", "id0", "content0")]);
+      const entries = Array.from({ length: 8 }, (_, i) => createTestEntry(`doc${i + 1}`, `id${i + 1}`, `content${i + 1}`));
+      let done = false;
+      const writing = store.putEntries(entries).finally(() => {
+        done = true;
+      });
+      const problems: string[] = [];
+      while (!done) {
+        const head = await store.getStoreHead();
+        const found = (await store.findEntries("doc_change", null, null)).length;
+        if (found < head.maxReceiptOrder) problems.push(`head ${head.maxReceiptOrder}, found ${found}`);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      await writing;
+      expect(problems).toEqual([]);
+      expect((await store.getStoreHead()).maxReceiptOrder).toBe(9);
+    });
+
     test("clearLocalDataOnStartup starts with empty store", async () => {
       const store1 = new BasicOnDiskContentAddressedStore("test-db", StoreKind.docs, undefined, {
         basePath,

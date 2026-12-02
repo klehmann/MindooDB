@@ -622,6 +622,7 @@ export class MindooDatabaseObject {
     const route = matchRoute(request.method, url.pathname);
     if (
       route.kind !== "tenantAuth" &&
+      route.kind !== "guestTicketStatus" &&
       route.kind !== "timestamp" &&
       route.kind !== "sync" &&
       route.kind !== "joinRequest" &&
@@ -661,6 +662,20 @@ export class MindooDatabaseObject {
         return toResponse(
           route.phase === "challenge" ? await core.challenge(req) : await core.authenticate(req),
         );
+      }
+
+      case "guestTicketStatus": {
+        // Guest tickets (docs/accesscontrol.md §6.14): the owner's view of
+        // wrong PINs, lock and sign-ins, kept by this (directory) object, which
+        // signs guests in. Deposited documents and bytes are counted by the
+        // object of the ticket's database and are not part of this answer.
+        const limited = await rateLimited(
+          this.env.MINDOODB_RATE_LIMIT_AUTH,
+          buildAuthRateLimitKey("tenant", "authenticate", req.tenantId, clientIp, req.body),
+          "Too many requests, please try again later",
+        );
+        if (limited) return limited;
+        return toResponse(await core.guestTicketStatus(req));
       }
 
       case "timestamp": {

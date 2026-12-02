@@ -22,6 +22,7 @@ import {
   ApproveAdminRequestOptions,
   ConnectToServerOptions,
   DEFAULT_TENANT_KEY_ID,
+  GUEST_SHARE_KEY_ID_PREFIX,
   PublishToServerOptions,
   PUBLIC_INFOS_KEY_ID,
   DIRECTORY_DB_ID,
@@ -784,6 +785,25 @@ export class BaseMindooTenant implements MindooTenant {
    * deposit keys. Who can decrypt is decided by the group documents in those
    * databases, which the caller updates together with this.
    */
+  /**
+   * A fresh symmetric key for a document shared with a guest through a read
+   * ticket (docs/accesscontrol.md §6.14): stored in this device's key bag
+   * under `keyId` (save the key bag afterwards), returned once as
+   * `contentKey` (base64url) for the link fragment. Create the shared
+   * document with `decryptionKeyId: keyId`; only holders of the link (and
+   * this key bag) can decrypt it.
+   */
+  async createGuestShareKey(): Promise<{ keyId: string; contentKey: string }> {
+    const key = this.cryptoAdapter.getRandomValues(new Uint8Array(32));
+    const idBytes = this.cryptoAdapter.getRandomValues(new Uint8Array(12));
+    const keyId = `${GUEST_SHARE_KEY_ID_PREFIX}${Array.from(idBytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    await this.keyBag.set("doc", this.tenantId, keyId, key, Date.now());
+    let binary = "";
+    for (let i = 0; i < key.length; i++) binary += String.fromCharCode(key[i]);
+    const contentKey = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return { keyId, contentKey };
+  }
+
   async publishPersonalShares(input: {
     depositKeys?: Record<string, shares.PersonalShareDepositKey>;
     delegates?: shares.PersonalShareDelegate[];
@@ -1874,6 +1894,14 @@ export class BaseMindooTenant implements MindooTenant {
     if (!isTrusted && options?.dbId === JOIN_REQUESTS_DB_ID) {
       isTrusted = await this.isJoinRequestServerKey(entry.createdByPublicKey);
     }
+    // A delivery by a guest ticket (docs/accesscontrol.md §6.14): only the
+    // ticket's sealed creates and attachment chunks in its mailbox count.
+    if (!isTrusted && options?.dbId) {
+      const guest = directory as { isGuestTicketEntry?: (e: StoreEntryMetadata, dbId: string) => Promise<boolean> };
+      if (typeof guest.isGuestTicketEntry === "function") {
+        isTrusted = await guest.isGuestTicketEntry(entry, options.dbId).catch(() => false);
+      }
+    }
     if (!isTrusted) {
       this.logger.warn(`Public key not trusted: ${entry.createdByPublicKey}`);
       return false;
@@ -2593,7 +2621,7 @@ export class BaseMindooTenant implements MindooTenant {
   }
 
   private async runKeyBagReconcile(): Promise<void> {
-    let sawTenantDocKeyChange = false;
+    const changedKeyIds = new Set<string>();
     let latestCursor = this.keyBagChangeCursor;
 
     // Consume every pending event so the cursor advances even for
@@ -2605,7 +2633,7 @@ export class BaseMindooTenant implements MindooTenant {
         continue;
       }
 
-      sawTenantDocKeyChange = true;
+      changedKeyIds.add(event.keyId);
       if (event.keyId === DEFAULT_TENANT_KEY_ID) {
         // The cached plaintext default key may now refer to a rotated
         // or removed version; drop it so the next access re-resolves.
@@ -2613,16 +2641,22 @@ export class BaseMindooTenant implements MindooTenant {
       }
     }
 
-    if (sawTenantDocKeyChange) {
+    if (changedKeyIds.size > 0) {
       // Notify every open live database; time-travel views are read-only
-      // historical snapshots and intentionally skip reconciliation.
+      // historical snapshots and intentionally skip reconciliation. New guest
+      // share keys (one per secured message) only concern the documents they
+      // encrypt: a full pass would unwrap every sealed document of a mail store
+      // (one RSA decryption each) each time. They are left out of the KeyBag
+      // fingerprint, so a keyed pass keeps the warm-start skip valid.
+      const onlyShareKeys = [...changedKeyIds].every((keyId) => keyId.startsWith(GUEST_SHARE_KEY_ID_PREFIX));
       for (const db of Array.from(this.databaseCache.values())) {
         if (db.isTimeTravelMode()) {
           continue;
         }
-        const reconcile = (db as unknown as { reconcileKeyVisibility?: () => Promise<void> }).reconcileKeyVisibility;
+        const reconcile = (db as unknown as { reconcileKeyVisibility?: (keyIds?: ReadonlySet<string>) => Promise<void> })
+          .reconcileKeyVisibility;
         if (typeof reconcile === "function") {
-          await reconcile.call(db);
+          await reconcile.call(db, onlyShareKeys ? changedKeyIds : undefined);
         }
       }
     }

@@ -50,6 +50,9 @@ export type BuiltinWriteOp = "doc_create" | "doc_change" | "doc_delete" | "doc_u
  * `sgk_` — the public half of the self-grant key one device holds
  *   (docs/userkeys.md §9.4), so the admin can allow device self-grant without
  *   the person copying the key over.
+ * `ptkt_` — a guest ticket (docs/accesscontrol.md §6.14), `$publicinfos`, so
+ *   the sync server can let a guest outside the tenant deposit into the
+ *   owner's mailbox or read one document of theirs.
  *
  * They differ in who may *read* them, which this rule does not care about:
  * `wks_` documents are sealed to their owner, while `dev_` and `qtn_` are
@@ -57,7 +60,7 @@ export type BuiltinWriteOp = "doc_create" | "doc_change" | "doc_delete" | "doc_u
  * and audit refused writes while the hoster still sees ciphertext. Ownership is
  * the creator either way.
  */
-export const PERSONAL_DOC_ID_PREFIXES = ["wks_", "dev_", "qtn_", "dcert_", "rcv_", "rpp_", "sgk_", "pbox_", "tbox_"] as const;
+export const PERSONAL_DOC_ID_PREFIXES = ["wks_", "dev_", "qtn_", "dcert_", "rcv_", "rpp_", "sgk_", "pbox_", "tbox_", "ptkt_"] as const;
 
 /** Is this a personal-data document id inside `userdirectory`? */
 export function isPersonalUserdirectoryDocId(docId: string | undefined | null): boolean {
@@ -130,11 +133,14 @@ export interface BuiltinWriteDecision {
  * `mcal_` — the person's calendar (events and meetings of every account); the
  *   mail gateway and other members deposit invitation requests (`cinv_…`).
  * `mcon_` — the person's contacts; nobody deposits.
+ * `mshare_` — secured messages and files the person shares with guests
+ *   outside the tenant: a read guest ticket (guestTickets.ts) opens exactly
+ *   one document here; nobody deposits.
  *
  * Mailbox, calendar, contacts and outbox can be delegated to colleagues by the
  * owner's `pbox_` record in `userdirectory` (personalShares.ts).
  */
-export const BUILTIN_PERSONAL_DATABASE_PREFIXES = ["mmail_", "mmailout_", "mbusy_", "mcal_", "mcon_"] as const;
+export const BUILTIN_PERSONAL_DATABASE_PREFIXES = ["mmail_", "mmailout_", "mbusy_", "mcal_", "mcon_", "mshare_"] as const;
 
 /**
  * Team databases (§6.11): `tmail_<mailboxId>` (team mailbox) and

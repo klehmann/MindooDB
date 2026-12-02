@@ -15,3 +15,6 @@ export {
 
 // Node.js-specific cache store
 export { FileSystemLocalCacheStore } from "./cache/FileSystemLocalCacheStore";
+
+// Guest tickets (docs/accesscontrol.md §6.14): the guest's sign-in and stores
+export { GuestTicketSession, GuestTicketSignInError } from "../appendonlystores/network/GuestTicketClient";

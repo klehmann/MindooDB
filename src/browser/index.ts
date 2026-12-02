@@ -32,3 +32,4 @@ export {
 // Network helpers used by browser sync clients
 export { ClientNetworkContentAddressedStore } from "../appendonlystores/network/ClientNetworkContentAddressedStore";
 export { HttpTransport } from "../appendonlystores/network/HttpTransport";
+export { GuestTicketSession, GuestTicketSignInError } from "../appendonlystores/network/GuestTicketClient";

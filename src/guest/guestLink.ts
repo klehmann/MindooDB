@@ -1,0 +1,182 @@
+/**
+ * The secured link a guest gets (docs/accesscontrol.md §6.14): everything
+ * after `#`, so the page's web server never sees it. One format for the
+ * owner's client that builds it (Haven, Mindoo Mail) and the guest pages
+ * (haven-ext) that read it.
+ *
+ * `https://haven-ext.mindoodb.com/upload#v1.<base64url(JSON)>` and `/read#…`.
+ */
+
+import type { CryptoAdapter } from "../core/crypto/CryptoAdapter";
+
+export const GUEST_LINK_VERSION = 1;
+
+/** A deposit ticket the guest uses: to send files, or to answer a secured message. */
+export interface GuestLinkDeposit {
+  /** Ticket id. */
+  ticketId: string;
+  /** The ticket's Ed25519 private key, PKCS#8 base64url. */
+  privateKey: string;
+  /** The mailbox database (`mmail_<grant>` / `tmail_<id>`). */
+  dbId: string;
+  /** The mailbox's deposit key (RSA-OAEP), SPKI PEM. */
+  depositKey: string;
+  /** Mindoo Mail account the delivery is filed under (the inviting account). */
+  accountId?: string;
+  /** That account's inbox folder id. */
+  mailboxId?: string;
+}
+
+export interface GuestLink {
+  /** `upload` (send files to the owner) or `read` (a secured message). */
+  mode: "upload" | "read";
+  /** Origin of the tenant's sync server. */
+  serverUrl: string;
+  tenantId: string;
+  /** Shown to the guest before the PIN: "Message to Jane Doe". */
+  displayName: string;
+  /** Hint for the PIN ("Your date of birth"), when the owner gave one. */
+  pinHint?: string;
+  /** `date`: the secret is a date; the page asks with a date picker and sends `YYYY-MM-DD`. */
+  pinInput?: "text" | "date";
+  /** `upload`: the ticket to deposit with. */
+  deposit?: GuestLinkDeposit;
+  /** `read`: the ticket that opens the message. */
+  read?: {
+    ticketId: string;
+    privateKey: string;
+    dbId: string;
+    docId: string;
+    /** Symmetric key of the document, base64url (32 bytes). */
+    contentKey: string;
+  };
+  /** `read`: a deposit ticket for answers, when the owner allows them. */
+  reply?: GuestLinkDeposit;
+}
+
+function toBase64Url(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(value: string): string {
+  const b64 = value.replace(/-/g, "+").replace(/_/g, "/");
+  const binary = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+/** PEM without header lines and breaks (the link carries only the base64). */
+function pemBody(pem: string): string {
+  return pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+}
+
+function pemFromBody(body: string): string {
+  const lines = body.match(/.{1,64}/g) ?? [body];
+  return `-----BEGIN PUBLIC KEY-----\n${lines.join("\n")}\n-----END PUBLIC KEY-----`;
+}
+
+function packDeposit(d: GuestLinkDeposit) {
+  return {
+    k: d.ticketId,
+    p: d.privateKey,
+    d: d.dbId,
+    x: pemBody(d.depositKey),
+    ...(d.accountId ? { i: d.accountId } : {}),
+    ...(d.mailboxId ? { b: d.mailboxId } : {}),
+  };
+}
+
+function unpackDeposit(v: unknown): GuestLinkDeposit | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const r = v as Record<string, unknown>;
+  if (typeof r.k !== "string" || typeof r.p !== "string" || typeof r.d !== "string" || typeof r.x !== "string") return undefined;
+  return {
+    ticketId: r.k,
+    privateKey: r.p,
+    dbId: r.d,
+    depositKey: pemFromBody(r.x),
+    ...(typeof r.i === "string" ? { accountId: r.i.slice(0, 200) } : {}),
+    ...(typeof r.b === "string" ? { mailboxId: r.b.slice(0, 200) } : {}),
+  };
+}
+
+/** The fragment (without `#`) for a link. */
+export function encodeGuestLink(link: GuestLink): string {
+  const payload: Record<string, unknown> = {
+    v: GUEST_LINK_VERSION,
+    m: link.mode,
+    s: link.serverUrl,
+    t: link.tenantId,
+    n: link.displayName,
+    ...(link.pinHint ? { h: link.pinHint } : {}),
+    ...(link.pinInput === "date" ? { f: "date" } : {}),
+    ...(link.deposit ? { u: packDeposit(link.deposit) } : {}),
+    ...(link.read
+      ? { r: { k: link.read.ticketId, p: link.read.privateKey, d: link.read.dbId, o: link.read.docId, c: link.read.contentKey } }
+      : {}),
+    ...(link.reply ? { a: packDeposit(link.reply) } : {}),
+  };
+  return `v1.${toBase64Url(JSON.stringify(payload))}`;
+}
+
+/**
+ * The link in a fragment (with or without `#`), or null when it is not one.
+ * Only `https:` servers, or `http:` on a loopback host (development).
+ */
+export function decodeGuestLink(fragment: string): GuestLink | null {
+  const raw = fragment.startsWith("#") ? fragment.slice(1) : fragment;
+  if (!raw.startsWith("v1.")) return null;
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(fromBase64Url(raw.slice(3))) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (payload.v !== GUEST_LINK_VERSION || (payload.m !== "upload" && payload.m !== "read")) return null;
+  if (typeof payload.s !== "string" || typeof payload.t !== "string" || typeof payload.n !== "string") return null;
+  let server: URL;
+  try {
+    server = new URL(payload.s);
+  } catch {
+    return null;
+  }
+  const loopback = server.hostname === "localhost" || server.hostname === "127.0.0.1" || server.hostname === "[::1]";
+  if (server.protocol !== "https:" && !(server.protocol === "http:" && loopback)) return null;
+  if (server.username || server.password || server.search || server.hash) return null;
+  const link: GuestLink = {
+    mode: payload.m,
+    serverUrl: server.origin + server.pathname.replace(/\/+$/, ""),
+    tenantId: payload.t,
+    displayName: payload.n.slice(0, 200),
+    ...(typeof payload.h === "string" ? { pinHint: payload.h.slice(0, 200) } : {}),
+    ...(payload.f === "date" ? { pinInput: "date" as const } : {}),
+  };
+  const deposit = unpackDeposit(payload.u);
+  if (deposit) link.deposit = deposit;
+  const reply = unpackDeposit(payload.a);
+  if (reply) link.reply = reply;
+  if (payload.r && typeof payload.r === "object") {
+    const r = payload.r as Record<string, unknown>;
+    if ([r.k, r.p, r.d, r.o, r.c].every((v) => typeof v === "string")) {
+      link.read = { ticketId: r.k as string, privateKey: r.p as string, dbId: r.d as string, docId: r.o as string, contentKey: r.c as string };
+    }
+  }
+  if (link.mode === "upload" && !link.deposit) return null;
+  if (link.mode === "read" && !link.read) return null;
+  return link;
+}
+
+/** The browser's Web Crypto as a MindooDB crypto adapter. */
+export function webCryptoAdapter(crypto: Crypto = globalThis.crypto): CryptoAdapter {
+  return {
+    getSubtle: () => crypto.subtle,
+    getRandomValues: (array: Uint8Array) => {
+      crypto.getRandomValues(array as Uint8Array<ArrayBuffer>);
+      return array;
+    },
+  };
+}

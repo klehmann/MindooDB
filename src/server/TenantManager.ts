@@ -35,6 +35,8 @@ import type {
   ServerTrustedWitnessResolver,
 } from "../appendonlystores/network/ServerNetworkContentAddressedStore";
 import { PurgedDocRegistry } from "./PurgedDocRegistry";
+import { GuestTicketService } from "./GuestTicketService";
+import type { GuestTicketAccess, GuestTicketInfo, GuestTicketPinHash, GuestTicketStatus } from "../core/guestTickets";
 import type { JoinRequestTenantAccess } from "./JoinRequestService";
 import { JOIN_REQUESTS_DB_ID } from "../core/joinrequests/types";
 import { purgeDocumentHistoryFromStores } from "../core/appendonlystores/purgeDocumentHistory";
@@ -106,6 +108,8 @@ export interface LoadedTenant {
   directory: MindooTenantDirectory;
   mindooTenant?: MindooTenant;
   serverStores: Map<string, ServerNetworkContentAddressedStore>;
+  /** Sign-in, lock and quotas of guest tickets (docs/accesscontrol.md §6.14). */
+  guestTickets: GuestTicketService;
 }
 
 export interface RegisterTenantResult {
@@ -293,6 +297,10 @@ class CompositeMindooDirectory implements Pick<
           | "evaluateReadScopeForSigningKey"
           | "isAdminSigningKeyAt"
           | "getDelegatedAdminKeyAt"
+          | "evaluateGuestTicket"
+          | "getGuestTicket"
+          | "isGuestTicketOwner"
+          | "isGuestTicketEntry"
         >
       >,
     private trustedServers: TrustedServer[],
@@ -534,6 +542,7 @@ class CompositeMindooDirectory implements Pick<
     maxRecipients?: number;
     docIdPrefixes?: string[];
     internalMail?: { maxBytesPerMail: number; maxMailsPerHour: number };
+    guestTicket?: GuestTicketAccess;
     reason?: string;
   }> {
     if (typeof this.inner.evaluateDbAccessModeForSigningKey === "function") {
@@ -585,6 +594,33 @@ class CompositeMindooDirectory implements Pick<
     return typeof inner.evaluateReadScopeForSigningKey === "function"
       ? (input) => inner.evaluateReadScopeForSigningKey!(input)
       : undefined;
+  }
+
+  /** Guest tickets (docs/accesscontrol.md §6.14), forwarded to the inner directory. */
+  async evaluateGuestTicket(
+    signingKey: string,
+    now?: number,
+  ): Promise<
+    | { ok: true; ticket: GuestTicketInfo; limits: { maxDocs: number; maxUses: number; maxBytes: number } }
+    | { ok: false; reason: string; ticket?: GuestTicketInfo }
+  > {
+    if (typeof this.inner.evaluateGuestTicket === "function") return this.inner.evaluateGuestTicket(signingKey, now);
+    return { ok: false, reason: "guest tickets need the tenant directory on this server" };
+  }
+
+  async getGuestTicket(ticketId: string): Promise<GuestTicketInfo | null> {
+    return typeof this.inner.getGuestTicket === "function" ? this.inner.getGuestTicket(ticketId) : null;
+  }
+
+  async isGuestTicketOwner(ticketId: string, signingKey: string): Promise<boolean> {
+    return typeof this.inner.isGuestTicketOwner === "function" ? this.inner.isGuestTicketOwner(ticketId, signingKey) : false;
+  }
+
+  async isGuestTicketEntry(
+    entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string },
+    dbId: string,
+  ): Promise<boolean> {
+    return typeof this.inner.isGuestTicketEntry === "function" ? this.inner.isGuestTicketEntry(entry, dbId) : false;
   }
 
   /** Signing key per delegated-admin principal name, filled as keys authenticate. */
@@ -679,6 +715,12 @@ export interface TenantManagerOptions {
    * the registration does not name one (default `"file"`).
    */
   defaultStoreTypeForNewTenants?: StoreType;
+  /**
+   * Where guest ticket PINs are checked (Argon2id, docs/accesscontrol.md
+   * §6.14). Absent: inline on the request's thread. The Node server passes a
+   * worker-thread pool.
+   */
+  guestTicketPinVerifier?: (pin: string, hash: GuestTicketPinHash) => Promise<boolean>;
 }
 
 /** Usage of one tenant, for unloading idle tenants (see {@link TenantManager.evictIdleTenants}). */
@@ -708,6 +750,7 @@ export interface ExecutePendingPurgesOptions {
  * - Runtime management of trusted servers
  */
 export class TenantManager {
+  private readonly guestTicketPinVerifier?: (pin: string, hash: GuestTicketPinHash) => Promise<boolean>;
   private readonly dataStore: ServerDataStore;
   private readonly storeProvider: ServerStoreProvider;
   private serverPassword: string | undefined;
@@ -758,6 +801,7 @@ export class TenantManager {
     this.jwtSecretForTenant = options.jwtSecretForTenant;
     this.publicInfosKeysResolver = options.publicInfosKeysResolver;
     this.defaultStoreTypeForNewTenants = options.defaultStoreTypeForNewTenants ?? "file";
+    this.guestTicketPinVerifier = options.guestTicketPinVerifier;
 
     // Load global server identity
     const identityJson = this.dataStore.readText(SERVER_IDENTITY_KEY);
@@ -1684,6 +1728,15 @@ export class TenantManager {
         builtinWriteContext,
         directoryAdminCheck,
         joinRequestsWriteCheck,
+        // Guest tickets (docs/accesscontrol.md §6.14): quotas, and trust for
+        // the entries they wrote (for every database but `directory`).
+        guestTicketUsage: tenant.guestTickets,
+        ...(dbId === "directory"
+          ? {}
+          : {
+              guestTicketEntryCheck: (entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string }, entryDbId: string) =>
+                (tenant.directory as unknown as CompositeMindooDirectory).isGuestTicketEntry(entry, entryDbId),
+            }),
         ...this.peerAccessControl,
       },
     );
@@ -2250,6 +2303,16 @@ export class TenantManager {
     }
   }
 
+  /**
+   * The server's state of guest tickets (wrong PINs, lock, usage) for their
+   * owner (docs/accesscontrol.md §6.14); tickets `signingKey` does not own are
+   * left out.
+   */
+  async getGuestTicketStatus(tenantId: string, signingKey: string, ticketIds: string[]): Promise<GuestTicketStatus[]> {
+    const tenant = await this.getTenant(tenantId.toLowerCase());
+    return tenant.guestTickets.statusFor(signingKey, ticketIds);
+  }
+
   async getAuthService(tenantId: string): Promise<AuthenticationService> {
     const tenant = await this.getTenant(tenantId);
     return tenant.authService;
@@ -2346,11 +2409,17 @@ export class TenantManager {
         : undefined,
     ) as unknown as MindooTenantDirectory;
 
+    const guestTickets = new GuestTicketService(
+      directory as unknown as CompositeMindooDirectory,
+      this.dataStore,
+      `${this.tenantKey(tenantId)}/guest-tickets.json`,
+      this.guestTicketPinVerifier ? { verifyPin: this.guestTicketPinVerifier } : undefined,
+    );
     const authService = new AuthenticationService(
       this.cryptoAdapter,
       directory,
       tenantId,
-      { jwtSecret: await this.getJwtSecret(tenantId) },
+      { jwtSecret: await this.getJwtSecret(tenantId), guestTickets },
     );
 
     console.log(`[TenantManager] Loaded tenant: ${tenantId}`);
@@ -2362,6 +2431,7 @@ export class TenantManager {
       directory,
       mindooTenant,
       serverStores: new Map(),
+      guestTickets,
     };
   }
 

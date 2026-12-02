@@ -1,3 +1,4 @@
+import type { GuestTicketAccess } from "../../core/guestTickets";
 import type { ContentAddressedStore } from "../../core/types";
 import type {
   StoreEntry,
@@ -114,6 +115,8 @@ export type ServerDbAccessModeEvaluator = (
   maxRecipients?: number;
   docIdPrefixes?: string[];
   internalMail?: { maxBytesPerMail: number; maxMailsPerHour: number };
+  /** Set for a guest ticket key (§6.14): what the ticket may do here. */
+  guestTicket?: GuestTicketAccess;
   reason?: string;
 }>;
 
@@ -227,7 +230,35 @@ type ResolvedTokenPayload = NetworkAuthTokenPayload & {
   writeDocIdPrefixes?: string[];
   /** Set for a principal that may not write documents with these id prefixes (edit delegates, §6.11). */
   denyWriteDocIdPrefixes?: string[];
+  /** Set for a guest ticket (§6.14): deposit quotas, or the one document it may read. */
+  guestTicket?: GuestTicketAccess;
 };
+
+/**
+ * Usage of guest tickets (§6.14), kept by the host server across both stores
+ * of a database and across restarts: a deposit ticket's documents and bytes.
+ */
+export interface ServerGuestTicketUsage {
+  /**
+   * Count an accepted entry of a deposit ticket, or return why it is over the
+   * ticket's quota (then nothing is counted).
+   */
+  recordDeposit(
+    ticketId: string,
+    entry: { isCreate: boolean; bytes: number },
+    limits: { maxDocs: number; maxBytes: number },
+  ): string | null;
+}
+
+/**
+ * Whether an entry signed by a key no grant holds was written by a guest
+ * ticket (§6.14) for this database: then it is trusted like a grant-signed
+ * entry. Supplied by the host server from the directory.
+ */
+export type ServerGuestTicketEntryCheck = (
+  entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string },
+  dbId: string,
+) => Promise<boolean>;
 
 /** Optional access-control wiring for the server store (docs/accesscontrol.md §5–§7). */
 export interface ServerAccessControlOptions {
@@ -311,6 +342,10 @@ export interface ServerAccessControlOptions {
    * deletes by either. Only wired for the `"joinrequests"` store.
    */
   joinRequestsWriteCheck?: ServerJoinRequestsWriteCheck;
+  /** Quotas of guest deposit tickets (§6.14). */
+  guestTicketUsage?: ServerGuestTicketUsage;
+  /** Trust for entries guest tickets wrote (§6.14). */
+  guestTicketEntryCheck?: ServerGuestTicketEntryCheck;
 }
 
 /** See {@link ServerAccessControlOptions.joinRequestsWriteCheck}. */
@@ -397,6 +432,8 @@ export class ServerNetworkContentAddressedStore {
   /** docId → creator of its `doc_create` (never changes once known). */
   private docCreatorByDocId = new Map<string, { signingKey: string; trustedTime: number }>();
   private purgeRequestValidator?: ServerPurgeRequestValidator;
+  private guestTicketUsage?: ServerGuestTicketUsage;
+  private guestTicketEntryCheck?: ServerGuestTicketEntryCheck;
   /** Internal mail limits (§6.11): bytes per deposited document, accept times per sender. */
   /** Bytes per internal mail doc and when it was last seen (pruned after an hour). */
   private internalMailBytesByDocId = new Map<string, { bytes: number; at: number }>();
@@ -459,6 +496,8 @@ export class ServerNetworkContentAddressedStore {
     this.readScopeResolver = accessControl?.readScopeResolver;
     this.docCreatorResolver = accessControl?.docCreatorResolver;
     this.purgeRequestValidator = accessControl?.purgeRequestValidator;
+    this.guestTicketUsage = accessControl?.guestTicketUsage;
+    this.guestTicketEntryCheck = accessControl?.guestTicketEntryCheck;
   }
 
   /**
@@ -475,6 +514,10 @@ export class ServerNetworkContentAddressedStore {
     // trusted-servers entry that authenticated it.
     if (payload.peer) {
       return payload.peer.encryptionPublicKey;
+    }
+    // A guest (§6.14) has no grant: it sent a transport key when signing in.
+    if (payload.guestTicketId) {
+      return payload.guestEncryptionPublicKey ?? null;
     }
     if (payload.deviceSigningKey && typeof this.directory.getUserBySigningPublicKey === "function") {
       const lookup = await this.directory.getUserBySigningPublicKey(payload.deviceSigningKey);
@@ -666,6 +709,11 @@ export class ServerNetworkContentAddressedStore {
     metas: T[],
     payload: ResolvedTokenPayload,
   ): Promise<T[]> {
+    // A read guest ticket (§6.14) sees its one document and nothing else.
+    if (payload.guestTicket) {
+      const only = payload.guestTicket.mode === "read" ? payload.guestTicket.docId : null;
+      return only ? metas.filter((m) => m.docId === only) : [];
+    }
     const revoked = await this.resolveRevokedKeyIds(payload);
     const scope = await this.resolveReadScope(payload);
     return this.filterMetasByReadScope(this.filterMetasByRevokedKeys(metas, revoked), scope);
@@ -673,6 +721,7 @@ export class ServerNetworkContentAddressedStore {
 
   /** Both per-user read filters (§13 revoked keys, §6.12 read scope) on ids. */
   private async filterIdsForReader(ids: string[], payload: ResolvedTokenPayload): Promise<string[]> {
+    if (payload.guestTicket) return [];
     const revoked = await this.resolveRevokedKeyIds(payload);
     const scope = await this.resolveReadScope(payload);
     return this.filterIdsByReadScope(await this.filterIdsByRevokedKeys(ids, revoked), scope);
@@ -734,7 +783,7 @@ export class ServerNetworkContentAddressedStore {
     this.logger.debug(`Handling findNewEntries request`);
     
     // Validate token
-    const tokenPayload = await this.validateToken(token);
+    const tokenPayload = await this.validateToken(token, false, true);
     this.logger.debug(`Token validated for user: ${tokenPayload.sub}`);
     
     // Find new entries
@@ -763,7 +812,7 @@ export class ServerNetworkContentAddressedStore {
     this.logger.debug(`Handling findNewEntriesForDoc request for doc ${docId}`);
     
     // Validate token
-    const tokenPayload = await this.validateToken(token);
+    const tokenPayload = await this.validateToken(token, false, true);
     this.logger.debug(`Token validated for user: ${tokenPayload.sub}`);
     
     // Find new entries for the specific document
@@ -793,7 +842,7 @@ export class ServerNetworkContentAddressedStore {
     this.logger.debug(`Handling findEntries request for type ${type}`);
     
     // Validate token
-    const tokenPayload = await this.validateToken(token);
+    const tokenPayload = await this.validateToken(token, false, true);
     this.logger.debug(`Token validated for user: ${tokenPayload.sub}`);
     
     // Find entries
@@ -822,7 +871,7 @@ export class ServerNetworkContentAddressedStore {
     this.logger.debug(`Handling scanEntriesSince request`);
 
     // Validate token
-    const tokenPayload = await this.validateToken(token);
+    const tokenPayload = await this.validateToken(token, false, true);
     this.logger.debug(`Token validated for user: ${tokenPayload.sub}`);
 
     // Wipe-scoped token (§6.5): return only the allowed entries (the grant
@@ -935,8 +984,13 @@ export class ServerNetworkContentAddressedStore {
   /**
    * Handle sync capability negotiation.
    */
-  async handleGetCapabilities(token: string): Promise<NetworkSyncCapabilities> {
-    const tokenPayload = await this.validateToken(token, true);
+  /**
+   * @param options.allowGuest Let a guest ticket token (§6.14) through: only
+   *   the capability probe of the sync routes it uses. Change feeds and live
+   *   messages, which also run this check, leave it off.
+   */
+  async handleGetCapabilities(token: string, options?: { allowGuest?: boolean }): Promise<NetworkSyncCapabilities> {
+    const tokenPayload = await this.validateToken(token, true, options?.allowGuest === true, options?.allowGuest !== true);
     this.logger.debug(`Token validated for user: ${tokenPayload.sub}`);
 
     return {
@@ -1127,7 +1181,7 @@ export class ServerNetworkContentAddressedStore {
     username: string;
   }> {
     // Validate token
-    const tokenPayload = await this.validateToken(token);
+    const tokenPayload = await this.validateToken(token, false, true);
     const username = tokenPayload.sub;
     this.logger.debug(`Token validated for user: ${username}`);
 
@@ -1171,7 +1225,7 @@ export class ServerNetworkContentAddressedStore {
   ): Promise<StoreEntryMetadata | null> {
     this.logger.debug(`Handling getEntryMetadata request for ${id}`);
 
-    const tokenPayload = await this.validateToken(token);
+    const tokenPayload = await this.validateToken(token, false, true);
     this.logger.debug(`Token validated for user: ${tokenPayload.sub}`);
 
     const allowed = await this.wipeAllowedIds(tokenPayload);
@@ -1180,6 +1234,9 @@ export class ServerNetworkContentAddressedStore {
     }
     const meta = await this.localStore.getEntryMetadata(id);
     if (!meta) return null;
+    if (tokenPayload.guestTicket) {
+      return (await this.filterMetasForReader([meta], tokenPayload)).length > 0 ? meta : null;
+    }
     // Per-user revoked-key blacklist (§13): fail-closed — never reveal metadata
     // for a revoked entry.
     const revoked = await this.resolveRevokedKeyIds(tokenPayload);
@@ -1398,11 +1455,30 @@ export class ServerNetworkContentAddressedStore {
       }
 
       // Verify the entry was created by a trusted user (baseline Tier 1).
-      const isValidKey = await this.directory.validatePublicSigningKey(
+      let isValidKey = await this.directory.validatePublicSigningKey(
         entry.createdByPublicKey,
         { forceRefresh: forceTrustRefresh },
       );
       forceTrustRefresh = false;
+      // Written by a guest ticket (§6.14): the guest itself pushes it fresh
+      // (its token was checked against the ticket), anyone else only with
+      // the receipt of a trusted server that accepted it from the guest.
+      let guestEntry = false;
+      if (!isValidKey) {
+        // The guest's own entries: its token was checked against the ticket,
+        // and the deposit check below decides what it may push.
+        const ownDeposit =
+          tokenPayload.guestTicket?.mode === "deposit" &&
+          tokenPayload.deviceSigningKey !== undefined &&
+          entry.createdByPublicKey === tokenPayload.deviceSigningKey;
+        if (
+          ownDeposit ||
+          (keepsReceipt && this.guestTicketEntryCheck && (await this.guestTicketEntryCheck(entry, dbId)))
+        ) {
+          isValidKey = true;
+          guestEntry = true;
+        }
+      }
       if (!isValidKey) {
         this.rejectEntry(
           rejected,
@@ -1463,6 +1539,21 @@ export class ServerNetworkContentAddressedStore {
         if (denied) {
           this.rejectEntry(rejected, entry.id, denied.reason, denied.rejectionClass);
           continue;
+        }
+        // Guest deposit tickets (§6.14): documents and bytes within the ticket's quota.
+        const guest = tokenPayload.guestTicket;
+        if (guest?.mode === "deposit") {
+          const over = this.guestTicketUsage
+            ? this.guestTicketUsage.recordDeposit(
+                guest.ticketId,
+                { isCreate: entry.entryType === "doc_create", bytes: entry.encryptedData.byteLength },
+                { maxDocs: guest.maxDocs, maxBytes: guest.maxBytes },
+              )
+            : "guest ticket quotas are not available on this server";
+          if (over) {
+            this.rejectEntry(rejected, entry.id, `Entry ${entry.id}: ${over}`, "policy");
+            continue;
+          }
         }
       }
 
@@ -1530,7 +1621,7 @@ export class ServerNetworkContentAddressedStore {
       // Rule-based Tier 1 enforcement (docs/accesscontrol.md §7). The server can
       // only decide the identity tier; content-tier (Tier 2) gates are deferred
       // to clients and treated as allowed here.
-      if (this.tier1Evaluator && !tokenPayload.deposit) {
+      if (this.tier1Evaluator && !tokenPayload.deposit && !guestEntry) {
         const decision = await this.tier1Evaluator(entry, this.witnessDbid ?? this.localStore.getId());
         if (!decision.allowed) {
           this.rejectEntry(
@@ -2123,9 +2214,20 @@ export class ServerNetworkContentAddressedStore {
    *   this operation. Only pushing (`putEntries`), the existence check push
    *   relies on (`hasEntries`) and the capability probe pass it; every read is
    *   refused for such a principal.
+   * @param allowGuestRead Whether a read guest ticket (§6.14) may perform this
+   *   operation: the entry reads, filtered to its one document.
+   * @param denyGuest Refuse every guest ticket token (change feeds, live).
    */
-  private async validateToken(token: string, allowDeposit = false): Promise<ResolvedTokenPayload> {
+  private async validateToken(
+    token: string,
+    allowDeposit = false,
+    allowGuestRead = false,
+    denyGuest = false,
+  ): Promise<ResolvedTokenPayload> {
     const payload = await this.authService.validateToken(token);
+    if (payload?.guestTicketId) {
+      return this.validateGuestToken(payload, allowDeposit, allowGuestRead, denyGuest);
+    }
 
     if (!payload) {
       // Server-to-server replication: a trusted peer authenticates once at the
@@ -2211,6 +2313,39 @@ export class ServerNetworkContentAddressedStore {
     }
     
     return payload;
+  }
+
+  /**
+   * A guest ticket token (§6.14): only the ticket's database, in the ticket's
+   * mode. Fails closed where no database gate is wired (the `directory`
+   * store) or the gate does not report the ticket.
+   */
+  private async validateGuestToken(
+    payload: NetworkAuthTokenPayload,
+    allowDeposit: boolean,
+    allowGuestRead: boolean,
+    denyGuest: boolean,
+  ): Promise<ResolvedTokenPayload> {
+    const dbid = this.witnessDbid ?? this.localStore.getId();
+    const denied = (reason: string) =>
+      new NetworkError(NetworkErrorType.ACCESS_DENIED, `Access denied to database "${dbid}": ${reason}`);
+    if (denyGuest) throw denied("not available to guest tickets");
+    if (!this.dbAccessModeEvaluator) throw denied("guest tickets cannot open this database");
+    const access = await this.dbAccessModeEvaluator({ signingKey: payload.deviceSigningKey }, dbid);
+    const guest = access.guestTicket;
+    if (access.mode === "none" || !guest || guest.ticketId !== payload.guestTicketId) {
+      throw denied(access.reason ?? "not the guest ticket's database");
+    }
+    if (guest.mode === "deposit") {
+      if (!allowDeposit) throw denied("a deposit guest ticket may only deposit sealed documents");
+      return {
+        ...payload,
+        deposit: { maxRecipients: 1, docIdPrefixes: access.docIdPrefixes ?? [] },
+        guestTicket: guest,
+      };
+    }
+    if (!allowGuestRead) throw denied("a read guest ticket may only read its one document");
+    return { ...payload, readOnly: true, guestTicket: guest };
   }
 
   /**

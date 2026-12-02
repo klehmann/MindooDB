@@ -386,6 +386,26 @@ llm?: LlmEndpointPolicy;
    */
   mailDelegation?: "off" | "members" | "rules";
   /**
+   * Guest tickets (§6.14): whether members may let people outside the tenant
+   * deposit into their mailbox (`mmail_`, or a team mailbox `tmail_` they are
+   * a member of) or read one document of theirs, by writing a `ptkt_` ticket
+   * in `userdirectory`. `"off"` (default): tickets count for nothing.
+   * `"members"`: every member may issue tickets for their own databases.
+   * `"rules"`: only owners matched by an allow rule for the ticket's target
+   * database, `doc_deposit` for deposit tickets and `doc_read` for read
+   * tickets (e.g. `{ type: "doc_deposit", dbid: "mmail_*", groups: ["staff"] }`;
+   * needs access control switched on). Tenant default policy only; enforced by
+   * the sync server, holds while the master switch is on.
+   */
+  guestTickets?: "off" | "members" | "rules";
+  /**
+   * Limits for guest tickets, enforced by the sync server: `maxLifetimeMs`
+   * (from the ticket's creation to `expiresAt`, default 90 days) and
+   * `maxBytes` (a deposit ticket's bytes in all, default 25 MiB; also the
+   * default of a ticket that sets none). Tenant default policy only.
+   */
+  guestTicketLimits?: GuestTicketLimits;
+  /**
    * How many weeks ahead clients publish free/busy times (default 12, clamped
    * to 1..52, see {@link effectiveFreeBusyWeeksAhead}). Not enforced by the
    * server; clients read it from the policy.
@@ -439,6 +459,12 @@ export function effectiveFreeBusyWeeksAhead(policy: Pick<DefaultAccessPolicyDoc,
   const value = policy?.freeBusyWeeksAhead;
   if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_FREE_BUSY_WEEKS_AHEAD;
   return Math.min(52, Math.max(1, Math.round(value)));
+}
+
+/** {@link DefaultAccessPolicyDoc.guestTicketLimits}. */
+export interface GuestTicketLimits {
+  maxLifetimeMs?: number;
+  maxBytes?: number;
 }
 
 /** {@link DefaultAccessPolicyDoc.internalMailLimits}. */
@@ -525,6 +551,8 @@ export const DEFAULT_POLICY_DEFAULTS: Required<
     | "internalMailLimits"
     | "freeBusy"
     | "mailDelegation"
+    | "guestTickets"
+    | "guestTicketLimits"
     | "freeBusyWeeksAhead"
     | "calendarShareMax"
     | "calendarShareDefault"
@@ -885,6 +913,24 @@ export function validateAccessPolicy(
     throw new Error(`mailDelegation "${String(policy.mailDelegation)}" must be "off", "members" or "rules"`);
   }
   if (
+    policy.guestTickets !== undefined &&
+    policy.guestTickets !== "off" &&
+    policy.guestTickets !== "members" &&
+    policy.guestTickets !== "rules"
+  ) {
+    throw new Error(`guestTickets "${String(policy.guestTickets)}" must be "off", "members" or "rules"`);
+  }
+  if (policy.guestTicketLimits !== undefined) {
+    for (const [key, value] of Object.entries(policy.guestTicketLimits)) {
+      if (!["maxLifetimeMs", "maxBytes"].includes(key)) {
+        throw new Error(`guestTicketLimits.${key} is unknown`);
+      }
+      if (value !== undefined && (!Number.isInteger(value) || (value as number) < 1)) {
+        throw new Error(`guestTicketLimits.${key} must be a positive integer`);
+      }
+    }
+  }
+  if (
     policy.freeBusyWeeksAhead !== undefined &&
     (!Number.isInteger(policy.freeBusyWeeksAhead) || policy.freeBusyWeeksAhead < 1 || policy.freeBusyWeeksAhead > 52)
   ) {
@@ -1157,6 +1203,8 @@ export function effectivePolicy(
     | "internalMailLimits"
     | "freeBusy"
     | "mailDelegation"
+    | "guestTickets"
+    | "guestTicketLimits"
     | "freeBusyWeeksAhead"
     | "calendarShareMax"
     | "calendarShareDefault"

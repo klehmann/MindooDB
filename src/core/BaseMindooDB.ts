@@ -3636,6 +3636,25 @@ export class BaseMindooDB implements MindooDB {
     return this.tenant.verifyEntrySignature(entry, encryptedData, { dbId: this.store.getId() });
   }
 
+  /**
+   * The verify key for an entry a guest ticket wrote (docs/accesscontrol.md
+   * §6.14), or null when it is not one: a ticket key is no grant key, so it is
+   * trusted only for the ticket's deliveries in its database.
+   */
+  private async guestTicketVerifyKey(entry: StoreEntryMetadata): Promise<CryptoKey | null> {
+    try {
+      const directory = (await this.tenant.openDirectory()) as {
+        isGuestTicketEntry?: (e: StoreEntryMetadata, dbId: string) => Promise<boolean>;
+      };
+      if (typeof directory.isGuestTicketEntry !== "function") return null;
+      if (!(await directory.isGuestTicketEntry(entry, this.store.getId()))) return null;
+      const subtle = this.tenant.getCryptoAdapter().getSubtle();
+      return await subtle.importKey("spki", this.tenant.pemToArrayBuffer(entry.createdByPublicKey), { name: "Ed25519" }, false, ["verify"]);
+    } catch {
+      return null;
+    }
+  }
+
   private async getOrImportPublicKey(
     publicKey: string,
     trustedTime?: number,
@@ -4773,8 +4792,8 @@ export class BaseMindooDB implements MindooDB {
    * After running, if any transition occurred we mark the cache metadata
    * dirty so the new visibility state survives a process restart.
    */
-  public async reconcileKeyVisibility(): Promise<void> {
-    await this.reconcileKeyVisibilityOf();
+  public async reconcileKeyVisibility(keyIds?: ReadonlySet<string>): Promise<void> {
+    await this.reconcileKeyVisibilityOf(keyIds);
   }
 
   /**
@@ -17782,7 +17801,10 @@ export class BaseMindooDB implements MindooDB {
         entry.createdByPublicKey,
         trustedTimeForTrust,
       );
-      if (!cryptoKey) {
+      // A delivery by a guest ticket (docs/accesscontrol.md §6.14) is not
+      // signed by a grant key; the tenant's entry check knows its shape.
+      const verifyKey = cryptoKey ?? (await this.guestTicketVerifyKey(entry));
+      if (!verifyKey) {
         // Author key not (yet) trusted by the directory. Remember it so a
         // later grantaccess sync can re-materialize the doc (reconcileAuthorTrust).
         this.recordPendingUntrustedAuthor(entry.createdByPublicKey, docId);
@@ -17793,7 +17815,7 @@ export class BaseMindooDB implements MindooDB {
         );
         continue;
       }
-      if (!(await this.verifyEntrySignatureWithKey(cryptoKey, entry))) {
+      if (!(await this.verifyEntrySignatureWithKey(verifyKey, entry))) {
         quarantine(meta, "invalid_signature", "signature verification failed");
         continue;
       }

@@ -87,6 +87,12 @@ export const TENANT_SETUP_DOC_ID = "tenantsetup";
 export const DEFAULT_TENANT_KEY_ID = "default";
 
 /**
+ * Key ids of guest share keys (`tenant.createGuestShareKey`): one symmetric
+ * key per document shared behind a guest link (docs/accesscontrol.md §6.14).
+ */
+export const GUEST_SHARE_KEY_ID_PREFIX = "gshare_";
+
+/**
  * Well-known database id for the per-user encryption-identity directory
  * (`userkey_*` documents). Protected by a builtin write invariant independent
  * of the ACL master switch: the admin may create/delete, only the owning
@@ -1263,6 +1269,12 @@ export interface MindooTenant {
    * "Delegation"): delegates and their rights, and the deposit keys. Fields
    * left out are kept from the previous record.
    */
+  /**
+   * A symmetric key for a document shared with a guest through a read ticket
+   * (docs/accesscontrol.md §6.14): kept in the key bag under `keyId`, returned
+   * once as `contentKey` (base64url) for the link.
+   */
+  createGuestShareKey?(): Promise<{ keyId: string; contentKey: string }>;
   publishPersonalShares?(input: {
     depositKeys?: Record<string, import("./personalShares").PersonalShareDepositKey>;
     delegates?: import("./personalShares").PersonalShareDelegate[];
@@ -4399,6 +4411,59 @@ export interface MindooTenantDirectory {
    * the team's group count. Null when there is none.
    */
   getTeamShares?(mailboxId: string): Promise<import("./teamShares").TeamSharesRecord | null>;
+  /**
+   * Guest tickets (docs/accesscontrol.md §6.14): issue one for a database of
+   * the current user (push `userdirectory` afterwards). Returns the ticket's
+   * private key once (PKCS#8, base64url) for the link.
+   */
+  createGuestTicket?(input: {
+    mode: import("./guestTickets").GuestTicketMode;
+    dbId: string;
+    docId?: string;
+    displayName: string;
+    pin: string;
+    pinKind?: import("./guestTickets").GuestTicketPinKind;
+    pinHint?: string;
+    expiresAt: number;
+    maxDocs?: number;
+    maxUses?: number;
+    maxBytes?: number;
+    pinParams?: Partial<import("./crypto/argon2id").Argon2idParams>;
+    publicKey?: string;
+  }): Promise<{
+    ticketId: string;
+    docId: string;
+    record: import("./guestTickets").GuestTicketRecord;
+    publicKey: string;
+    privateKeyPkcs8?: string;
+  }>;
+  /** Revoke a ticket the current user issued. */
+  revokeGuestTicket?(ticketId: string): Promise<void>;
+  /** Give a ticket a new PIN (also lifts a lock for wrong PINs). */
+  setGuestTicketPin?(
+    ticketId: string,
+    pin: string,
+    options?: {
+      pinKind?: import("./guestTickets").GuestTicketPinKind;
+      pinHint?: string;
+      pinParams?: Partial<import("./crypto/argon2id").Argon2idParams>;
+    },
+  ): Promise<void>;
+  /** The tickets the current user issued (or of team mailboxes they are a member of). */
+  listGuestTickets?(options?: { dbId?: string }): Promise<import("./guestTickets").GuestTicketInfo[]>;
+  /** A ticket by id, or null. */
+  getGuestTicket?(ticketId: string): Promise<import("./guestTickets").GuestTicketInfo | null>;
+  /**
+   * The ticket whose key signed an entry, or null: who delivered a document
+   * ("via secured link, PIN confirmed", display name, ticket id).
+   */
+  getGuestTicketForSigningKey?(signingKey: string): Promise<import("./guestTickets").GuestTicketInfo | null>;
+  /** Whether an entry of `dbId` is a delivery a guest ticket wrote. */
+  isGuestTicketEntry?(
+    entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string },
+    dbId: string,
+  ): Promise<boolean>;
+
   /** The delegation records that list `delegateGrantDocId` as a delegate (what was shared with that person). */
   listPersonalSharesDelegatedTo?(delegateGrantDocId: string): Promise<import("./personalShares").PersonalSharesRecord[]>;
   setGrantPersonalDatabaseRights?(
@@ -6813,7 +6878,7 @@ export interface MindooDB {
    * Optional so alternative database implementations (e.g. read-only
    * views, time-travel snapshots) can omit it.
    */
-  reconcileKeyVisibility?(): Promise<void>;
+  reconcileKeyVisibility?(keyIds?: ReadonlySet<string>): Promise<void>;
 
   /**
    * Start the L2 background warmer.

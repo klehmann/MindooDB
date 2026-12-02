@@ -84,6 +84,10 @@ Every change is signed by the device that made it, and devices belong to people 
 - Mail from a colleague must name that colleague as sender. Otherwise it goes to a separate folder instead of the inbox, and an invitation in it is not applied.
 - When a delegate sends on the owner's behalf, the gateway checks at sending time that the owner still allows it; the message goes out with the owner as author and the delegate as sender.
 
+### 3.6 Guests outside the tenant
+
+Someone without an account can send a member documents, or read a secured message, through a **guest ticket**: the member's Haven writes a small ticket into the tenant directory (a key made only for it, a PIN hash, an expiry date and limits) and sends the guest a link that carries the ticket's private key; the PIN goes over another channel. The server lets the guest in only with both, locks the ticket after five wrong PINs, and lets it do one thing: deliver sealed messages into that one mailbox (never appointments, folders or settings, at most the number of documents and bytes the ticket allows), or read that one document. The guest sees nothing else, not even what it delivered before. Mail from a guest is marked as delivered "via secured link, PIN confirmed". The tenant administrator decides whether members may issue tickets at all (off by default). Details: accesscontrol.md §6.14.
+
 ## 4. Typical flows
 
 **A message from the internet.** The mail server hands it to the gateway. The gateway looks up the recipient, seals the message with the deposit key of the recipient's mailbox, and delivers it. If the message contains an invitation, it also delivers an invitation request into the calendar. Only then does it confirm the message to the sending server.

@@ -18,6 +18,9 @@ export type { NetworkTransport, NetworkTransportConfig } from "../../core/append
 // Client-side
 export { ClientNetworkContentAddressedStore } from "./ClientNetworkContentAddressedStore";
 
+// Guest tickets (docs/accesscontrol.md §6.14): the guest's side
+export { GuestTicketSession, GuestTicketSignInError, type GuestTicketSignInOptions } from "./GuestTicketClient";
+
 // Server-side
 export { ServerNetworkContentAddressedStore } from "./ServerNetworkContentAddressedStore";
 

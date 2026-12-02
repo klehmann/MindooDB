@@ -1,4 +1,5 @@
 import type { ContentAddressedStore } from "../../core/types";
+import type { GuestTicketStatus } from "../../core/guestTickets";
 import type {
   StoreEntry,
   StoreEntryMetadata,
@@ -362,6 +363,23 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
       const existingIds = await this.transport.hasEntries(token, ids);
       this.logger.debug(`Found ${existingIds.length} existing entries`);
       return existingIds;
+    });
+  }
+
+  /**
+   * The server's state of guest tickets the current user owns
+   * (docs/accesscontrol.md §6.14): wrong PINs, whether it is locked, sign-ins,
+   * deposited documents and bytes. Tickets the user does not own are left out.
+   */
+  async getGuestTicketStatus(ticketIds: string[]): Promise<GuestTicketStatus[]> {
+    if (ticketIds.length === 0) return [];
+    const transport = this.transport;
+    if (typeof transport.getGuestTicketStatus !== "function") {
+      throw new Error("This transport does not report guest ticket status");
+    }
+    return this.withTransparentReauth("getGuestTicketStatus", async () => {
+      const token = await this.ensureAuthenticated();
+      return transport.getGuestTicketStatus!(token, ticketIds);
     });
   }
 
