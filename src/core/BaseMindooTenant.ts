@@ -22,6 +22,7 @@ import {
   ApproveAdminRequestOptions,
   ConnectToServerOptions,
   DEFAULT_TENANT_KEY_ID,
+  GUEST_SHARE_KEY_ID_PREFIX,
   PublishToServerOptions,
   PUBLIC_INFOS_KEY_ID,
   DIRECTORY_DB_ID,
@@ -795,7 +796,7 @@ export class BaseMindooTenant implements MindooTenant {
   async createGuestShareKey(): Promise<{ keyId: string; contentKey: string }> {
     const key = this.cryptoAdapter.getRandomValues(new Uint8Array(32));
     const idBytes = this.cryptoAdapter.getRandomValues(new Uint8Array(12));
-    const keyId = `gshare_${Array.from(idBytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+    const keyId = `${GUEST_SHARE_KEY_ID_PREFIX}${Array.from(idBytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
     await this.keyBag.set("doc", this.tenantId, keyId, key, Date.now());
     let binary = "";
     for (let i = 0; i < key.length; i++) binary += String.fromCharCode(key[i]);
@@ -2620,7 +2621,7 @@ export class BaseMindooTenant implements MindooTenant {
   }
 
   private async runKeyBagReconcile(): Promise<void> {
-    let sawTenantDocKeyChange = false;
+    const changedKeyIds = new Set<string>();
     let latestCursor = this.keyBagChangeCursor;
 
     // Consume every pending event so the cursor advances even for
@@ -2632,7 +2633,7 @@ export class BaseMindooTenant implements MindooTenant {
         continue;
       }
 
-      sawTenantDocKeyChange = true;
+      changedKeyIds.add(event.keyId);
       if (event.keyId === DEFAULT_TENANT_KEY_ID) {
         // The cached plaintext default key may now refer to a rotated
         // or removed version; drop it so the next access re-resolves.
@@ -2640,16 +2641,22 @@ export class BaseMindooTenant implements MindooTenant {
       }
     }
 
-    if (sawTenantDocKeyChange) {
+    if (changedKeyIds.size > 0) {
       // Notify every open live database; time-travel views are read-only
-      // historical snapshots and intentionally skip reconciliation.
+      // historical snapshots and intentionally skip reconciliation. New guest
+      // share keys (one per secured message) only concern the documents they
+      // encrypt: a full pass would unwrap every sealed document of a mail store
+      // (one RSA decryption each) each time. They are left out of the KeyBag
+      // fingerprint, so a keyed pass keeps the warm-start skip valid.
+      const onlyShareKeys = [...changedKeyIds].every((keyId) => keyId.startsWith(GUEST_SHARE_KEY_ID_PREFIX));
       for (const db of Array.from(this.databaseCache.values())) {
         if (db.isTimeTravelMode()) {
           continue;
         }
-        const reconcile = (db as unknown as { reconcileKeyVisibility?: () => Promise<void> }).reconcileKeyVisibility;
+        const reconcile = (db as unknown as { reconcileKeyVisibility?: (keyIds?: ReadonlySet<string>) => Promise<void> })
+          .reconcileKeyVisibility;
         if (typeof reconcile === "function") {
-          await reconcile.call(db);
+          await reconcile.call(db, onlyShareKeys ? changedKeyIds : undefined);
         }
       }
     }

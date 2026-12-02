@@ -4792,8 +4792,8 @@ export class BaseMindooDB implements MindooDB {
    * After running, if any transition occurred we mark the cache metadata
    * dirty so the new visibility state survives a process restart.
    */
-  public async reconcileKeyVisibility(): Promise<void> {
-    await this.reconcileKeyVisibilityOf();
+  public async reconcileKeyVisibility(keyIds?: ReadonlySet<string>): Promise<void> {
+    await this.reconcileKeyVisibilityOf(keyIds);
   }
 
   /**

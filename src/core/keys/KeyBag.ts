@@ -1,4 +1,4 @@
-import { DEFAULT_TENANT_KEY_ID, EncryptedPrivateKey } from "../types";
+import { DEFAULT_TENANT_KEY_ID, EncryptedPrivateKey, GUEST_SHARE_KEY_ID_PREFIX } from "../types";
 import { type KeyType, buildKeyDerivationSalt, buildScopedKeyId } from "./KeyContext";
 import { CryptoAdapter } from "../crypto/CryptoAdapter";
 import { DEFAULT_PBKDF2_ITERATIONS, resolvePbkdf2Iterations, resolveStoredIterations } from "../crypto/pbkdf2Iterations";
@@ -761,8 +761,11 @@ export class KeyBag {
   async getDocKeyFingerprint(tenantId: string): Promise<string> {
     const prefix = `doc:${tenantId}:`;
     const scopedIds: string[] = [];
+    // Guest share keys each open one document the owner wrote; adding one
+    // must not invalidate every database's warm-start visibility skip.
+    const shareKeys = `${prefix}${GUEST_SHARE_KEY_ID_PREFIX}`;
     for (const scopedKeyId of this.keys.keys()) {
-      if (scopedKeyId.startsWith(prefix)) {
+      if (scopedKeyId.startsWith(prefix) && !scopedKeyId.startsWith(shareKeys)) {
         scopedIds.push(scopedKeyId);
       }
     }

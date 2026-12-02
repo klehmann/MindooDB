@@ -87,6 +87,12 @@ export const TENANT_SETUP_DOC_ID = "tenantsetup";
 export const DEFAULT_TENANT_KEY_ID = "default";
 
 /**
+ * Key ids of guest share keys (`tenant.createGuestShareKey`): one symmetric
+ * key per document shared behind a guest link (docs/accesscontrol.md §6.14).
+ */
+export const GUEST_SHARE_KEY_ID_PREFIX = "gshare_";
+
+/**
  * Well-known database id for the per-user encryption-identity directory
  * (`userkey_*` documents). Protected by a builtin write invariant independent
  * of the ACL master switch: the admin may create/delete, only the owning
@@ -6872,7 +6878,7 @@ export interface MindooDB {
    * Optional so alternative database implementations (e.g. read-only
    * views, time-travel snapshots) can omit it.
    */
-  reconcileKeyVisibility?(): Promise<void>;
+  reconcileKeyVisibility?(keyIds?: ReadonlySet<string>): Promise<void>;
 
   /**
    * Start the L2 background warmer.
