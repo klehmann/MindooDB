@@ -11,6 +11,8 @@
  * - BENCH_INDEX=sqlite: keep the per-document state as rows of a
  *   DocStateTable (`<dir>/index.db`) instead of the `db-meta` checkpoint
  * - BENCH_SKIP_QUERY=1: stop after the open phases (no summary, no query)
+ * - BENCH_SUMMARY_SQL=1: keep the summary rows in a SummaryTable (SQLite file)
+ *   for the query phase, and compare SQL queries with the in-memory scan
  * - BENCH_SUMMARY_DURING_SEED=1: activate the summary before writing, so it
  *   follows the writes (auto-update) instead of being built afterwards
  *
@@ -34,6 +36,9 @@ import { DEFAULT_TENANT_KEY_ID, PUBLIC_INFOS_KEY_ID, type MindooDB, type Private
 import { InMemoryLocalCacheStore, type LocalCacheStore } from "../core/cache/LocalCacheStore";
 import { SqliteDocStateTable, withDocStateTable, type DocStateWrite } from "../core/cache/DocStateTable";
 import { DatabaseSync } from "node:sqlite";
+import { statSync } from "fs";
+import { SqliteSummaryTable, withSummaryTable } from "../core/cache/SummaryTable";
+import { setSummarySqlMinEntries } from "../core/query/executeQuery";
 import { MindooLogger, LogLevel } from "../core/logging";
 import { createViewLanguage } from "../core/expressions";
 import { MindooValue } from "../core/values";
@@ -51,6 +56,8 @@ const KEEP_DIR = process.env.BENCH_DIR;
 const INDEX_SQLITE = process.env.BENCH_INDEX === "sqlite";
 const SKIP_QUERY = process.env.BENCH_SKIP_QUERY === "1";
 const SUMMARY_DURING_SEED = process.env.BENCH_SUMMARY_DURING_SEED === "1";
+const SUMMARY_SQL = process.env.BENCH_SUMMARY_SQL === "1";
+const BENCH_SUMMARY_CONFIG = { indexes: [["folder", "receivedAt"], "receivedAt", "subject"] };
 const TENANT_ID = "bench-large";
 const gc = (globalThis as unknown as { gc?: () => void }).gc;
 
@@ -346,8 +353,17 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       // Cold open
       storeFactory = new NodeSqliteStoreFactory(dir);
       heap0 = heapMb();
+      const summaryDbPath = path.join(dir, "summary.db");
+      let summaryDb: DatabaseSync | null = null;
+      const coldCacheStore = new InMemoryLocalCacheStore();
+      const summaryCacheStore = (): LocalCacheStore => {
+        if (!SUMMARY_SQL) return coldCacheStore;
+        summaryDb = new DatabaseSync(summaryDbPath);
+        summaryDb.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+        return withSummaryTable(coldCacheStore, new SqliteSummaryTable(createNodeSqliteExecutor(summaryDb)));
+      };
       const cold = await timed(async () => {
-        tenant = (await openTenant(storeFactory, new InMemoryLocalCacheStore(), identity)).tenant;
+        tenant = (await openTenant(storeFactory, summaryCacheStore(), identity)).tenant;
         db = await tenant.openDB("mail", { autoIndexing: false } as never);
         await db.syncStoreChanges();
       });
@@ -355,13 +371,15 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
 
       // Summary
       heap0 = heapMb();
-      const summary = db.getSummaryStore!();
+      // With a summary table: the indexes the SQL queries below use.
+      const summary = SUMMARY_SQL ? db.getSummaryStore!(BENCH_SUMMARY_CONFIG) : db.getSummaryStore!();
       const stopSummary = await startProfile("summary");
       const built = await timed(async () => summary.update());
       await stopSummary("summary");
       log(`summary build: ${s(built.ms)}, ${summary.getSize()} entries, heap +${(heapMb() - heap0).toFixed(0)} MB${built.error ? `, FAILED ${built.error}` : ""}`);
 
       // Query
+      if (SUMMARY_SQL) setSummarySqlMinEntries(Number.POSITIVE_INFINITY);
       for (const [label, offset] of [["first page", 0], ["deep page", Math.floor(DOCS / 20)]] as const) {
         const q = await timed(async () =>
           db.query!({
@@ -376,6 +394,53 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
             (q.value ? `, total ${q.value.total}, rows ${q.value.rows.length}` : "") +
             (q.error ? `, FAILED ${q.error}` : ""),
         );
+      }
+      if (SUMMARY_SQL) {
+        // First write of every row to the summary table.
+        const tableFlush = await timed(async () => tenant.getCacheManager()!.flush());
+        log(`summary table flush (all rows): ${s(tableFlush.ms)}, file ${(statSync(summaryDbPath).size / 1048576).toFixed(0)} MB${tableFlush.error ? `, FAILED ${tableFlush.error}` : ""}`);
+        const queries: Array<[string, Parameters<NonNullable<MindooDB["query"]>>[0]]> = [
+          ["Inbox, receivedAt desc, limit 50", { filter: v.eq(v.field("folder"), "Inbox"), sortBy: [{ field: "receivedAt", direction: "descending" }], limit: 50 }],
+          [`Inbox, receivedAt desc, offset ${Math.floor(DOCS / 20)}`, { filter: v.eq(v.field("folder"), "Inbox"), sortBy: [{ field: "receivedAt", direction: "descending" }], offset: Math.floor(DOCS / 20), limit: 50 }],
+          ["all, subject asc, limit 50", { sortBy: [{ field: "subject" }], limit: 50 }],
+          ["unread Inbox, size desc, limit 50", { filter: v.and(v.eq(v.field("folder"), "Inbox"), v.eq(v.field("isRead"), false)), sortBy: [{ field: "size", direction: "descending" }], limit: 50 }],
+          ["size > 8000 (inexact), receivedAt desc, limit 50", { filter: v.gt(v.field("size"), 8000), sortBy: [{ field: "receivedAt", direction: "descending" }], limit: 50 }],
+          ["contains (not compiled), limit 50", { filter: v.contains(v.field("subject"), "invoice offer"), sortBy: [{ field: "receivedAt", direction: "descending" }], limit: 50 }],
+        ];
+        for (const [label, query] of queries) {
+          setSummarySqlMinEntries(Number.POSITIVE_INFINITY);
+          const scan = await timed(async () => db.query!(query));
+          setSummarySqlMinEntries(0);
+          const sql = await timed(async () => db.query!(query));
+          const same = JSON.stringify(scan.value?.rows) === JSON.stringify(sql.value?.rows) && scan.value?.total === sql.value?.total;
+          log(`  query ${label}: scan ${scan.ms.toFixed(0)} ms, sql ${sql.ms.toFixed(0)} ms, total ${sql.value?.total}${same ? "" : " — RESULTS DIFFER"}${sql.error ? `, FAILED ${sql.error}` : ""}`);
+        }
+        // One changed document: the table write before the next SQL query.
+        const changeId = (await db.getAllDocumentIds())[Math.floor(DOCS / 3)];
+        await db.changeDoc(await db.getDocument(changeId), (d) => {
+          d.getData().folder = "Inbox";
+        });
+        const afterChange = await timed(async () => db.query!(queries[0][1]));
+        log(`  query after 1 change (table write + query): ${afterChange.ms.toFixed(0)} ms`);
+        await tenant.disposeCacheManager();
+        storeFactory.close();
+        (summaryDb as DatabaseSync | null)?.close();
+
+        // Restore the summary from the table.
+        storeFactory = new NodeSqliteStoreFactory(dir);
+        tenant = (await openTenant(storeFactory, summaryCacheStore(), identity)).tenant;
+        db = await tenant.openDB("mail", { autoIndexing: false } as never);
+        await db.syncStoreChanges();
+        heap0 = heapMb();
+        const restored = await timed(async () => db.getSummaryStore!(BENCH_SUMMARY_CONFIG).update());
+        log(`summary restore from table: ${s(restored.ms)}, ${db.getSummaryStore!().getSize()} entries, heap +${(heapMb() - heap0).toFixed(0)} MB`);
+        const q = await timed(async () => db.query!(queries[0][1]));
+        log(`  first query after restore (sql): ${q.ms.toFixed(0)} ms`);
+        setSummarySqlMinEntries(2000);
+        await tenant.disposeCacheManager();
+        storeFactory.close();
+        (summaryDb as DatabaseSync | null)?.close();
+        return;
       }
       await tenant.disposeCacheManager();
       storeFactory.close();

@@ -98,7 +98,25 @@ export interface SummaryConfig {
    * the scope are dropped immediately.
    */
   idPrefixes?: string[];
+
+  /**
+   * Field indexes of the summary rows, for summaries kept in a SQLite
+   * `SummaryTable` (see docs/cachesupport.md). Each entry is a top-level
+   * field or a list of fields (a composite index, e.g.
+   * `["folder", "receivedAt"]` for "one folder, newest first"). Queries that
+   * filter a leading field with `eq` or sort by it run in SQL on the index;
+   * all others scan the summary in memory. `type` and `_lastModified` are
+   * always indexed.
+   *
+   * Indexes cost space and write time per row; declare the fields that
+   * queries filter and sort by. Changing them rewrites the rows' sort keys,
+   * but never re-extracts documents.
+   */
+  indexes?: Array<string | string[]>;
 }
+
+/** Indexes every summary table has (see {@link SummaryConfig.indexes}). */
+export const DEFAULT_SUMMARY_INDEXES: readonly string[][] = [["type"], ["_lastModified"]];
 
 /** {@link SummaryConfig} with all defaults applied. */
 export interface ResolvedSummaryConfig {
@@ -110,6 +128,28 @@ export interface ResolvedSummaryConfig {
   includeRecipients: boolean;
   /** Normalized id-prefix scope, or `null` for every document. */
   idPrefixes: string[] | null;
+  /** Declared indexes plus the defaults, without duplicates. */
+  indexes: string[][];
+}
+
+/** A field name an index can address (top level, no quotes or control characters). */
+export function isIndexableSummaryField(field: string): boolean {
+  return field.length > 0 && !field.includes(".") && !/["\\\u0000-\u001f]/.test(field) && !(field in Object.prototype);
+}
+
+function resolveIndexes(indexes: SummaryConfig["indexes"]): string[][] {
+  const result: string[][] = [];
+  const seen = new Set<string>();
+  for (const raw of [...DEFAULT_SUMMARY_INDEXES, ...(indexes ?? [])]) {
+    const fields = (typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : []).filter(
+      (field): field is string => typeof field === "string" && isIndexableSummaryField(field),
+    );
+    const key = JSON.stringify(fields);
+    if (fields.length === 0 || seen.has(key)) continue;
+    seen.add(key);
+    result.push(fields);
+  }
+  return result;
 }
 
 export const DEFAULT_SUMMARY_MAX_VALUE_BYTES = 1024;
@@ -123,6 +163,7 @@ export function resolveSummaryConfig(config?: SummaryConfig): ResolvedSummaryCon
     includeAttachments: config?.includeAttachments ?? true,
     includeRecipients: config?.includeRecipients ?? true,
     idPrefixes: normalizeDocIdPrefixes(config?.idPrefixes)?.sort() ?? null,
+    indexes: resolveIndexes(config?.indexes),
   };
 }
 
@@ -182,6 +223,11 @@ export function sanitizeSummaryConfig(value: unknown): SummaryConfig | undefined
   const idPrefixes = stringList(raw.idPrefixes);
   if (idPrefixes) {
     config.idPrefixes = idPrefixes;
+  }
+  if (Array.isArray(raw.indexes)) {
+    config.indexes = raw.indexes.flatMap((item): Array<string | string[]> =>
+      typeof item === "string" ? [item] : Array.isArray(item) ? [stringList(item) ?? []] : [],
+    );
   }
   return config;
 }

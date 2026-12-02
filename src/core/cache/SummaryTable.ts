@@ -1,0 +1,393 @@
+import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
+import type { LocalCacheStore } from "./LocalCacheStore";
+import { getDocStateTable } from "./DocStateTable";
+import type { DocumentSummaryEntry } from "../indexing/summary/types";
+import { collationKey, type CollationName } from "../collation/collationKey";
+import { deviceCollation, EMPTY_SORT_KEY, summarySortKey } from "../indexing/summary/summarySortKey";
+
+/**
+ * SQL of an indexed field: the `last_modified` column, or the field's sort
+ * key. Query SQL must use the same expression for SQLite to use the index.
+ */
+export function summaryIndexColumn(field: string): string {
+  return field === "_lastModified" ? "last_modified" : `json_extract(sort_keys, '$."${field}"')`;
+}
+
+/** Short stable name part for an index (FNV-1a of its columns). */
+function indexNameHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+/**
+ * Row storage for the summary buffer (see DocumentSummaryStore): one row per
+ * document with its summary fields, instead of encrypted bucket snapshots
+ * and journal segments. Queries can then filter and sort in SQL (see
+ * `summarySql.ts`) instead of scanning every entry in JavaScript.
+ *
+ * The rows are not encrypted by MindooDB: the table belongs in an encrypted
+ * database (SQLCipher) on devices, like the {@link DocStateTable}.
+ */
+export interface SummaryTableWrite {
+  /** The summary's meta record (cursor, configuration, sequences), as JSON. */
+  metaJson: string;
+  /** Entries to insert or replace. */
+  upserts: DocumentSummaryEntry[];
+  /** Documents whose rows are removed. */
+  deletes: string[];
+  /** Remove every other row of the summary first. */
+  replaceAll: boolean;
+  /** Fields whose sort keys the rows carry (the same for every write of the rows). */
+  sortFields: string[];
+  /** Indexes of the summary: lists of fields (`_lastModified` for the column). */
+  indexes: string[][];
+}
+
+/** A filter and order compiled to SQL over the table's columns (see summarySql.ts). */
+export interface SummaryTableSelect {
+  /** SQL condition (no `WHERE`), or `null` for every row. */
+  where: string | null;
+  params: SqliteValue[];
+  /** SQL `ORDER BY` terms, or `null` for no particular order. */
+  orderBy: string | null;
+  limit?: number;
+  offset?: number;
+}
+
+export interface SummaryTable {
+  /** Collation of the stored sort keys. */
+  readonly collation: CollationName;
+  /**
+   * The meta record, or `null` when the summary has no rows here, with the
+   * `sortFields` the rows carry keys for. `null` sort fields: the keys were
+   * written with another collation (the device locale changed) and must be
+   * rewritten before queries can use them.
+   */
+  readMeta(summaryKey: string): Promise<{ metaJson: string; sortFields: string[] | null } | null>;
+  /** Up to `limit` entries ordered by document id, after `afterDocId` (`null` = from the start). */
+  readEntries(summaryKey: string, afterDocId: string | null, limit: number): Promise<DocumentSummaryEntry[]>;
+  write(summaryKey: string, change: SummaryTableWrite): Promise<void>;
+  /** Document ids of the rows matching `select`, in its order. */
+  selectDocIds(summaryKey: string, select: SummaryTableSelect): Promise<string[]>;
+  /** Number of rows matching `select.where`. */
+  count(summaryKey: string, select: SummaryTableSelect): Promise<number>;
+  clear(summaryKey: string): Promise<void>;
+  clearAll(): Promise<void>;
+  /** The query plan for `select`, one line per step (for tests and benchmarks). */
+  explain?(summaryKey: string, select: SummaryTableSelect): Promise<string[]>;
+}
+
+/** A {@link LocalCacheStore} that also offers a {@link SummaryTable}. */
+export interface SummaryCapableCacheStore extends LocalCacheStore {
+  getSummaryTable(): SummaryTable | null;
+}
+
+export function getSummaryTable(store: LocalCacheStore | null | undefined): SummaryTable | null {
+  const capable = store as Partial<SummaryCapableCacheStore> | null | undefined;
+  return typeof capable?.getSummaryTable === "function" ? capable.getSummaryTable() : null;
+}
+
+/**
+ * Adds a {@link SummaryTable} to a cache store, for the factory's
+ * `localCacheStore`. A DocStateTable of `store` is kept (combine with
+ * `withDocStateTable` in either order).
+ */
+export function withSummaryTable(store: LocalCacheStore, table: SummaryTable): SummaryCapableCacheStore {
+  const docStateTable = getDocStateTable(store);
+  return {
+    get: (type, id) => store.get(type, id),
+    getMany: (type, ids) => store.getMany(type, ids),
+    put: (type, id, value) => store.put(type, id, value),
+    delete: (type, id) => store.delete(type, id),
+    list: (type) => store.list(type),
+    clear: async () => {
+      await store.clear();
+      await table.clearAll();
+    },
+    getSummaryTable: () => table,
+    ...(docStateTable ? { getDocStateTable: () => docStateTable } : {}),
+  } as SummaryCapableCacheStore;
+}
+
+export interface SqliteSummaryTableOptions {
+  /** Prefix for the table names, so the table can share a database. */
+  tablePrefix?: string;
+  /** See `SqlBackendOptions.explicitTransactions`. */
+  explicitTransactions?: boolean;
+  /** Rows per multi-row INSERT. */
+  insertBatchRows?: number;
+  /** Collation of the sort keys (default: the device locale, like `compareValues`). */
+  collation?: CollationName;
+}
+
+/**
+ * {@link SummaryTable} on SQLite. Each row keeps the fields as JSON
+ * (`fields`) and, for sorting, one sort key per field (`sort_keys`, see
+ * `summarySortKey`) plus a key of the document id (`doc_key`) that orders
+ * ties like `localeCompare` does in the in-memory path.
+ */
+export class SqliteSummaryTable implements SummaryTable {
+  readonly collation: CollationName;
+  private readonly prefix: string;
+  private readonly explicitTransactions: boolean;
+  private readonly insertBatchRows: number;
+  private initialized: Promise<void> | null = null;
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    private readonly executor: SqliteExecutor,
+    options: SqliteSummaryTableOptions = {},
+  ) {
+    this.prefix = options.tablePrefix ?? "";
+    if (!/^[A-Za-z0-9_]*$/.test(this.prefix)) {
+      throw new Error(`Invalid SQLite table prefix: ${this.prefix}`);
+    }
+    this.explicitTransactions = options.explicitTransactions !== false;
+    this.insertBatchRows = Math.max(1, options.insertBatchRows ?? 50);
+    this.collation = options.collation ?? deviceCollation();
+  }
+
+  /** Name of the row table, for SQL built by summarySql.ts. */
+  get rowTable(): string {
+    return `${this.prefix}summary_row`;
+  }
+
+  private init(): Promise<void> {
+    if (!this.initialized) {
+      const p = this.prefix;
+      this.initialized = this.executor.exec(`
+CREATE TABLE IF NOT EXISTS ${p}summary_meta (
+  summary_key TEXT PRIMARY KEY NOT NULL,
+  meta_json TEXT NOT NULL,
+  collation TEXT NOT NULL,
+  sort_fields TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ${p}summary_row (
+  summary_key TEXT NOT NULL,
+  doc_id TEXT NOT NULL,
+  doc_key TEXT NOT NULL,
+  change_seq INTEGER NOT NULL,
+  update_seq INTEGER,
+  last_modified INTEGER NOT NULL,
+  key_id TEXT,
+  fields TEXT NOT NULL,
+  sort_keys TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ${p}summary_row_doc ON ${p}summary_row (summary_key, doc_id);
+CREATE TABLE IF NOT EXISTS ${p}summary_index (
+  summary_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  PRIMARY KEY (summary_key, name)
+);
+`);
+    }
+    return this.initialized;
+  }
+
+  /** Runs `work` after every earlier call settled (one writer at a time). */
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(work, work);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  async readMeta(summaryKey: string): Promise<{ metaJson: string; sortFields: string[] | null } | null> {
+    await this.init();
+    return this.enqueue(async () => {
+      const row = await this.executor.get(
+        `SELECT meta_json, collation, sort_fields FROM ${this.prefix}summary_meta WHERE summary_key = ?`,
+        [summaryKey],
+      );
+      if (!row) return null;
+      // Sort keys of another collation (the device locale changed) do not
+      // order like this one: the summary rewrites every row.
+      return {
+        metaJson: String(row.meta_json),
+        sortFields: String(row.collation) === this.collation ? (JSON.parse(String(row.sort_fields)) as string[]) : null,
+      };
+    });
+  }
+
+  async readEntries(summaryKey: string, afterDocId: string | null, limit: number): Promise<DocumentSummaryEntry[]> {
+    await this.init();
+    const rows = await this.enqueue(() =>
+      this.executor.all(
+        `SELECT doc_id, change_seq, update_seq, last_modified, key_id, fields FROM ${this.rowTable} ` +
+          `WHERE summary_key = ? AND doc_id > ? ORDER BY doc_id LIMIT ?`,
+        [summaryKey, afterDocId ?? "", limit],
+      ),
+    );
+    return rows.map((row) => {
+      const entry: DocumentSummaryEntry = {
+        docId: String(row.doc_id),
+        fields: JSON.parse(String(row.fields)) as Record<string, unknown>,
+        lastModified: Number(row.last_modified),
+        changeSeq: Number(row.change_seq),
+        decryptionKeyId: row.key_id === null || row.key_id === undefined ? null : String(row.key_id),
+      };
+      if (row.update_seq !== null && row.update_seq !== undefined) entry.updateSeq = Number(row.update_seq);
+      return entry;
+    });
+  }
+
+  async write(summaryKey: string, change: SummaryTableWrite): Promise<void> {
+    await this.init();
+    const p = this.prefix;
+    // Encode outside the transaction (collation keys cost a few µs each).
+    const encoded = change.upserts.map((entry) => this.encodeRow(summaryKey, entry, change.sortFields));
+    await this.enqueue(async () => {
+      if (this.explicitTransactions) {
+        await this.executor.exec("BEGIN IMMEDIATE");
+      }
+      try {
+        if (change.replaceAll) {
+          await this.executor.run(`DELETE FROM ${this.rowTable} WHERE summary_key = ?`, [summaryKey]);
+        } else {
+          for (const docId of change.deletes) {
+            await this.executor.run(`DELETE FROM ${this.rowTable} WHERE summary_key = ? AND doc_id = ?`, [summaryKey, docId]);
+          }
+        }
+        for (let i = 0; i < encoded.length; i += this.insertBatchRows) {
+          const batch = encoded.slice(i, i + this.insertBatchRows);
+          const params: SqliteValue[] = [];
+          for (const row of batch) params.push(...row);
+          await this.executor.run(
+            `INSERT OR REPLACE INTO ${this.rowTable} ` +
+              `(summary_key, doc_id, doc_key, change_seq, update_seq, last_modified, key_id, fields, sort_keys) VALUES ` +
+              new Array(batch.length).fill("(?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", "),
+            params,
+          );
+        }
+        await this.executor.run(
+          `INSERT OR REPLACE INTO ${p}summary_meta (summary_key, meta_json, collation, sort_fields) VALUES (?, ?, ?, ?)`,
+          [summaryKey, change.metaJson, this.collation, JSON.stringify(change.sortFields)],
+        );
+        await this.syncIndexes(summaryKey, change.indexes);
+        if (this.explicitTransactions) {
+          await this.executor.exec("COMMIT");
+        }
+      } catch (error) {
+        if (this.explicitTransactions) {
+          await this.executor.exec("ROLLBACK").catch(() => undefined);
+        }
+        throw error;
+      }
+    });
+  }
+
+  /** Indexes known to exist, per summary (as their names). */
+  private readonly indexState = new Map<string, string>();
+
+  /**
+   * Create the indexes a summary declares and drop those no summary uses
+   * anymore (runs inside the write transaction).
+   */
+  private async syncIndexes(summaryKey: string, indexes: string[][]): Promise<void> {
+    const wanted = new Map<string, string>();
+    for (const fields of indexes) {
+      const columns = fields.map((field) => summaryIndexColumn(field));
+      const name = `${this.prefix}summary_ix_${indexNameHash(columns.join(","))}`;
+      wanted.set(name, `CREATE INDEX IF NOT EXISTS ${name} ON ${this.rowTable} (summary_key, ${columns.join(", ")})`);
+    }
+    const state = [...wanted.keys()].sort().join(",");
+    if (this.indexState.get(summaryKey) === state) return;
+    const registered = (
+      await this.executor.all(`SELECT name FROM ${this.prefix}summary_index WHERE summary_key = ?`, [summaryKey])
+    ).map((row) => String(row.name));
+    for (const [name, ddl] of wanted) {
+      if (!registered.includes(name)) {
+        await this.executor.exec(ddl);
+        await this.executor.run(`INSERT OR IGNORE INTO ${this.prefix}summary_index (summary_key, name) VALUES (?, ?)`, [summaryKey, name]);
+      }
+    }
+    for (const name of registered) {
+      if (wanted.has(name)) continue;
+      await this.executor.run(`DELETE FROM ${this.prefix}summary_index WHERE summary_key = ? AND name = ?`, [summaryKey, name]);
+      const users = await this.executor.get(`SELECT count(*) AS n FROM ${this.prefix}summary_index WHERE name = ?`, [name]);
+      if (Number(users?.n ?? 0) === 0) await this.executor.exec(`DROP INDEX IF EXISTS ${name}`);
+    }
+    this.indexState.set(summaryKey, state);
+  }
+
+  private encodeRow(summaryKey: string, entry: DocumentSummaryEntry, sortFields: string[]): SqliteValue[] {
+    // Every sort field gets a key (missing fields the key of empty values),
+    // so the index expressions need no fallback.
+    const sortKeys: Record<string, string> = {};
+    for (const field of sortFields) {
+      sortKeys[field] = summarySortKey(entry.fields[field], this.collation) ?? EMPTY_SORT_KEY;
+    }
+    return [
+      summaryKey,
+      entry.docId,
+      collationKey(entry.docId, this.collation, 3),
+      entry.changeSeq,
+      entry.updateSeq ?? null,
+      entry.lastModified,
+      entry.decryptionKeyId,
+      JSON.stringify(entry.fields),
+      JSON.stringify(sortKeys),
+    ];
+  }
+
+  async selectDocIds(summaryKey: string, select: SummaryTableSelect): Promise<string[]> {
+    await this.init();
+    const { sql, params } = this.selectSql(summaryKey, select);
+    const rows = await this.enqueue(() => this.executor.all(sql, params));
+    return rows.map((row) => String(row.doc_id));
+  }
+
+  private selectSql(summaryKey: string, select: SummaryTableSelect): { sql: string; params: SqliteValue[] } {
+    let sql = `SELECT doc_id FROM ${this.rowTable} WHERE summary_key = ?`;
+    const params: SqliteValue[] = [summaryKey];
+    if (select.where) {
+      sql += ` AND (${select.where})`;
+      params.push(...select.params);
+    }
+    if (select.orderBy) sql += ` ORDER BY ${select.orderBy}`;
+    if (select.limit !== undefined || select.offset !== undefined) {
+      sql += ` LIMIT ? OFFSET ?`;
+      params.push(select.limit ?? -1, select.offset ?? 0);
+    }
+    return { sql, params };
+  }
+
+  async count(summaryKey: string, select: SummaryTableSelect): Promise<number> {
+    await this.init();
+    let sql = `SELECT count(*) AS n FROM ${this.rowTable} WHERE summary_key = ?`;
+    const params: SqliteValue[] = [summaryKey];
+    if (select.where) {
+      sql += ` AND (${select.where})`;
+      params.push(...select.params);
+    }
+    const row = await this.enqueue(() => this.executor.get(sql, params));
+    return Number(row?.n ?? 0);
+  }
+
+  async clear(summaryKey: string): Promise<void> {
+    await this.init();
+    await this.enqueue(async () => {
+      await this.executor.run(`DELETE FROM ${this.rowTable} WHERE summary_key = ?`, [summaryKey]);
+      await this.executor.run(`DELETE FROM ${this.prefix}summary_meta WHERE summary_key = ?`, [summaryKey]);
+    });
+  }
+
+  async clearAll(): Promise<void> {
+    await this.init();
+    await this.enqueue(async () => {
+      await this.executor.run(`DELETE FROM ${this.rowTable}`);
+      await this.executor.run(`DELETE FROM ${this.prefix}summary_meta`);
+    });
+  }
+
+  /** The query plan SQLite chooses for `select` (for tests and benchmarks). */
+  async explain(summaryKey: string, select: SummaryTableSelect): Promise<string[]> {
+    await this.init();
+    const { sql, params } = this.selectSql(summaryKey, select);
+    const rows = await this.enqueue(() => this.executor.all(`EXPLAIN QUERY PLAN ${sql}`, params));
+    return rows.map((row) => String(row.detail));
+  }
+}
