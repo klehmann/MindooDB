@@ -319,7 +319,7 @@ const result = await db.query({
   fields: ["due", "owner"],       // optional projection
 });
 
-// result: { rows: [{ docId, fields, lastModified }], total, coverage }
+// result: { rows: [{ docId, fields, lastModified }], total, coverage, nextCursor? }
 ```
 
 The filter IS an expression of the **MindooDB expression language** (the same
@@ -342,6 +342,30 @@ exactly like a correct query over data that isn't there.
 
 Sort keys are either summary field paths or expressions
 (`{ expression: v.mul(v.field("amount"), -1) }`).
+
+### Paging through large results: `after` / `nextCursor`
+
+`offset` paging selects every skipped row again, so page 1,000 of a large
+result costs a thousand pages of work. Keyset paging continues right after the
+last row of the previous page instead:
+
+```typescript
+let page = await db.query({ filter, sortBy: [{ field: "due" }], limit: 100 });
+while (page.nextCursor) {
+  page = await db.query({ filter, sortBy: [{ field: "due" }], limit: 100, after: page.nextCursor });
+}
+```
+
+- `nextCursor` is returned when the query had a `limit` and more rows follow.
+  It is an opaque string; pass it back unchanged.
+- The next query must use the same `sortBy` (a cursor for another order is
+  rejected); `filter`, `fields` and `limit` may change.
+- Rows with equal sort values are ordered by document id, so no row is skipped
+  or repeated between pages. A paged query without `sortBy` is ordered by
+  document id.
+- Cursors stay valid while documents change: a row that moves in front of the
+  cursor is not returned again, one that moves behind it shows up later.
+- `total` stays the number of all matches, independent of `after`.
 
 ### Restricting a query to id prefixes: `idPrefix`
 

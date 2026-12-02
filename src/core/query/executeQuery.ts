@@ -1,4 +1,6 @@
 import { matchesAnyDocIdPrefix, normalizeDocIdPrefixes } from "../utils/idGeneration";
+import { selectTopK } from "./topK";
+import { decodeQueryCursor, encodeQueryCursor } from "./queryCursor";
 import { isIdPrefixFilterCoveredByScope } from "../indexing/summary/types";
 import type { MindooDB, MindooDoc } from "../types";
 import type { MindooDBAppExpression } from "../expressions/types";
@@ -203,17 +205,43 @@ function sortAndPage(
   candidates: CandidateRow[],
   query: ParsedMindooQuery,
   sortKeys: MindooQuerySortKey[]
-): { rows: MindooQueryRow[]; total: number; paged: CandidateRow[] } {
-  if (sortKeys.length > 0) {
-    candidates.sort((left, right) => compareCandidates(left, right, sortKeys));
-  }
-
+): { rows: MindooQueryRow[]; total: number; paged: CandidateRow[]; nextCursor?: string } {
   const total = candidates.length;
   const offset = Math.max(0, query.offset ?? 0);
   const limit = query.limit;
-  const paged = limit === undefined
-    ? candidates.slice(offset)
-    : candidates.slice(offset, offset + Math.max(0, limit));
+  const compare = (left: CandidateRow, right: CandidateRow) => compareCandidates(left, right, sortKeys);
+
+  // Keyset paging: continue right after the last row of the previous page.
+  let remaining = candidates;
+  if (query.after !== undefined) {
+    const position = decodeQueryCursor(query.after, sortKeys);
+    const anchor = { ...position, fields: {}, lastModified: 0, evaluationDoc: {} } as CandidateRow;
+    remaining = candidates.filter((candidate) => compare(candidate, anchor) > 0);
+  }
+
+  let paged: CandidateRow[];
+  // A page needs a total order to be continued: without sortBy it is the
+  // document id (compareCandidates' tie-breaker).
+  if (limit !== undefined || query.after !== undefined) {
+    if (limit !== undefined) {
+      // Only the rows up to the end of the page need an order: select them
+      // with a bounded heap instead of sorting every candidate.
+      paged = selectTopK(remaining, offset + Math.max(0, limit), compare).slice(offset);
+    } else {
+      paged = remaining.slice().sort(compare).slice(offset);
+    }
+  } else {
+    if (sortKeys.length > 0) {
+      remaining.sort(compare);
+    }
+    paged = remaining.slice(offset);
+  }
+
+  let nextCursor: string | undefined;
+  const last = paged[paged.length - 1];
+  if (limit !== undefined && last && remaining.length > offset + paged.length) {
+    nextCursor = encodeQueryCursor(sortKeys, { sortValues: last.sortValues, docId: last.docId });
+  }
 
   return {
     rows: paged.map(({ docId, fields, lastModified, textScore }) =>
@@ -223,6 +251,7 @@ function sortAndPage(
     ),
     total,
     paged,
+    nextCursor,
   };
 }
 
@@ -351,7 +380,7 @@ export async function executeQuery(
     });
   }
 
-  const { rows, total, paged } = sortAndPage(candidates, query, sortKeys);
+  const { rows, total, paged, nextCursor } = sortAndPage(candidates, query, sortKeys);
   // Coverage is the minimum of the summary and full-text coverage: while
   // either side is still backfilling, results may be incomplete.
   let coverage: MindooQueryResult["coverage"] =
@@ -379,7 +408,7 @@ export async function executeQuery(
     coverage = mergeCoverage(coverage, includeCoverage);
   }
 
-  return { rows, total, coverage };
+  return nextCursor === undefined ? { rows, total, coverage } : { rows, total, coverage, nextCursor };
 }
 
 /** Resolve the plaintext for every `decrypt` node before evaluating a document. */
@@ -494,6 +523,8 @@ async function executeFullScanQuery(
     });
   }
 
-  const { rows, total: matchTotal } = sortAndPage(candidates, query, sortKeys);
-  return { rows, total: matchTotal, coverage: "full-scan" };
+  const { rows, total: matchTotal, nextCursor } = sortAndPage(candidates, query, sortKeys);
+  return nextCursor === undefined
+    ? { rows, total: matchTotal, coverage: "full-scan" }
+    : { rows, total: matchTotal, coverage: "full-scan", nextCursor };
 }
