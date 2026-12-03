@@ -4,6 +4,8 @@
  * Expo/RN wraps `expo-sqlite` or `op-sqlite`. Node tests wrap `node:sqlite` or
  * the in-process memory driver. The browser bundle must not import this module.
  */
+import { migrateSchema } from "./sqliteSchema";
+
 export type SqliteValue = string | number | null | Uint8Array;
 
 export interface SqliteExecutor {
@@ -191,7 +193,15 @@ export function createSqlBackend(executor: SqliteExecutor, options: SqlBackendOp
 
   return {
     async init() {
-      await executor.exec(schema(prefix));
+      // Store files hold real data: a format too new for this code is
+      // refused (the file stays as it is), never dropped. Keep steps
+      // additive so older builds can still open the file.
+      await migrateSchema(executor, {
+        prefix,
+        component: "store",
+        onIncompatible: "fail",
+        steps: [{ version: 1, run: (target) => target.exec(schema(prefix)) }],
+      });
       if (external) {
         await executor.exec(
           `CREATE TABLE IF NOT EXISTS ${prefix}content_external (content_hash TEXT PRIMARY KEY NOT NULL);`,

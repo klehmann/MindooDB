@@ -1,5 +1,6 @@
 import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
 import type { LocalCacheStore } from "./LocalCacheStore";
+import { migrateSchema } from "../appendonlystores/sqlite/sqliteSchema";
 
 export interface SqliteLocalCacheStoreOptions {
   /** Prefix for the table name, so the store can share a database. */
@@ -22,6 +23,7 @@ const MAX_CHAR = "\u{10FFFF}";
  */
 export class SqliteLocalCacheStore implements LocalCacheStore {
   private readonly table: string;
+  private readonly prefix: string;
   private readonly readBatchSize: number;
   private initialized: Promise<void> | null = null;
 
@@ -33,20 +35,35 @@ export class SqliteLocalCacheStore implements LocalCacheStore {
     if (!/^[A-Za-z0-9_]*$/.test(prefix)) {
       throw new Error(`Invalid SQLite table prefix: ${prefix}`);
     }
+    this.prefix = prefix;
     this.table = `${prefix}cache_record`;
     this.readBatchSize = Math.max(1, options.readBatchSize ?? 500);
   }
 
   private init(): Promise<void> {
     if (!this.initialized) {
-      this.initialized = this.executor.exec(`
-CREATE TABLE IF NOT EXISTS ${this.table} (
+      const table = this.table;
+      this.initialized = migrateSchema(this.executor, {
+        prefix: this.prefix,
+        component: "cache_record",
+        // Cache records: written again when their format is too new.
+        onIncompatible: "reset",
+        drop: (executor) => executor.exec(`DROP TABLE IF EXISTS ${table}`),
+        steps: [
+          {
+            version: 1,
+            run: (executor) =>
+              executor.exec(`
+CREATE TABLE IF NOT EXISTS ${table} (
   type TEXT NOT NULL,
   id TEXT NOT NULL,
   value BLOB NOT NULL,
   PRIMARY KEY (type, id)
 );
-`);
+`),
+          },
+        ],
+      });
     }
     return this.initialized;
   }

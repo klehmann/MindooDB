@@ -1,5 +1,6 @@
 import type { SqliteExecutor } from "../appendonlystores/sqlite/SqliteDriver";
 import { listCacheIds, type LocalCacheStore } from "./LocalCacheStore";
+import { addColumnIfMissing, migrateSchema } from "../appendonlystores/sqlite/sqliteSchema";
 
 /**
  * Per-document state a database keeps between opens: its changefeed index
@@ -298,7 +299,21 @@ export class SqliteDocStateTable implements DocStateTable {
   private init(): Promise<void> {
     if (!this.initialized) {
       const p = this.prefix;
-      this.initialized = this.executor.exec(`
+      this.initialized = migrateSchema(this.executor, {
+        prefix: p,
+        component: "doc_state",
+        // A cache: rebuilt from the store when its format is too new.
+        onIncompatible: "reset",
+        drop: async (executor) => {
+          for (const table of ["doc_state", "doc_state_meta", "doc_state_pack", "doc_state_pack_changes"]) {
+            await executor.exec(`DROP TABLE IF EXISTS ${p}${table}`);
+          }
+        },
+        steps: [
+          {
+            version: 1,
+            run: (executor) =>
+              executor.exec(`
 CREATE TABLE IF NOT EXISTS ${p}doc_state_meta (
   db_key TEXT PRIMARY KEY NOT NULL,
   meta_json TEXT NOT NULL
@@ -315,6 +330,13 @@ CREATE TABLE IF NOT EXISTS ${p}doc_state (
   PRIMARY KEY (db_key, doc_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ${p}idx_doc_state_seq ON ${p}doc_state(db_key, change_seq, doc_id);
+`),
+          },
+          {
+            // Packed snapshot: row_version tells which write a row came from.
+            version: 2,
+            run: async (executor) => {
+              await executor.exec(`
 CREATE TABLE IF NOT EXISTS ${p}doc_state_pack (
   db_key TEXT PRIMARY KEY NOT NULL,
   version INTEGER NOT NULL,
@@ -324,15 +346,12 @@ CREATE TABLE IF NOT EXISTS ${p}doc_state_pack_changes (
   db_key TEXT PRIMARY KEY NOT NULL,
   changed INTEGER NOT NULL
 );
-`).then(async () => {
-        // row_version: which write a row came from (rows after the snapshot).
-        const columns = await this.executor.all(`PRAGMA table_info(${p}doc_state)`);
-        if (!columns.some((column) => String(column.name) === "row_version")) {
-          await this.executor.exec(`ALTER TABLE ${p}doc_state ADD COLUMN row_version INTEGER NOT NULL DEFAULT 0`);
-        }
-        await this.executor.exec(
-          `CREATE INDEX IF NOT EXISTS ${p}idx_doc_state_version ON ${p}doc_state(db_key, row_version)`,
-        );
+`);
+              await addColumnIfMissing(executor, `${p}doc_state`, "row_version", "INTEGER NOT NULL DEFAULT 0");
+              await executor.exec(`CREATE INDEX IF NOT EXISTS ${p}idx_doc_state_version ON ${p}doc_state(db_key, row_version)`);
+            },
+          },
+        ],
       });
     }
     return this.initialized;

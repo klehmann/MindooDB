@@ -40,3 +40,11 @@ export {
   type SqlRpcServerBytes,
   type SqlRpcServerOptions,
 } from "../core/appendonlystores/rpc/SqlRpc";
+// Schema versions of the SQLite tables (see sqliteSchema.ts).
+export {
+  SchemaTooNewError,
+  addColumnIfMissing,
+  migrateSchema,
+  type SchemaOptions,
+  type SchemaStep,
+} from "../core/appendonlystores/sqlite/sqliteSchema";

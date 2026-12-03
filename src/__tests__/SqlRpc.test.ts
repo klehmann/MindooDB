@@ -142,10 +142,12 @@ describe("SQL over RPC", () => {
 
     const docState = new SqliteDocStateTable(executor("doc_state"), { snapshotMinRows: 2 });
     const rows = [row("a", 1), row("b", 2), row("c", 3)];
+    // Schema setup first (its round trips happen once per connection).
+    await docState.readMeta("db");
     calls.length = 0;
     await docState.write("db", { metaJson: "{\"m\":1}", upserts: rows, deletes: [], replaceAll: true, snapshot: rows });
-    // Schema setup aside, one write is a handful of round trips.
-    expect(calls.length).toBeLessThanOrEqual(8);
+    // One write is a handful of round trips.
+    expect(calls.length).toBeLessThanOrEqual(5);
     expect(await docState.readMeta("db")).toBe("{\"m\":1}");
     expect(await docState.readSnapshot("db")).toEqual(rows);
 

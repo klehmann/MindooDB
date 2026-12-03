@@ -2,6 +2,7 @@ import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/Sql
 import { listCacheIds, type LocalCacheStore } from "./LocalCacheStore";
 import { getDocStateTable } from "./DocStateTable";
 import { getSummaryTable } from "./SummaryTable";
+import { migrateSchema } from "../appendonlystores/sqlite/sqliteSchema";
 
 /**
  * Storage of a full-text index in SQLite FTS5 (see DocumentFullTextIndex):
@@ -122,13 +123,46 @@ export class SqliteFulltextTable implements FulltextTable {
 
   private init(): Promise<void> {
     if (!this.initialized) {
-      this.initialized = this.executor.exec(`
-CREATE TABLE IF NOT EXISTS ${this.prefix}fts_meta (
+      const p = this.prefix;
+      this.initialized = migrateSchema(this.executor, {
+        prefix: p,
+        component: "fulltext",
+        // A cache: indexed again when its format is too new.
+        onIncompatible: "reset",
+        drop: async (executor) => {
+          // Each index: an FTS5 table (dropping it drops its shadow tables)
+          // and its doc-id table; then the meta records.
+          const tables = (await executor.all(`SELECT name, sql FROM sqlite_master WHERE type = 'table'`)).map((row) => ({
+            name: String(row.name),
+            sql: String(row.sql ?? ""),
+          }));
+          const own = (name: string) => name.startsWith(`${p}fts_`);
+          for (const table of tables) {
+            if (own(table.name) && /^CREATE VIRTUAL TABLE/i.test(table.sql)) {
+              await executor.exec(`DROP TABLE IF EXISTS ${table.name}`);
+            }
+          }
+          for (const table of tables) {
+            if (own(table.name) && (table.name.endsWith("_doc") || table.name === `${p}fts_meta`)) {
+              await executor.exec(`DROP TABLE IF EXISTS ${table.name}`);
+            }
+          }
+          this.created.clear();
+        },
+        steps: [
+          {
+            version: 1,
+            run: (executor) =>
+              executor.exec(`
+CREATE TABLE IF NOT EXISTS ${p}fts_meta (
   index_key TEXT PRIMARY KEY NOT NULL,
   meta_json TEXT NOT NULL,
   fields TEXT NOT NULL
 );
-`);
+`),
+          },
+        ],
+      });
     }
     return this.initialized;
   }

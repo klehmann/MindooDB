@@ -561,6 +561,13 @@ export {
   type StoreRpcTarget,
 } from "./appendonlystores/rpc/RpcContentAddressedStore";
 export {
+  SchemaTooNewError,
+  addColumnIfMissing,
+  migrateSchema,
+  type SchemaOptions,
+  type SchemaStep,
+} from "./appendonlystores/sqlite/sqliteSchema";
+export {
   RpcSqliteExecutor,
   SqlRpcServer,
   isSqlRpcRequest,
