@@ -109,6 +109,7 @@ The checkpoint above is one value that is rewritten on every flush and parsed on
 - table `doc_state`: index entry (`changeSeq`, `lastModified`, deleted/witness/access flags, key id) and the L2 bookkeeping (`l2RecordChangeSeqs`, `l2DeltaCounts`) of each document
 - table `doc_state_meta`: the rest of the checkpoint (cursor, `nextChangeSeq`, epoch, small maps), a few KB
 - a flush writes the meta and the rows of documents that changed since the last flush, in one transaction
+- every so often (from 2,000 rows, then after more than 1,000 or 10 % changed rows) a flush also writes all rows as one packed snapshot (table `doc_state_pack`); an open reads the snapshot plus the rows written after it (`row_version`) instead of a row per document: about 1 s instead of 2.7 s at a million documents. Removing rows drops the snapshot until the next one
 - `automergeHashToEntryId` is not persisted: after an open it is read from the store per document, when that document is changed for the first time
 - switching works both ways: an existing `db-meta` checkpoint is restored and written as rows (then deleted); without a table, a database whose state lives in rows is rebuilt from the store once
 - stores without cursor scan and time-travel snapshots keep the checkpoint

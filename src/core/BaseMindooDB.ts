@@ -3258,8 +3258,19 @@ export class BaseMindooDB implements MindooDB {
           }
         }
       }
+      // Every so often all rows also go into one packed snapshot: an open
+      // reads it instead of a row per document (see readSnapshot).
+      let snapshot: DocStateRow[] | undefined;
+      if (table.wantsSnapshot?.(prefix, this.index.size)) {
+        snapshot = replaceAll ? upserts : [];
+        if (!replaceAll) {
+          for (const entry of this.index.values()) {
+            snapshot.push(this.buildDocStateRow(entry.docId)!);
+          }
+        }
+      }
       const metaJson = JSON.stringify(this.buildMetadataCheckpoint(true));
-      await table.write(prefix, { metaJson, upserts, deletes, replaceAll });
+      await table.write(prefix, { metaJson, upserts, deletes, replaceAll, ...(snapshot ? { snapshot } : {}) });
     } catch (error) {
       // Written again by the next flush.
       for (const docId of dirty) {
@@ -3335,7 +3346,9 @@ export class BaseMindooDB implements MindooDB {
           return false;
         }
         checkpoint = JSON.parse(metaJson);
-        docStateRows = await this.readAllDocStateRows(docStateTable!, prefix);
+        docStateRows =
+          (await docStateTable!.readSnapshot?.(prefix)) ??
+          (await this.readAllDocStateRows(docStateTable!, prefix));
         this.docStateReplaceAll = false;
         this.docStateLegacyMetaPresent = false;
       }
