@@ -60,9 +60,25 @@ export interface LocalCacheStore {
   list(type: string): Promise<string[]>;
 
   /**
+   * List the ids under `type` that start with `prefix` (optional): stores
+   * that keep their keys sorted answer it without listing every id of the
+   * type, which `list` costs for the records of every database. Use
+   * {@link listCacheIds}, which falls back to `list`.
+   */
+  listPrefix?(type: string, prefix: string): Promise<string[]>;
+
+  /**
    * Wipe all data from the cache store.
    */
   clear(): Promise<void>;
+}
+
+/** Ids under `type` starting with `prefix`, through `listPrefix` where the store offers it. */
+export async function listCacheIds(store: LocalCacheStore, type: string, prefix: string): Promise<string[]> {
+  if (typeof store.listPrefix === "function") {
+    return store.listPrefix(type, prefix);
+  }
+  return (await store.list(type)).filter((id) => id.startsWith(prefix));
 }
 
 /**
@@ -117,6 +133,10 @@ export class InMemoryLocalCacheStore implements LocalCacheStore {
       }
     }
     return ids;
+  }
+
+  async listPrefix(type: string, prefix: string): Promise<string[]> {
+    return (await this.list(type)).filter((id) => id.startsWith(prefix));
   }
 
   async clear(): Promise<void> {

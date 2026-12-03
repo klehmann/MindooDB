@@ -2,7 +2,7 @@ import * as path from "path";
 import * as os from "os";
 import { mkdtemp, rm } from "fs/promises";
 
-import { InMemoryLocalCacheStore } from "../core/cache/LocalCacheStore";
+import { listCacheIds, InMemoryLocalCacheStore } from "../core/cache/LocalCacheStore";
 import { EncryptedLocalCacheStore } from "../core/cache/EncryptedLocalCacheStore";
 import { CacheManager, ICacheable } from "../core/cache/CacheManager";
 import { FileSystemLocalCacheStore } from "../node/cache/FileSystemLocalCacheStore";
@@ -428,5 +428,47 @@ describe("CacheManager", () => {
     // Should not throw
     await manager.flush();
     await manager.dispose();
+  });
+});
+
+describe("SqliteLocalCacheStore", () => {
+  const { DatabaseSync } = require("node:sqlite");
+  const { createNodeSqliteExecutor } = require("../node/appendonlystores/sqlite/NodeSqliteStore");
+  const { SqliteLocalCacheStore } = require("../core/cache/SqliteLocalCacheStore");
+  const bytes = (text: string) => new TextEncoder().encode(text);
+  const text = (value: Uint8Array | null) => (value ? new TextDecoder().decode(value) : null);
+  let store: LocalCacheStore;
+
+  beforeEach(() => {
+    store = new SqliteLocalCacheStore(createNodeSqliteExecutor(new DatabaseSync(":memory:")), { readBatchSize: 2 });
+  });
+
+  it("puts, overwrites, gets and deletes per type", async () => {
+    expect(await store.get("doc", "a")).toBeNull();
+    await store.put("doc", "a", bytes("1"));
+    await store.put("doc", "a", bytes("2"));
+    await store.put("vv", "a", bytes("other type"));
+    expect(text(await store.get("doc", "a"))).toBe("2");
+    await store.delete("doc", "a");
+    expect(await store.get("doc", "a")).toBeNull();
+    expect(text(await store.get("vv", "a"))).toBe("other type");
+  });
+
+  it("getMany keeps the input order across batches, with nulls for misses", async () => {
+    for (const id of ["a", "b", "c", "d"]) await store.put("doc", id, bytes(id));
+    const values = await store.getMany("doc", ["d", "x", "a", "c", "a"]);
+    expect(values.map(text)).toEqual(["d", null, "a", "c", "a"]);
+    expect(await store.getMany("doc", [])).toEqual([]);
+  });
+
+  it("lists ids of a type and of a prefix", async () => {
+    const ids = ["t/db1/a", "t/db1/b", "t/db10/a", "t/db1x", "t/db2/a", "t/db1/😀", "t/db1/￿"];
+    for (const id of ids) await store.put("doc", id, bytes(id));
+    await store.put("docd", "t/db1/a#1", bytes("delta"));
+    expect((await store.list("doc")).sort()).toEqual([...ids].sort());
+    expect((await store.listPrefix!("doc", "t/db1/")).sort()).toEqual(["t/db1/a", "t/db1/b", "t/db1/😀", "t/db1/￿"].sort());
+    expect(await listCacheIds(store, "docd", "t/db1/")).toEqual(["t/db1/a#1"]);
+    await store.clear();
+    expect(await store.list("doc")).toEqual([]);
   });
 });

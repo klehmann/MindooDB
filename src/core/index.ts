@@ -440,6 +440,8 @@ export {
 export type { LocalCacheStore } from "./cache/LocalCacheStore";
 export { InMemoryLocalCacheStore } from "./cache/LocalCacheStore";
 export { EncryptedLocalCacheStore } from "./cache/EncryptedLocalCacheStore";
+export { listCacheIds } from "./cache/LocalCacheStore";
+export { SqliteLocalCacheStore, type SqliteLocalCacheStoreOptions } from "./cache/SqliteLocalCacheStore";
 export {
   SqliteDocStateTable,
   getDocStateTable,
