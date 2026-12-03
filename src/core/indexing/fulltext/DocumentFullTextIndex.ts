@@ -8,6 +8,7 @@ import type {
   FulltextConfig,
   FulltextCoverage,
   FulltextMetaPayload,
+  FulltextSearchHit,
   FulltextSearchOptions,
   FulltextSearchResult,
   ResolvedFulltextConfig,
@@ -21,6 +22,8 @@ import {
 } from "./types";
 import { extractFulltextFields } from "./extractFulltextText";
 import { MiniSearchAdapter, type SearchEngineAdapter } from "./SearchEngineAdapter";
+import { TableSearchEngine } from "./TableSearchEngine";
+import { getFulltextTable, type FulltextTable } from "../../cache/FulltextTable";
 
 /**
  * Index builds read every document once: keep what they materialize out of
@@ -80,6 +83,13 @@ export class DocumentFullTextIndex implements ICacheable {
   // --- persistence state ---
   private cacheManager: CacheManager | null = null;
   private cachePrefix: string | null = null;
+  /**
+   * SQLite FTS5 storage (see attachCache): the engine is a
+   * TableSearchEngine and flushes write the changed documents instead of a
+   * serialized engine.
+   */
+  private table: FulltextTable | null = null;
+  private tableWrites: Promise<unknown> = Promise.resolve();
   private engineDirty: boolean = false;
   private metaDirty: boolean = false;
   /** True between a flush taking its snapshot and the CacheManager's clearDirty. */
@@ -109,8 +119,21 @@ export class DocumentFullTextIndex implements ICacheable {
     this.engine = this.createEngine();
   }
 
-  private createEngine(): SearchEngineAdapter {
+  /**
+   * A fresh engine. With a table, the stored documents are removed by the
+   * next write unless `keepStored` (a restore continues them).
+   */
+  private createEngine(keepStored = false): SearchEngineAdapter {
+    if (this.table) {
+      const engine = new TableSearchEngine(this.config.language);
+      if (!keepStored) engine.clear();
+      return engine;
+    }
     return new MiniSearchAdapter(this.config.language, this.config.include);
+  }
+
+  private tableEngine(): TableSearchEngine | null {
+    return this.table && this.engine instanceof TableSearchEngine ? this.engine : null;
   }
 
   // ---------------------------------------------------------------------------
@@ -256,9 +279,22 @@ export class DocumentFullTextIndex implements ICacheable {
       );
     }
     return {
-      hits: this.engine.search(query, options),
+      hits: await this.searchHits(query, options),
       coverage: this.getCoverage(),
     };
+  }
+
+  /**
+   * Search without a catch-up run (like {@link searchSync}), also when the
+   * index is kept in SQLite: changes not written yet are written first.
+   */
+  async searchHits(query: string, options?: FulltextSearchOptions): Promise<FulltextSearchHit[]> {
+    const engine = this.tableEngine();
+    if (!engine) {
+      return this.engine.search(query, options);
+    }
+    await this.syncTable();
+    return engine.searchAsync(this.table!, this.getCachePrefix(), query, options);
   }
 
   /**
@@ -590,10 +626,66 @@ export class DocumentFullTextIndex implements ICacheable {
    * CacheManager for periodic flushing; the persisted state is restored
    * lazily on the first `update()` call.
    */
-  attachCache(cacheManager: CacheManager, cachePrefix: string): void {
+  attachCache(cacheManager: CacheManager, cachePrefix: string, options?: { useTable?: boolean }): void {
     this.cacheManager = cacheManager;
     this.cachePrefix = cachePrefix;
+    const table = options?.useTable ? getFulltextTable(cacheManager.getStore()) : null;
+    if (table && !this.table) {
+      // Indexed so far in memory (attached late): index everything again into the table.
+      const hadContent = this.engine.getDocumentCount() > 0 || this.cursor !== null;
+      this.table = table;
+      this.engine = this.createEngine(!hadContent);
+      if (hadContent) {
+        this.cursor = null;
+        this.needsBackfill = false;
+        this.backfillCursor = null;
+        this.engineDirty = true;
+        this.metaDirty = true;
+      }
+    }
     cacheManager.register(this);
+  }
+
+  /** Write the changes not written yet to the table (table mode). */
+  private async syncTable(): Promise<void> {
+    await this.ensureRestored();
+    if (this.tableEngine()?.hasPending()) {
+      await this.writeTable(false);
+    } else {
+      await this.tableWrites;
+    }
+  }
+
+  private writeTable(fromCacheManager: boolean): Promise<number> {
+    const engine = this.tableEngine()!;
+    const table = this.table!;
+    const prefix = this.getCachePrefix();
+    // Changes and meta are taken together, synchronously (see flushToCache).
+    const taken = engine.takePending();
+    const meta: FulltextMetaPayload = {
+      cursor: this.cursor,
+      configFingerprint: this.configFingerprint,
+      needsBackfill: this.needsBackfill,
+      backfillCursor: this.backfillCursor,
+    };
+    this.engineDirty = false;
+    this.metaDirty = false;
+    if (fromCacheManager) this.flushHandledDirty = true;
+    const write = this.tableWrites.then(async () => {
+      try {
+        await table.write(prefix, { metaJson: JSON.stringify(meta), ...taken });
+      } catch (error) {
+        engine.restorePending(taken);
+        this.engineDirty = true;
+        this.metaDirty = true;
+        if (fromCacheManager) this.flushHandledDirty = false;
+        throw error;
+      }
+      engine.setStoredCount(await table.count(prefix));
+      return taken.upserts.length + taken.deletes.length + 1;
+    });
+    this.tableWrites = write.catch(() => undefined);
+    return write;
   }
 
   getCachePrefix(): string {
@@ -631,6 +723,11 @@ export class DocumentFullTextIndex implements ICacheable {
   }
 
   async flushToCache(store: LocalCacheStore, _options?: { force?: boolean }): Promise<number> {
+    if (this.tableEngine()) {
+      // Before the restore the engine does not know the stored documents.
+      await this.ensureRestored();
+      return this.writeTable(true);
+    }
     // Snapshot engine and meta synchronously before the first await: both
     // records must describe the same state (a cursor ahead of the engine
     // would skip documents after a restore), and changes an update run makes
@@ -694,6 +791,11 @@ export class DocumentFullTextIndex implements ICacheable {
     }
     const prefix = this.getCachePrefix();
 
+    if (this.table) {
+      await this.restoreFromTable(this.table, prefix);
+      return;
+    }
+
     let meta: FulltextMetaPayload;
     try {
       const metaBytes = await store.get("fulltext", `${prefix}/meta`);
@@ -731,6 +833,45 @@ export class DocumentFullTextIndex implements ICacheable {
 
     if (meta.needsBackfill) {
       // Resume an interrupted backfill where it left off.
+      this.needsBackfill = true;
+      this.backfillCursor = meta.backfillCursor ?? null;
+    }
+  }
+
+  /** Continue the index stored in the table (documents stay in SQLite). */
+  private async restoreFromTable(table: FulltextTable, prefix: string): Promise<void> {
+    let stored: { metaJson: string; fields: string[] } | null;
+    let meta: FulltextMetaPayload;
+    try {
+      stored = await table.readMeta(prefix);
+      if (!stored) {
+        // Nothing in the table yet (or an index kept as a blob before):
+        // the update run indexes everything.
+        this.engine = this.createEngine();
+        this.engineDirty = true;
+        const store = this.cacheManager?.getStore();
+        await store?.delete("fulltext", `${prefix}/engine`).catch(() => undefined);
+        await store?.delete("fulltext", `${prefix}/meta`).catch(() => undefined);
+        return;
+      }
+      meta = JSON.parse(stored.metaJson) as FulltextMetaPayload;
+    } catch {
+      this.engine = this.createEngine();
+      this.engineDirty = true;
+      return;
+    }
+    if (meta.configFingerprint !== this.configFingerprint) {
+      // Tokens of another configuration: remove them, index everything again.
+      this.engine = this.createEngine();
+      this.engineDirty = true;
+      this.metaDirty = true;
+      return;
+    }
+    const engine = new TableSearchEngine(this.config.language);
+    engine.restore(stored.fields, await table.count(prefix));
+    this.engine = engine;
+    this.cursor = meta.cursor ?? null;
+    if (meta.needsBackfill) {
       this.needsBackfill = true;
       this.backfillCursor = meta.backfillCursor ?? null;
     }

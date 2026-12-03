@@ -1854,6 +1854,7 @@ export class BaseMindooDB implements MindooDB {
     this.fulltextIndex?.attachCache(
       cacheManager,
       `${this.getCachePrefix()}/fulltext`,
+      { useTable: this.summaryTableAllowed() },
     );
     for (const index of this.filingIndexes) {
       this.attachFilingIndexCache(index);
@@ -1952,9 +1953,9 @@ export class BaseMindooDB implements MindooDB {
   }
 
   /**
-   * Whether the summary may keep its rows in the cache store's SummaryTable.
-   * Time-travel snapshots keep bucket records: the tenant lists and purges
-   * their caches by record type.
+   * Whether the summary and the full-text index may keep their rows in the
+   * cache store's tables. Time-travel snapshots keep records: the tenant
+   * lists and purges their caches by record type.
    */
   private summaryTableAllowed(): boolean {
     return !this.isTimeTravelMode();
@@ -2166,6 +2167,7 @@ export class BaseMindooDB implements MindooDB {
         this.fulltextIndex.attachCache(
           this.cacheManager,
           `${this.getCachePrefix()}/fulltext`,
+          { useTable: this.summaryTableAllowed() },
         );
       }
     } else if (config !== undefined) {

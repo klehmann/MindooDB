@@ -133,6 +133,10 @@ export function withSummaryTable(store: LocalCacheStore, table: SummaryTable): S
       await table.clearAll();
     },
     getSummaryTable: () => table,
+    // Keep a FulltextTable of `store` (see withFulltextTable).
+    ...(typeof (store as { getFulltextTable?: unknown }).getFulltextTable === "function"
+      ? { getFulltextTable: () => (store as unknown as { getFulltextTable(): unknown }).getFulltextTable() }
+      : {}),
     ...(docStateTable ? { getDocStateTable: () => docStateTable } : {}),
   } as SummaryCapableCacheStore;
 }

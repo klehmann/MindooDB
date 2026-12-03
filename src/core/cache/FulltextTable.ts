@@ -1,0 +1,263 @@
+import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
+import { listCacheIds, type LocalCacheStore } from "./LocalCacheStore";
+import { getDocStateTable } from "./DocStateTable";
+import { getSummaryTable } from "./SummaryTable";
+
+/**
+ * Storage of a full-text index in SQLite FTS5 (see DocumentFullTextIndex):
+ * one FTS5 row per document holding its pre-tokenized text, instead of a
+ * serialized in-memory engine that is rewritten on every flush.
+ *
+ * Tokens are produced in JavaScript (the same tokenizer as the in-memory
+ * engine, `Intl.Segmenter`), joined by spaces; the FTS5 tokenizer only
+ * splits at whitespace. Like the other tables, the rows are not encrypted by
+ * MindooDB: the table belongs in an encrypted database (SQLCipher).
+ */
+export interface FulltextTableWrite {
+  /** The index's meta record (cursor, configuration), as JSON. */
+  metaJson: string;
+  /** Field names in id order (a field's id is its position). */
+  fields: string[];
+  /** Documents to index, with their token text (see FulltextTable). */
+  upserts: Array<[docId: string, tokens: string]>;
+  /** Documents to remove. */
+  deletes: string[];
+  /** Remove every document of the index first. */
+  clearAll: boolean;
+}
+
+export interface FulltextTableHit {
+  docId: string;
+  /** Higher is better (negated FTS5 bm25). */
+  score: number;
+}
+
+export interface FulltextTable {
+  readMeta(indexKey: string): Promise<{ metaJson: string; fields: string[] } | null>;
+  write(indexKey: string, change: FulltextTableWrite): Promise<void>;
+  /** Documents matching an FTS5 MATCH expression, best first. */
+  search(indexKey: string, match: string, limit?: number): Promise<FulltextTableHit[]>;
+  count(indexKey: string): Promise<number>;
+  clear(indexKey: string): Promise<void>;
+  clearAll(): Promise<void>;
+}
+
+/** A {@link LocalCacheStore} that also offers a {@link FulltextTable}. */
+export interface FulltextCapableCacheStore extends LocalCacheStore {
+  getFulltextTable(): FulltextTable | null;
+}
+
+export function getFulltextTable(store: LocalCacheStore | null | undefined): FulltextTable | null {
+  const capable = store as Partial<FulltextCapableCacheStore> | null | undefined;
+  return typeof capable?.getFulltextTable === "function" ? capable.getFulltextTable() : null;
+}
+
+/**
+ * Adds a {@link FulltextTable} to a cache store. The other tables of `store`
+ * (doc state, summary) are kept.
+ */
+export function withFulltextTable(store: LocalCacheStore, table: FulltextTable): FulltextCapableCacheStore {
+  const docStateTable = getDocStateTable(store);
+  const summaryTable = getSummaryTable(store);
+  return {
+    get: (type, id) => store.get(type, id),
+    getMany: (type, ids) => store.getMany(type, ids),
+    put: (type, id, value) => store.put(type, id, value),
+    delete: (type, id) => store.delete(type, id),
+    list: (type) => store.list(type),
+    listPrefix: (type: string, prefix: string) => listCacheIds(store, type, prefix),
+    clear: async () => {
+      await store.clear();
+      await table.clearAll();
+    },
+    getFulltextTable: () => table,
+    ...(docStateTable ? { getDocStateTable: () => docStateTable } : {}),
+    ...(summaryTable ? { getSummaryTable: () => summaryTable } : {}),
+  } as FulltextCapableCacheStore;
+}
+
+/** Character joining a field id and a token (a private-use character the tokenizer keeps). */
+export const FULLTEXT_FIELD_SEPARATOR = "";
+
+/** Short stable name part (FNV-1a). */
+function nameHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+export interface SqliteFulltextTableOptions {
+  /** Prefix for the table names, so the tables can share a database. */
+  tablePrefix?: string;
+  /** See `SqlBackendOptions.explicitTransactions`. */
+  explicitTransactions?: boolean;
+}
+
+/**
+ * {@link FulltextTable} on SQLite FTS5 (in node:sqlite, Expo SQLite,
+ * rusqlite `bundled` and SQLCipher). Each index gets an FTS5 table and a
+ * table mapping document ids to its rows.
+ */
+export class SqliteFulltextTable implements FulltextTable {
+  private readonly prefix: string;
+  private readonly explicitTransactions: boolean;
+  private initialized: Promise<void> | null = null;
+  private queue: Promise<unknown> = Promise.resolve();
+  /** Index tables known to exist. */
+  private readonly created = new Set<string>();
+
+  constructor(
+    private readonly executor: SqliteExecutor,
+    options: SqliteFulltextTableOptions = {},
+  ) {
+    this.prefix = options.tablePrefix ?? "";
+    if (!/^[A-Za-z0-9_]*$/.test(this.prefix)) {
+      throw new Error(`Invalid SQLite table prefix: ${this.prefix}`);
+    }
+    this.explicitTransactions = options.explicitTransactions !== false;
+  }
+
+  private init(): Promise<void> {
+    if (!this.initialized) {
+      this.initialized = this.executor.exec(`
+CREATE TABLE IF NOT EXISTS ${this.prefix}fts_meta (
+  index_key TEXT PRIMARY KEY NOT NULL,
+  meta_json TEXT NOT NULL,
+  fields TEXT NOT NULL
+);
+`);
+    }
+    return this.initialized;
+  }
+
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(work, work);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  private names(indexKey: string): { text: string; docs: string } {
+    const base = `${this.prefix}fts_${nameHash(indexKey)}`;
+    return { text: base, docs: `${base}_doc` };
+  }
+
+  private async ensureIndexTables(indexKey: string): Promise<{ text: string; docs: string }> {
+    const names = this.names(indexKey);
+    if (this.created.has(names.text)) return names;
+    await this.executor.exec(
+      `CREATE TABLE IF NOT EXISTS ${names.docs} (id INTEGER PRIMARY KEY, doc_id TEXT NOT NULL UNIQUE)`,
+    );
+    // Tokens are separated by whitespace only: every other character
+    // (letters, digits, marks, symbols, punctuation, private use) is part
+    // of a token, so FTS5 keeps the JavaScript tokenization.
+    const tokenize = `tokenize = "unicode61 remove_diacritics 0 categories 'L* N* M* S* P* Co Cf'"`;
+    try {
+      // Contentless: the token text is not stored twice (rows are deletable since SQLite 3.43).
+      await this.executor.exec(
+        `CREATE VIRTUAL TABLE IF NOT EXISTS ${names.text} USING fts5(tokens, content = '', contentless_delete = 1, ${tokenize})`,
+      );
+    } catch {
+      await this.executor.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS ${names.text} USING fts5(tokens, ${tokenize})`);
+    }
+    this.created.add(names.text);
+    return names;
+  }
+
+  async readMeta(indexKey: string): Promise<{ metaJson: string; fields: string[] } | null> {
+    await this.init();
+    const row = await this.enqueue(() =>
+      this.executor.get(`SELECT meta_json, fields FROM ${this.prefix}fts_meta WHERE index_key = ?`, [indexKey]),
+    );
+    return row ? { metaJson: String(row.meta_json), fields: JSON.parse(String(row.fields)) as string[] } : null;
+  }
+
+  async write(indexKey: string, change: FulltextTableWrite): Promise<void> {
+    await this.init();
+    await this.enqueue(async () => {
+      const names = await this.ensureIndexTables(indexKey);
+      if (this.explicitTransactions) await this.executor.exec("BEGIN IMMEDIATE");
+      try {
+        if (change.clearAll) {
+          await this.executor.run(`DELETE FROM ${names.text}`);
+          await this.executor.run(`DELETE FROM ${names.docs}`);
+        }
+        for (const docId of change.deletes) {
+          await this.deleteDoc(names, docId);
+        }
+        for (const [docId, tokens] of change.upserts) {
+          await this.deleteDoc(names, docId);
+          await this.executor.run(`INSERT INTO ${names.docs} (doc_id) VALUES (?)`, [docId]);
+          const row = await this.executor.get(`SELECT id FROM ${names.docs} WHERE doc_id = ?`, [docId]);
+          await this.executor.run(`INSERT INTO ${names.text} (rowid, tokens) VALUES (?, ?)`, [Number(row!.id), tokens]);
+        }
+        await this.executor.run(
+          `INSERT OR REPLACE INTO ${this.prefix}fts_meta (index_key, meta_json, fields) VALUES (?, ?, ?)`,
+          [indexKey, change.metaJson, JSON.stringify(change.fields)],
+        );
+        if (this.explicitTransactions) await this.executor.exec("COMMIT");
+      } catch (error) {
+        if (this.explicitTransactions) await this.executor.exec("ROLLBACK").catch(() => undefined);
+        throw error;
+      }
+    });
+  }
+
+  private async deleteDoc(names: { text: string; docs: string }, docId: string): Promise<void> {
+    const row = await this.executor.get(`SELECT id FROM ${names.docs} WHERE doc_id = ?`, [docId]);
+    if (!row) return;
+    await this.executor.run(`DELETE FROM ${names.text} WHERE rowid = ?`, [Number(row.id)]);
+    await this.executor.run(`DELETE FROM ${names.docs} WHERE id = ?`, [Number(row.id)]);
+  }
+
+  async search(indexKey: string, match: string, limit?: number): Promise<FulltextTableHit[]> {
+    await this.init();
+    return this.enqueue(async () => {
+      const names = await this.ensureIndexTables(indexKey);
+      const params: SqliteValue[] = [match];
+      let sql =
+        `SELECT d.doc_id AS doc_id, bm25(${names.text}) AS rank FROM ${names.text} ` +
+        `JOIN ${names.docs} d ON d.id = ${names.text}.rowid WHERE ${names.text} MATCH ? ORDER BY rank`;
+      if (limit !== undefined) {
+        sql += ` LIMIT ?`;
+        params.push(limit);
+      }
+      const rows = await this.executor.all(sql, params);
+      return rows.map((row) => ({ docId: String(row.doc_id), score: -Number(row.rank) }));
+    });
+  }
+
+  async count(indexKey: string): Promise<number> {
+    await this.init();
+    return this.enqueue(async () => {
+      const names = await this.ensureIndexTables(indexKey);
+      const row = await this.executor.get(`SELECT count(*) AS n FROM ${names.docs}`);
+      return Number(row?.n ?? 0);
+    });
+  }
+
+  async clear(indexKey: string): Promise<void> {
+    await this.init();
+    await this.enqueue(async () => {
+      const names = await this.ensureIndexTables(indexKey);
+      await this.executor.run(`DELETE FROM ${names.text}`);
+      await this.executor.run(`DELETE FROM ${names.docs}`);
+      await this.executor.run(`DELETE FROM ${this.prefix}fts_meta WHERE index_key = ?`, [indexKey]);
+    });
+  }
+
+  async clearAll(): Promise<void> {
+    await this.init();
+    await this.enqueue(async () => {
+      const keys = (await this.executor.all(`SELECT index_key FROM ${this.prefix}fts_meta`)).map((row) => String(row.index_key));
+      for (const key of keys) {
+        const names = await this.ensureIndexTables(key);
+        await this.executor.run(`DELETE FROM ${names.text}`);
+        await this.executor.run(`DELETE FROM ${names.docs}`);
+      }
+      await this.executor.run(`DELETE FROM ${this.prefix}fts_meta`);
+    });
+  }
+}

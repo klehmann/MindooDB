@@ -293,6 +293,12 @@ support.
   clean rebuild.
 - **Search is in-memory** over the loaded engine (MiniSearch, BM25-style
   scoring) — no I/O, no document materialization.
+- **With a `FulltextTable` (SQLite FTS5)** in the cache store (see "Engine"
+  below), the index does not live in RAM: a flush writes the changed
+  documents, a restart reads only the meta record, and a search is an FTS5
+  query. 50k mails (Node): RAM +94 MB → +8 MB, flush after one change
+  530 ms → 121 ms, restore + first search 0.61 s → 0.02 s, searches
+  46–117 ms → 21–23 ms.
 
 ## E2EE implications
 
@@ -320,7 +326,23 @@ with the new segmentation.
 
 ## Engine
 
-The index runs on **MiniSearch** behind a narrow `SearchEngineAdapter` seam
+Two engines, chosen by the cache store:
+
+- **SQLite FTS5**, when the cache store offers a `FulltextTable`
+  (`withFulltextTable(store, new SqliteFulltextTable(executor))`; FTS5 is in
+  node:sqlite, Expo SQLite, rusqlite `bundled` and SQLCipher). One FTS5 row
+  per document holds its tokens: tokenization stays in JavaScript (the same
+  `Intl.Segmenter` tokenizer), FTS5 only splits at whitespace. Each token is
+  stored plain and prefixed with its field's id, so field-restricted searches
+  and AND across fields are one MATCH. Ranking is FTS5 `bm25` (the same
+  documents match as with MiniSearch; scores are on a different scale).
+  `fuzzy` is not supported here and is ignored. The rows are not encrypted
+  by MindooDB: the table belongs in an encrypted database (SQLCipher).
+  Time-travel snapshots keep the in-memory engine.
+- **MiniSearch** in memory otherwise (tests, small databases, the PWA until
+  it has SQLite).
+
+The in-memory index runs on **MiniSearch** behind a narrow `SearchEngineAdapter` seam
 (`add/remove/search/serialize/load`). Everything engine-specific — including
 the serialization format — stays behind that interface, so a future engine
 swap (Orama, vector search, …) is a format-version bump that triggers a
