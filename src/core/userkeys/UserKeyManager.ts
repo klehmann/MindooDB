@@ -980,6 +980,19 @@ export class UserKeyManager {
     return [...keys];
   }
 
+  /** Which User-Key generations the cached reconcile keys are (fingerprints, or "local"). */
+  private reconcileKeysIdentity = "";
+
+  /**
+   * Names the User-Key generations this device can open, as a stamp that
+   * changes when one becomes available (the device was approved). Cached like
+   * {@link getUserKeyCryptoKeysForReconcile}, whose keys it describes.
+   */
+  async userKeyUnwrapStamp(): Promise<string> {
+    await this.getUserKeyCryptoKeysForReconcile();
+    return this.reconcileKeysIdentity;
+  }
+
   /** Forget the cached reconcile keys (key material of this device changed). */
   invalidateReconcileKeys(): void {
     this.reconcileKeysCache = null;
@@ -1055,6 +1068,7 @@ export class UserKeyManager {
       const current = await this.getDecryptedUserKey();
       if (current) keys.push(current);
     }
+    this.reconcileKeysIdentity = seen.size > 0 ? [...seen].sort().join(",") : keys.length > 0 ? "local" : "";
     // The one case worth a warning: this person published a User-Key, yet this
     // device can open none of its epochs, so wraps addressed to the User-Key
     // cannot be imported here. An empty result without a published document

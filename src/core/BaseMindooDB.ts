@@ -4645,6 +4645,71 @@ export class BaseMindooDB implements MindooDB {
     this.cacheManager?.markDirty();
   }
 
+  /** The tenant's sealed unwrap keys when the inaccessible sealed documents were last checked. */
+  private sealedUnwrapKeyStampChecked: string | null = null;
+
+  /**
+   * Looks again at the documents counted as unreadable whose key is a sealed
+   * series, once per change of the keys this session can open sealed wraps
+   * with (and once per session).
+   *
+   * Without it such a document stayed hidden for good: a device that syncs
+   * `userdirectory` before it holds the User-Key (it is approved later, or the
+   * User-Key arrives in the same pull) notes every personal document sealed to
+   * its person as unreadable and advances past their entries. The reconcile on
+   * open only runs when the KeyBag fingerprint changes, and that fingerprint
+   * covers the tenant keys, not the User-Key. Only the tallied documents are
+   * read, each with its own metadata, not the whole store.
+   */
+  private async recheckInaccessibleSealedDocuments(): Promise<void> {
+    if (this.isTimeTravelMode() || this.inaccessibleDocIds.size === 0) return;
+    if (typeof this.tenant.getSealedUnwrapKeyStamp !== "function") return;
+    const stamp = await this.tenant.getSealedUnwrapKeyStamp();
+    if (stamp === this.sealedUnwrapKeyStampChecked) return;
+    this.sealedUnwrapKeyStampChecked = stamp;
+    // Most tallied documents are other people's (their personal documents in
+    // `userdirectory`): their wraps name keys this session does not hold, which
+    // the metadata shows without trying an RSA unwrap.
+    const fingerprints = (await this.tenant.getSealedUnwrapFingerprints?.()) ?? null;
+    let changed = false;
+    for (const docId of [...this.inaccessibleDocIds]) {
+      const metadata = await this.scanAllMetadata(this.store, { docId });
+      const visibility = this.deriveDocumentVisibilityMetadata(metadata);
+      if (!visibility || !isSealedKeyId(visibility.decryptionKeyId)) continue;
+      const block = newestRecipientBlock(metadata);
+      if (
+        fingerprints &&
+        block?.wraps?.length &&
+        !block.wraps.some((wrap) => fingerprints.has(wrap.keyFingerprint))
+      ) {
+        continue;
+      }
+      await this.ingestSealed(visibility.decryptionKeyId, metadata);
+      // A probe that failed before the key arrived must not answer for it now.
+      this.partialSeriesProbes.delete(docId);
+      if (!(await this.canReadWithKey(visibility.decryptionKeyId, docId, metadata))) continue;
+      this.forgetInaccessibleDocument(docId);
+      const existing = this.index.get(docId);
+      if (!existing || existing.accessState === "inaccessible") {
+        const { awaitingWitness, witnessed } = metadataWitnessState(metadata);
+        this.updateIndex(
+          docId,
+          visibility.lastModified,
+          visibility.isDeleted,
+          visibility.decryptionKeyId,
+          "visible",
+          awaitingWitness,
+          witnessed,
+        );
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.cacheMetaDirty = true;
+      this.cacheManager?.markDirty();
+    }
+  }
+
   /**
    * Remember that `docId` is present in the store but unreadable. Idempotent:
    * the same document is re-observed on every sync batch that carries another
@@ -5447,6 +5512,8 @@ export class BaseMindooDB implements MindooDB {
         await this.syncStoreChangesInternal();
         // Joined or left a group document in this batch: its documents follow.
         await this.reconcileGroupKeyAccess();
+        // Got a key to open sealed documents with (the User-Key after approval).
+        await this.recheckInaccessibleSealedDocuments();
       } finally {
         this.endChangeNotificationHold();
       }
