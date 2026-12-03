@@ -775,6 +775,13 @@ function hasDocumentOrigin(metadata: readonly StoreEntryMetadata[]): boolean {
 /** How far the changefeed numbering jumps when restored from a checkpoint. */
 const CHANGE_SEQ_RESTORE_JUMP = 2 ** 30;
 
+
+/**
+ * Access-controlled materializations running per tenant. Directory syncs
+ * return at once while one runs (see maybeMaterializeWithAccessControl).
+ */
+const aclMaterializeDepth = new WeakMap<object, number>();
+
 export class BaseMindooDB implements MindooDB {
   private tenant: BaseMindooTenant;
   /** The tenant as passed in, for {@link getTenant}; {@link tenant} is its sealed-scoped view. */
@@ -4664,6 +4671,18 @@ export class BaseMindooDB implements MindooDB {
   private async recheckInaccessibleSealedDocuments(): Promise<void> {
     if (this.isTimeTravelMode() || this.inaccessibleDocIds.size === 0) return;
     if (typeof this.tenant.getSealedUnwrapKeyStamp !== "function") return;
+    // Resolving the unwrap keys reads `directory` and `userdirectory`, which
+    // syncs them: from this database's own sync run, that would wait for the
+    // run that waits for it. Nested syncs return at once, as during an ingest.
+    this.sealedIngestDepth++;
+    try {
+      await this.recheckInaccessibleSealedDocumentsNow();
+    } finally {
+      this.sealedIngestDepth--;
+    }
+  }
+
+  private async recheckInaccessibleSealedDocumentsNow(): Promise<void> {
     const stamp = await this.tenant.getSealedUnwrapKeyStamp();
     if (stamp === this.sealedUnwrapKeyStampChecked) return;
     this.sealedUnwrapKeyStampChecked = stamp;
@@ -5483,6 +5502,11 @@ export class BaseMindooDB implements MindooDB {
   async syncStoreChanges(): Promise<void> {
     if (this.sealedIngestDepth > 0) {
       // Called back from our own sealed ingest (see sealedIngestDepth).
+      return;
+    }
+    if (this.store.getId() === DIRECTORY_DB_ID && (aclMaterializeDepth.get(this.ownerTenant as object) ?? 0) > 0) {
+      // A directory lookup from an access-controlled materialization
+      // (see maybeMaterializeWithAccessControl).
       return;
     }
     if (this.syncStoreChangesInFlight) {
@@ -17916,6 +17940,26 @@ export class BaseMindooDB implements MindooDB {
    *   not enforced (caller uses the optimized fast path).
    */
   private async maybeMaterializeWithAccessControl(
+    docId: string,
+    allEntryMetadata: StoreEntryMetadata[],
+  ): Promise<{ doc: InternalDoc | null; cacheable: boolean } | undefined> {
+    // The rules are read from `directory`, and every directory lookup syncs it
+    // first. Materialization runs inside a sync run (of `directory` itself, or
+    // of `userdirectory` started from the directory's own run through the
+    // User-Key reconcile), so such a lookup could wait for a run that waits for
+    // it. While this tenant materializes under access control, directory syncs
+    // return at once and lookups read the directory index as it is, as during
+    // a sealed ingest.
+    const tenant = this.ownerTenant as object;
+    aclMaterializeDepth.set(tenant, (aclMaterializeDepth.get(tenant) ?? 0) + 1);
+    try {
+      return await this.materializeWithAccessControl(docId, allEntryMetadata);
+    } finally {
+      aclMaterializeDepth.set(tenant, (aclMaterializeDepth.get(tenant) ?? 1) - 1);
+    }
+  }
+
+  private async materializeWithAccessControl(
     docId: string,
     allEntryMetadata: StoreEntryMetadata[],
   ): Promise<{ doc: InternalDoc | null; cacheable: boolean } | undefined> {
