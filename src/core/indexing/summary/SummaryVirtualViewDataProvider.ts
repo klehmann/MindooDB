@@ -262,7 +262,7 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
         );
       }
       const clause = this.text.clause;
-      const { hits } = this.text.index.searchSync(clause.query, {
+      const hits = await this.text.index.searchHits(clause.query, {
         fields: clause.fields,
         prefix: clause.prefix,
         fuzzy: clause.fuzzy,

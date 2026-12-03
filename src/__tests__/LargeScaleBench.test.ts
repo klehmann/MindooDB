@@ -11,6 +11,8 @@
  * - BENCH_INDEX=sqlite: keep the per-document state as rows of a
  *   DocStateTable (`<dir>/index.db`) instead of the `db-meta` checkpoint
  * - BENCH_SKIP_QUERY=1: stop after the open phases (no summary, no query)
+ * - BENCH_FULLTEXT=memory|sqlite: full-text index build, search and restore
+ *   (MiniSearch in memory, or SQLite FTS5)
  * - BENCH_CACHE=sqlite: keep the local cache (L2 records …) in a SQLite file
  *   (SqliteLocalCacheStore) instead of memory
  * - BENCH_SUMMARY_SQL=1: keep the summary rows in a SummaryTable (SQLite file)
@@ -41,6 +43,7 @@ import { DatabaseSync } from "node:sqlite";
 import { statSync } from "fs";
 import { SqliteSummaryTable, withSummaryTable } from "../core/cache/SummaryTable";
 import { SqliteLocalCacheStore } from "../core/cache/SqliteLocalCacheStore";
+import { SqliteFulltextTable, withFulltextTable } from "../core/cache/FulltextTable";
 import { setSummarySqlMinEntries } from "../core/query/executeQuery";
 import { MindooLogger, LogLevel } from "../core/logging";
 import { createViewLanguage } from "../core/expressions";
@@ -61,6 +64,8 @@ const SKIP_QUERY = process.env.BENCH_SKIP_QUERY === "1";
 const SUMMARY_DURING_SEED = process.env.BENCH_SUMMARY_DURING_SEED === "1";
 const SUMMARY_SQL = process.env.BENCH_SUMMARY_SQL === "1";
 const CACHE_SQLITE = process.env.BENCH_CACHE === "sqlite";
+/** BENCH_FULLTEXT=memory|sqlite: build and search a full-text index after the summary. */
+const FULLTEXT = process.env.BENCH_FULLTEXT === "memory" || process.env.BENCH_FULLTEXT === "sqlite" ? process.env.BENCH_FULLTEXT : null;
 
 function openSqliteCache(dir: string): SqliteLocalCacheStore {
   const db = new DatabaseSync(path.join(dir, "cache.db"));
@@ -378,10 +383,13 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       let summaryDb: DatabaseSync | null = null;
       const coldCacheStore = new InMemoryLocalCacheStore();
       const summaryCacheStore = (): LocalCacheStore => {
-        if (!SUMMARY_SQL) return coldCacheStore;
+        if (!SUMMARY_SQL && FULLTEXT !== "sqlite") return coldCacheStore;
         summaryDb = new DatabaseSync(summaryDbPath);
         summaryDb.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
-        return withSummaryTable(coldCacheStore, new SqliteSummaryTable(createNodeSqliteExecutor(summaryDb)));
+        let store: LocalCacheStore = coldCacheStore;
+        if (SUMMARY_SQL) store = withSummaryTable(store, new SqliteSummaryTable(createNodeSqliteExecutor(summaryDb)));
+        if (FULLTEXT === "sqlite") store = withFulltextTable(store, new SqliteFulltextTable(createNodeSqliteExecutor(summaryDb)));
+        return store;
       };
       const cold = await timed(async () => {
         tenant = (await openTenant(storeFactory, summaryCacheStore(), identity)).tenant;
@@ -415,6 +423,45 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
             (q.value ? `, total ${q.value.total}, rows ${q.value.rows.length}` : "") +
             (q.error ? `, FAILED ${q.error}` : ""),
         );
+      }
+      if (FULLTEXT) {
+        // Full-text index: in memory (MiniSearch) or in SQLite FTS5.
+        const fulltext = (db as any).getFullTextIndex({ enabled: true });
+        collectGarbage();
+        heap0 = heapMb();
+        const ftBuild = await timed(async () => fulltext.update());
+        log(`fulltext (${FULLTEXT}) build: ${s(ftBuild.ms)}, ${fulltext.getSize()} documents, heap +${(heapMb() - heap0).toFixed(0)} MB${ftBuild.error ? `, FAILED ${ftBuild.error}` : ""}`);
+        const ftFlush = await timed(async () => tenant.getCacheManager()!.flush());
+        log(`fulltext flush: ${s(ftFlush.ms)}${FULLTEXT === "sqlite" ? `, file ${(statSync(summaryDbPath).size / 1048576).toFixed(0)} MB` : ""}${ftFlush.error ? `, FAILED ${ftFlush.error}` : ""}`);
+        for (const query of ["meeting project", "invoice", "lorem ipsum dolor"]) {
+          const hit = await timed(async () => fulltext.search(query, { limit: 50 }));
+          log(`  search "${query}" (limit 50): ${hit.ms.toFixed(0)} ms, ${hit.value?.hits.length ?? 0} hits${hit.error ? `, FAILED ${hit.error}` : ""}`);
+        }
+        const one = (await db.getAllDocumentIds())[Math.floor(DOCS / 2)];
+        await db.changeDoc(await db.getDocument(one), (d) => {
+          d.getData().subject = "unique zebra subject";
+        });
+        const ftChange = await timed(async () => fulltext.search("zebra"));
+        log(`  search after 1 change: ${ftChange.ms.toFixed(0)} ms, ${ftChange.value?.hits.length ?? 0} hits`);
+        const ftFlushOne = await timed(async () => tenant.getCacheManager()!.flush());
+        log(`fulltext flush after 1 change: ${ftFlushOne.ms.toFixed(0)} ms`);
+        await tenant.disposeCacheManager();
+        storeFactory.close();
+        (summaryDb as DatabaseSync | null)?.close();
+
+        storeFactory = new NodeSqliteStoreFactory(dir);
+        tenant = (await openTenant(storeFactory, summaryCacheStore(), identity)).tenant;
+        db = await tenant.openDB("mail", { autoIndexing: false } as never);
+        await db.syncStoreChanges();
+        collectGarbage();
+        heap0 = heapMb();
+        const reopened = (db as any).getFullTextIndex({ enabled: true });
+        const ftRestore = await timed(async () => reopened.search("meeting project", { limit: 50 }));
+        log(`fulltext restore + first search: ${s(ftRestore.ms)}, ${ftRestore.value?.hits.length ?? 0} hits, heap +${(heapMb() - heap0).toFixed(0)} MB`);
+        await tenant.disposeCacheManager();
+        storeFactory.close();
+        (summaryDb as DatabaseSync | null)?.close();
+        return;
       }
       if (SUMMARY_SQL) {
         // First write of every row to the summary table.

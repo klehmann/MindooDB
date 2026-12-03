@@ -87,7 +87,7 @@ async function resolveTextClauseScores(
       "fulltext-not-enabled"
     );
   }
-  const { hits } = index.searchSync(text.query, {
+  const hits = await index.searchHits(text.query, {
     fields: text.fields,
     prefix: text.prefix,
     fuzzy: text.fuzzy,

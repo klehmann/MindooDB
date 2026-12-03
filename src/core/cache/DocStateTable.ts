@@ -115,6 +115,10 @@ export function withDocStateTable(
       await table.clearAll();
     },
     getDocStateTable: () => table,
+    // Keep a FulltextTable of `store` (see withFulltextTable).
+    ...(typeof (store as { getFulltextTable?: unknown }).getFulltextTable === "function"
+      ? { getFulltextTable: () => (store as unknown as { getFulltextTable(): unknown }).getFulltextTable() }
+      : {}),
     // Keep a SummaryTable of `store` (see withSummaryTable).
     ...(typeof (store as { getSummaryTable?: unknown }).getSummaryTable === "function"
       ? { getSummaryTable: () => (store as unknown as { getSummaryTable(): unknown }).getSummaryTable() }

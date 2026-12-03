@@ -453,6 +453,16 @@ export {
   type SqliteDocStateTableOptions,
 } from "./cache/DocStateTable";
 export {
+  SqliteFulltextTable,
+  getFulltextTable,
+  withFulltextTable,
+  type FulltextCapableCacheStore,
+  type FulltextTable,
+  type FulltextTableHit,
+  type FulltextTableWrite,
+  type SqliteFulltextTableOptions,
+} from "./cache/FulltextTable";
+export {
   SqliteSummaryTable,
   getSummaryTable,
   withSummaryTable,
