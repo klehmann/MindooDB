@@ -344,6 +344,15 @@ const cache = createSqliteCacheStore(
 );
 ```
 
+### Schema versions of the SQLite tables
+
+Every SQLite part of MindooDB — store files, `doc_state`, summary, full text, cache records — records its schema in a table `mindoodb_schema` of the file (one row per part: `version`, `min_reader`), so parts sharing a file version independently. On open, `migrateSchema` applies the numbered steps above the file's version. Two rules keep app rollbacks safe:
+
+- **Steps are additive by default** (a column with a default, a table, an index): `min_reader` stays, and older code keeps using the file, ignoring what it does not know. Only a step marked `breaking` raises `min_reader`.
+- **A file older code cannot follow** (`min_reader` above the code's version): a cache part is dropped and rebuilt; a store refuses to open with `SchemaTooNewError` and keeps its data in the file until a newer build opens it. Store migrations should therefore stay additive.
+
+Steps run without a transaction and must be idempotent (`IF NOT EXISTS`, `addColumnIfMissing`): an interrupted step runs again, and files from before schema versions run every step.
+
 ### In-Memory — `InMemoryLocalCacheStore`
 
 **Import:** `import { InMemoryLocalCacheStore } from "mindoodb"`

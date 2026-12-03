@@ -1,5 +1,6 @@
 import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
 import { listCacheIds, type LocalCacheStore } from "./LocalCacheStore";
+import { migrateSchema } from "../appendonlystores/sqlite/sqliteSchema";
 import { getDocStateTable } from "./DocStateTable";
 import type { DocumentSummaryEntry } from "../indexing/summary/types";
 import { collationKey, type CollationName } from "../collation/collationKey";
@@ -191,14 +192,27 @@ export class SqliteSummaryTable implements SummaryTable {
     return this.initialized;
   }
 
-  private async createSchema(): Promise<void> {
+  private createSchema(): Promise<void> {
     const p = this.prefix;
-    const countTableExists = await this.executor.get(
-      `SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?`,
-      [`${p}summary_count`],
-    );
-    {
-      await this.executor.exec(`
+    return migrateSchema(this.executor, {
+      prefix: p,
+      component: "summary",
+      // A cache: rebuilt from the documents when its format is too new.
+      onIncompatible: "reset",
+      drop: async (executor) => {
+        for (const table of ["summary_row", "summary_meta", "summary_index", "summary_count"]) {
+          await executor.exec(`DROP TABLE IF EXISTS ${p}${table}`);
+        }
+      },
+      steps: [
+        {
+          version: 1,
+          run: async (executor) => {
+            const countTableExists = await executor.get(
+              `SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?`,
+              [`${p}summary_count`],
+            );
+            await executor.exec(`
 CREATE TABLE IF NOT EXISTS ${p}summary_meta (
   summary_key TEXT PRIMARY KEY NOT NULL,
   meta_json TEXT NOT NULL,
@@ -234,13 +248,16 @@ CREATE TRIGGER IF NOT EXISTS ${p}summary_row_counted_delete AFTER DELETE ON ${p}
   UPDATE ${p}summary_count SET n = n - 1 WHERE summary_key = old.summary_key;
 END;
 `);
-    }
-    if (!countTableExists) {
-      // Rows written before the counter existed.
-      await this.executor.exec(
-        `INSERT OR REPLACE INTO ${p}summary_count (summary_key, n) SELECT summary_key, count(*) FROM ${p}summary_row GROUP BY summary_key`,
-      );
-    }
+            if (!countTableExists) {
+              // Rows written before the counter existed.
+              await executor.exec(
+                `INSERT OR REPLACE INTO ${p}summary_count (summary_key, n) SELECT summary_key, count(*) FROM ${p}summary_row GROUP BY summary_key`,
+              );
+            }
+          },
+        },
+      ],
+    });
   }
 
   /** Runs `work` after every earlier call settled (one writer at a time). */
