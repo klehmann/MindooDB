@@ -221,7 +221,9 @@ state is flushed right after the run, and shutdown flushes are never deferred.
 When the cache store offers a `SummaryTable` (see
 [cachesupport.md](cachesupport.md)), the entries are kept as one SQLite row per
 document instead of buckets: a flush writes only the changed rows, and queries
-can filter and sort in SQL (see "Cost model" below).
+can filter and sort in SQL (see "Cost model" below). After a restart the rows
+stay in the table until something needs all of them (a view, an include lookup,
+a query no index answers): a warm start no longer reads the whole summary.
 
 The store registers with the tenant's `CacheManager` like other caches and is
 restored lazily on first use. Purge paths (`purgeDocument`, key revocation) also

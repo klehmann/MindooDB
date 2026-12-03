@@ -13,6 +13,27 @@ export function summaryIndexColumn(field: string): string {
   return field === "_lastModified" ? "last_modified" : `json_extract(sort_keys, '$."${field}"')`;
 }
 
+/**
+ * SQL of an indexed field's stored value, for `eq` lookups: an index on it
+ * answers an exact match (and counts it) without reading the rows.
+ */
+export function summaryValueColumn(field: string): string {
+  return field === "_lastModified" ? "last_modified" : `json_extract(fields, '$."${field}"')`;
+}
+
+/** An entry from a `summary_row` row. */
+function decodeEntry(row: Record<string, unknown>): DocumentSummaryEntry {
+  const entry: DocumentSummaryEntry = {
+    docId: String(row.doc_id),
+    fields: JSON.parse(String(row.fields)) as Record<string, unknown>,
+    lastModified: Number(row.last_modified),
+    changeSeq: Number(row.change_seq),
+    decryptionKeyId: row.key_id === null || row.key_id === undefined ? null : String(row.key_id),
+  };
+  if (row.update_seq !== null && row.update_seq !== undefined) entry.updateSeq = Number(row.update_seq);
+  return entry;
+}
+
 /** Short stable name part for an index (FNV-1a of its columns). */
 function indexNameHash(text: string): string {
   let hash = 0x811c9dc5;
@@ -70,6 +91,8 @@ export interface SummaryTable {
   readMeta(summaryKey: string): Promise<{ metaJson: string; sortFields: string[] | null } | null>;
   /** Up to `limit` entries ordered by document id, after `afterDocId` (`null` = from the start). */
   readEntries(summaryKey: string, afterDocId: string | null, limit: number): Promise<DocumentSummaryEntry[]>;
+  /** The entries of those `docIds` that have a row (in no particular order). */
+  readEntriesByIds(summaryKey: string, docIds: readonly string[]): Promise<DocumentSummaryEntry[]>;
   write(summaryKey: string, change: SummaryTableWrite): Promise<void>;
   /** Document ids of the rows matching `select`, in its order. */
   selectDocIds(summaryKey: string, select: SummaryTableSelect): Promise<string[]>;
@@ -158,8 +181,19 @@ export class SqliteSummaryTable implements SummaryTable {
 
   private init(): Promise<void> {
     if (!this.initialized) {
-      const p = this.prefix;
-      this.initialized = this.executor.exec(`
+      this.initialized = this.createSchema();
+    }
+    return this.initialized;
+  }
+
+  private async createSchema(): Promise<void> {
+    const p = this.prefix;
+    const countTableExists = await this.executor.get(
+      `SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?`,
+      [`${p}summary_count`],
+    );
+    {
+      await this.executor.exec(`
 CREATE TABLE IF NOT EXISTS ${p}summary_meta (
   summary_key TEXT PRIMARY KEY NOT NULL,
   meta_json TEXT NOT NULL,
@@ -183,9 +217,25 @@ CREATE TABLE IF NOT EXISTS ${p}summary_index (
   name TEXT NOT NULL,
   PRIMARY KEY (summary_key, name)
 );
+CREATE TABLE IF NOT EXISTS ${p}summary_count (
+  summary_key TEXT PRIMARY KEY NOT NULL,
+  n INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS ${p}summary_row_counted_insert AFTER INSERT ON ${p}summary_row BEGIN
+  INSERT INTO ${p}summary_count (summary_key, n) VALUES (new.summary_key, 1)
+    ON CONFLICT (summary_key) DO UPDATE SET n = n + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS ${p}summary_row_counted_delete AFTER DELETE ON ${p}summary_row BEGIN
+  UPDATE ${p}summary_count SET n = n - 1 WHERE summary_key = old.summary_key;
+END;
 `);
     }
-    return this.initialized;
+    if (!countTableExists) {
+      // Rows written before the counter existed.
+      await this.executor.exec(
+        `INSERT OR REPLACE INTO ${p}summary_count (summary_key, n) SELECT summary_key, count(*) FROM ${p}summary_row GROUP BY summary_key`,
+      );
+    }
   }
 
   /** Runs `work` after every earlier call settled (one writer at a time). */
@@ -221,17 +271,24 @@ CREATE TABLE IF NOT EXISTS ${p}summary_index (
         [summaryKey, afterDocId ?? "", limit],
       ),
     );
-    return rows.map((row) => {
-      const entry: DocumentSummaryEntry = {
-        docId: String(row.doc_id),
-        fields: JSON.parse(String(row.fields)) as Record<string, unknown>,
-        lastModified: Number(row.last_modified),
-        changeSeq: Number(row.change_seq),
-        decryptionKeyId: row.key_id === null || row.key_id === undefined ? null : String(row.key_id),
-      };
-      if (row.update_seq !== null && row.update_seq !== undefined) entry.updateSeq = Number(row.update_seq);
-      return entry;
-    });
+    return rows.map((row) => decodeEntry(row));
+  }
+
+  async readEntriesByIds(summaryKey: string, docIds: readonly string[]): Promise<DocumentSummaryEntry[]> {
+    await this.init();
+    const entries: DocumentSummaryEntry[] = [];
+    for (let i = 0; i < docIds.length; i += 500) {
+      const chunk = docIds.slice(i, i + 500);
+      const rows = await this.enqueue(() =>
+        this.executor.all(
+          `SELECT doc_id, change_seq, update_seq, last_modified, key_id, fields FROM ${this.rowTable} ` +
+            `WHERE summary_key = ? AND doc_id IN (${chunk.map(() => "?").join(", ")})`,
+          [summaryKey, ...chunk],
+        ),
+      );
+      for (const row of rows) entries.push(decodeEntry(row));
+    }
+    return entries;
   }
 
   async write(summaryKey: string, change: SummaryTableWrite): Promise<void> {
@@ -256,9 +313,14 @@ CREATE TABLE IF NOT EXISTS ${p}summary_index (
           const params: SqliteValue[] = [];
           for (const row of batch) params.push(...row);
           await this.executor.run(
-            `INSERT OR REPLACE INTO ${this.rowTable} ` +
+            // An upsert, not INSERT OR REPLACE: the row counter's triggers
+            // see an insert only for new rows.
+            `INSERT INTO ${this.rowTable} ` +
               `(summary_key, doc_id, doc_key, change_seq, update_seq, last_modified, key_id, fields, sort_keys) VALUES ` +
-              new Array(batch.length).fill("(?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", "),
+              new Array(batch.length).fill("(?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ") +
+              ` ON CONFLICT (summary_key, doc_id) DO UPDATE SET doc_key = excluded.doc_key, change_seq = excluded.change_seq, ` +
+              `update_seq = excluded.update_seq, last_modified = excluded.last_modified, key_id = excluded.key_id, ` +
+              `fields = excluded.fields, sort_keys = excluded.sort_keys`,
             params,
           );
         }
@@ -289,9 +351,17 @@ CREATE TABLE IF NOT EXISTS ${p}summary_index (
   private async syncIndexes(summaryKey: string, indexes: string[][]): Promise<void> {
     const wanted = new Map<string, string>();
     for (const fields of indexes) {
-      const columns = fields.map((field) => summaryIndexColumn(field));
-      const name = `${this.prefix}summary_ix_${indexNameHash(columns.join(","))}`;
-      wanted.set(name, `CREATE INDEX IF NOT EXISTS ${name} ON ${this.rowTable} (summary_key, ${columns.join(", ")})`);
+      // Two indexes per declaration: one orders by every field (sort keys),
+      // one looks up the leading fields by value and orders by the last.
+      const ordered = fields.map((field) => summaryIndexColumn(field));
+      const lookup =
+        fields.length === 1
+          ? [summaryValueColumn(fields[0])]
+          : [...fields.slice(0, -1).map((field) => summaryValueColumn(field)), summaryIndexColumn(fields[fields.length - 1])];
+      for (const columns of [ordered, lookup]) {
+        const name = `${this.prefix}summary_ix_${indexNameHash(columns.join(","))}`;
+        wanted.set(name, `CREATE INDEX IF NOT EXISTS ${name} ON ${this.rowTable} (summary_key, ${columns.join(", ")})`);
+      }
     }
     const state = [...wanted.keys()].sort().join(",");
     if (this.indexState.get(summaryKey) === state) return;
@@ -357,6 +427,13 @@ CREATE TABLE IF NOT EXISTS ${p}summary_index (
 
   async count(summaryKey: string, select: SummaryTableSelect): Promise<number> {
     await this.init();
+    if (!select.where) {
+      // Kept by triggers: no index scan for "all rows".
+      const counted = await this.enqueue(() =>
+        this.executor.get(`SELECT n FROM ${this.prefix}summary_count WHERE summary_key = ?`, [summaryKey]),
+      );
+      return Number(counted?.n ?? 0);
+    }
     let sql = `SELECT count(*) AS n FROM ${this.rowTable} WHERE summary_key = ?`;
     const params: SqliteValue[] = [summaryKey];
     if (select.where) {

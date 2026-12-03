@@ -487,6 +487,8 @@ export async function hydrateQueryIncludes(params: {
     }
 
     await childSummary.update(options);
+    // The lookup scans every entry of the child summary.
+    await childSummary.ensureAllEntries?.();
     assertNotAborted(options, label);
     coverage = mergeCoverage(coverage, childSummary.getCoverage());
 

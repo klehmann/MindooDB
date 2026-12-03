@@ -234,6 +234,8 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     // Keep the underlying summary current first; the expensive part
     // (changefeed consumption) honors the caller's progress/cancel options.
     await this.summary.update(options);
+    // Views look at every entry (at least on their first run).
+    await this.summary.ensureAllEntries?.();
     if (options?.signal?.aborted) {
       return;
     }

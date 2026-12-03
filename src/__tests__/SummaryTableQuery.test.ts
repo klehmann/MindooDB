@@ -30,6 +30,8 @@ import { createViewLanguage, evaluateExpression, expressionToBoolean } from "../
 import type { MindooDBAppExpression } from "../core/expressions/types";
 import type { MindooQuery, MindooQueryResult } from "../core/query/types";
 import { setSummarySqlMinEntries } from "../core/query/executeQuery";
+import { VirtualViewColumn } from "../core/indexing/virtualviews/VirtualViewColumn";
+import { ColumnSorting } from "../core/indexing/virtualviews/types";
 import { compileIdPrefixes, compileSummaryFilter } from "../core/indexing/summary/summarySql";
 import { buildSummaryEvaluationDoc } from "../core/indexing/summary/extractSummaryFields";
 import type { DocumentSummaryEntry } from "../core/indexing/summary/types";
@@ -71,6 +73,11 @@ class CountingTable implements SummaryTable {
   readEntries(key: string, after: string | null, limit: number) {
     this.reads++;
     return this.inner.readEntries(key, after, limit);
+  }
+  byIdReads = 0;
+  readEntriesByIds(key: string, docIds: readonly string[]) {
+    this.byIdReads++;
+    return this.inner.readEntriesByIds(key, docIds);
   }
   async write(key: string, change: SummaryTableWrite) {
     this.writes.push(change);
@@ -301,10 +308,76 @@ describe("summary rows in SQLite", () => {
     setSummarySqlMinEntries(0);
     const writesBefore = table.writes.length;
     const after = await reopened.query!({ sortBy: [{ field: "title" }] });
-    expect(table.reads).toBeGreaterThan(0);
     expect(after.rows).toEqual(before.rows);
-    // Restored rows are in sync: the query did not rewrite the table.
+    // The indexed query read only its rows: the summary did not load every row.
+    expect(table.reads).toBe(0);
+    expect(table.byIdReads).toBeGreaterThan(0);
+    const summary = (reopened as any).getSummaryStore();
+    expect(summary.hasAllEntries()).toBe(false);
+    expect(summary.getSize()).toBe(50);
+    // A query no index answers loads every row once.
+    const scanned = await reopened.query!({ sortBy: [{ field: "flag" }, { field: "title" }] });
+    expect(scanned.total).toBe(50);
+    expect(table.reads).toBeGreaterThan(0);
+    expect(summary.hasAllEntries()).toBe(true);
+    // Restored rows are in sync: the queries did not rewrite the table.
     expect(table.writes.slice(writesBefore).every((w) => !w.replaceAll)).toBe(true);
+  }, 60000);
+
+  it("answers like the scan while the rows are still only in the table", async () => {
+    const db = await openSeeded(120);
+    await db.query!({ sortBy: [{ field: "title" }] });
+    await flush();
+    restart();
+    const reopened = await tenant.openDB("summary-sql");
+    (reopened as any).getSummaryStore(SUMMARY_CONFIG);
+    setSummarySqlMinEntries(0);
+    // Changes and deletions after the restore, partly not yet in the table.
+    for (const i of [3, 4, 5]) {
+      await reopened.changeDoc(await reopened.getDocument(docId(i)), async (d) => {
+        d.getData().folder = "Inbox";
+        d.getData().title = `new ${i}`;
+      });
+    }
+    await reopened.deleteDocument(docId(6));
+    await reopened.createDocuments([{ id: "a_new", initialValues: { type: "task", folder: "Inbox", title: "fresh", amount: 5 } }]);
+    const indexed: MindooQuery[] = [
+      { filter: v.eq(v.field("folder"), "Inbox"), sortBy: [{ field: "amount", direction: "descending" }], limit: 7 },
+      { filter: v.eq(v.field("type"), "task"), sortBy: [{ field: "title" }], limit: 10, offset: 4 },
+      { sortBy: [{ field: "title" }] },
+      { filter: v.eq(v.field("type"), "note"), sortBy: [{ field: "folder" }] },
+    ];
+    const summary = (reopened as any).getSummaryStore();
+    const sqlResults: MindooQueryResult[] = [];
+    for (const query of indexed) sqlResults.push(await reopened.query!(query));
+    expect(summary.hasAllEntries()).toBe(false);
+    // The table's row counter followed the upserts and the deletion.
+    expect(summary.getSize()).toBe(120);
+    expect(sqlResults[2].total).toBe(120);
+    expect(sqlResults[2].rows.map((r) => r.docId)).toContain("a_new");
+    expect(sqlResults[2].rows.map((r) => r.docId)).not.toContain(docId(6));
+    // The same queries on the scan path, after every row is in memory.
+    setSummarySqlMinEntries(Number.POSITIVE_INFINITY);
+    for (let i = 0; i < indexed.length; i++) {
+      expect(await reopened.query!(indexed[i])).toEqual(sqlResults[i]);
+    }
+    expect(summary.hasAllEntries()).toBe(true);
+    expect(summary.getSize()).toBe(120);
+  }, 60000);
+
+  it("loads every row for a view after a restore", async () => {
+    const db = await openSeeded(40);
+    await db.query!({ sortBy: [{ field: "title" }] });
+    await flush();
+    restart();
+    const reopened = await tenant.openDB("summary-sql");
+    (reopened as any).getSummaryStore(SUMMARY_CONFIG);
+    const view = await reopened.queryView!({
+      filter: v.eq(v.field("type"), "mail"),
+      columns: [VirtualViewColumn.sorted("title", ColumnSorting.ASCENDING)],
+    });
+    expect(view.getView().getRoot().getDescendantDocumentCount()).toBe(13);
+    view.dispose();
   }, 60000);
 
   it("moves a bucket snapshot into the table", async () => {
@@ -335,26 +408,32 @@ describe("summary rows in SQLite", () => {
       (sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'summary_ix_%'").all() as Array<{ name: string }>)
         .map((row) => row.name)
         .sort();
-    // type, _lastModified, plus the six declared
-    expect(indexNames().length).toBe(8);
+    // Per declaration one index on the sort keys and one value lookup
+    // (_lastModified: one column, one index): 8 + 7.
+    expect(indexNames().length).toBe(15);
     const plan = await (table.inner as SqliteSummaryTable).explain(
       (db as any).getSummaryStore().getCachePrefix(),
       {
-        where: "json_extract(sort_keys, '$.\"folder\"') = ?",
-        params: ["3x"],
+        where: "json_extract(fields, '$.\"folder\"') = ?",
+        params: ["Inbox"],
         orderBy: "json_extract(sort_keys, '$.\"amount\"') DESC, doc_key ASC, doc_id ASC",
         limit: 10,
       },
     );
     expect(plan.join(" | ")).toMatch(/USING INDEX summary_ix_/);
     expect(plan.join(" | ")).not.toMatch(/SCAN summary_row/);
+    // Counting the matches reads only the index.
+    const countPlan = sqlite
+      .prepare("EXPLAIN QUERY PLAN SELECT count(*) FROM summary_row WHERE summary_key = ? AND json_extract(fields, '$.\"folder\"') = ?")
+      .all("k", "Inbox") as Array<{ detail: string }>;
+    expect(countPlan.map((row) => row.detail).join(" | ")).toMatch(/COVERING INDEX/);
 
     const writesBefore = table.writes.length;
     (db as any).getSummaryStore({ include: ["meta.owner"], indexes: ["title"] });
     await db.query!({ sortBy: [{ field: "title" }], limit: 5 });
     const rewrite = table.writes.slice(writesBefore).find((w) => w.replaceAll);
     expect(rewrite?.sortFields).toEqual(["title", "type"]);
-    expect(indexNames().length).toBe(3);
+    expect(indexNames().length).toBe(5);
   }, 60000);
 
   it("rewrites the sort keys when the collation changes", async () => {

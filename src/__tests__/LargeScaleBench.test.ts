@@ -57,6 +57,7 @@ const INDEX_SQLITE = process.env.BENCH_INDEX === "sqlite";
 const SKIP_QUERY = process.env.BENCH_SKIP_QUERY === "1";
 const SUMMARY_DURING_SEED = process.env.BENCH_SUMMARY_DURING_SEED === "1";
 const SUMMARY_SQL = process.env.BENCH_SUMMARY_SQL === "1";
+const collectGarbage = (): void => (globalThis as { gc?: () => void }).gc?.();
 const BENCH_SUMMARY_CONFIG = { indexes: [["folder", "receivedAt"], "receivedAt", "subject"] };
 const TENANT_ID = "bench-large";
 const gc = (globalThis as unknown as { gc?: () => void }).gc;
@@ -408,9 +409,12 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
           ["contains (not compiled), limit 50", { filter: v.contains(v.field("subject"), "invoice offer"), sortBy: [{ field: "receivedAt", direction: "descending" }], limit: 50 }],
         ];
         for (const [label, query] of queries) {
+          // (run with --expose-gc: a major collection inside a timing would dominate it)
           setSummarySqlMinEntries(Number.POSITIVE_INFINITY);
+          collectGarbage();
           const scan = await timed(async () => db.query!(query));
           setSummarySqlMinEntries(0);
+          collectGarbage();
           const sql = await timed(async () => db.query!(query));
           const same = JSON.stringify(scan.value?.rows) === JSON.stringify(sql.value?.rows) && scan.value?.total === sql.value?.total;
           log(`  query ${label}: scan ${scan.ms.toFixed(0)} ms, sql ${sql.ms.toFixed(0)} ms, total ${sql.value?.total}${same ? "" : " — RESULTS DIFFER"}${sql.error ? `, FAILED ${sql.error}` : ""}`);
@@ -434,8 +438,14 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
         heap0 = heapMb();
         const restored = await timed(async () => db.getSummaryStore!(BENCH_SUMMARY_CONFIG).update());
         log(`summary restore from table: ${s(restored.ms)}, ${db.getSummaryStore!().getSize()} entries, heap +${(heapMb() - heap0).toFixed(0)} MB`);
+        collectGarbage();
         const q = await timed(async () => db.query!(queries[0][1]));
         log(`  first query after restore (sql): ${q.ms.toFixed(0)} ms`);
+        const q2 = await timed(async () => db.query!(queries[2][1]));
+        log(`  second query after restore (sql, other index): ${q2.ms.toFixed(0)} ms`);
+        heap0 = heapMb();
+        const loadAll = await timed(async () => db.getSummaryStore!().ensureAllEntries());
+        log(`  load every row (for views / unindexed queries): ${s(loadAll.ms)}, heap +${(heapMb() - heap0).toFixed(0)} MB`);
         setSummarySqlMinEntries(2000);
         await tenant.disposeCacheManager();
         storeFactory.close();
