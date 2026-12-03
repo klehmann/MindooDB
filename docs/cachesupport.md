@@ -329,6 +329,21 @@ const db = new DatabaseSync("cache.db");
 const store = new SqliteLocalCacheStore(createNodeSqliteExecutor(db));
 ```
 
+### The whole cache in SQLite — `createSqliteCacheStore`
+
+`createSqliteCacheStore(executor, options)` puts a tenant's whole cache into one SQLite database: cache records (`SqliteLocalCacheStore`) plus the doc-state, summary and full-text tables. `executor(connection)` returns the executor of each part (`"cache"`, `"doc_state"`, `"summary"`, `"fulltext"`); the parts may share a database file but need connections of their own, because each runs its own transactions.
+
+With `encryptedAtRest: true` (a SQLCipher database) the store says so (`LocalCacheStore.encryptedAtRest`), and the tenant uses it without its AES-GCM layer per value.
+
+**Across a bridge (`RpcSqliteExecutor` / `SqlRpcServer`).** When the database lives in another runtime — Haven's native app keeps it in a SQLCipher file, MindooDB runs in the WebView — `RpcSqliteExecutor` sends the statements to a `SqlRpcServer` on the other side (same transport shape as the store RPC: requests plus a binary channel for blobs). Inside a transaction, statements are sent together with the next read or the COMMIT, so a flush costs a few round trips instead of one per row; an error of such a statement surfaces at that point and the caller's ROLLBACK undoes the transaction. The optional `key` (hex) travels with each request, and the server uses it when it opens the database (`PRAGMA key`). The store RPC takes a `key` the same way (`RpcContentAddressedStoreFactory` option) for encrypted store files.
+
+```typescript
+const cache = createSqliteCacheStore(
+  (connection) => new RpcSqliteExecutor(transport, { scope: namespace, connection, key }),
+  { encryptedAtRest: true },
+);
+```
+
 ### In-Memory — `InMemoryLocalCacheStore`
 
 **Import:** `import { InMemoryLocalCacheStore } from "mindoodb"`

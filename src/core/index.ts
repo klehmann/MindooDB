@@ -443,6 +443,11 @@ export { EncryptedLocalCacheStore } from "./cache/EncryptedLocalCacheStore";
 export { listCacheIds } from "./cache/LocalCacheStore";
 export { SqliteLocalCacheStore, type SqliteLocalCacheStoreOptions } from "./cache/SqliteLocalCacheStore";
 export {
+  createSqliteCacheStore,
+  type SqliteCacheConnection,
+  type SqliteCacheStoreOptions,
+} from "./cache/createSqliteCacheStore";
+export {
   SqliteDocStateTable,
   getDocStateTable,
   withDocStateTable,
@@ -555,6 +560,19 @@ export {
   type StoreRpcRequest,
   type StoreRpcTarget,
 } from "./appendonlystores/rpc/RpcContentAddressedStore";
+export {
+  RpcSqliteExecutor,
+  SqlRpcServer,
+  isSqlRpcRequest,
+  type RpcSqliteExecutorOptions,
+  type SqlRpcClientTransport,
+  type SqlRpcOp,
+  type SqlRpcOpKind,
+  type SqlRpcRequest,
+  type SqlRpcResponse,
+  type SqlRpcServerBytes,
+  type SqlRpcServerOptions,
+} from "./appendonlystores/rpc/SqlRpc";
 export {
   MigratingContentAddressedStoreFactory,
   migrateStoreEntries,

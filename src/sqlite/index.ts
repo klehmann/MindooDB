@@ -30,3 +30,13 @@ export {
   type StoreRpcClientTransport,
   type StoreRpcRequest,
 } from "../core/appendonlystores/rpc/RpcContentAddressedStore";
+// SQL RPC: the host serves its SQLite databases (e.g. SQLCipher) to MindooDB's
+// tables in a WebView (see SqlRpc.ts).
+export {
+  SqlRpcServer,
+  isSqlRpcRequest,
+  type SqlRpcRequest,
+  type SqlRpcResponse,
+  type SqlRpcServerBytes,
+  type SqlRpcServerOptions,
+} from "../core/appendonlystores/rpc/SqlRpc";

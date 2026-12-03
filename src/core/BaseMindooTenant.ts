@@ -326,7 +326,10 @@ export class BaseMindooTenant implements MindooTenant {
     // with a key everybody can derive, so it stays in memory instead.
     if (localCacheStore) {
       let encryptedStore: LocalCacheStore;
-      if (preDecryptedMaterial?.cacheEncryptionKey) {
+      if (localCacheStore.encryptedAtRest === true) {
+        // Encrypted by the store itself (SQLCipher): no second layer.
+        encryptedStore = localCacheStore;
+      } else if (preDecryptedMaterial?.cacheEncryptionKey) {
         encryptedStore = new EncryptedLocalCacheStore(localCacheStore, {
           cacheKey: preDecryptedMaterial.cacheEncryptionKey,
           cryptoAdapter: this.cryptoAdapter,
