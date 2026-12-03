@@ -14,6 +14,9 @@ import {
   SqliteDocStateTable,
   type DocStateTable,
   type DocStateWrite,
+  type DocStateRow,
+  encodeDocStatePack,
+  decodeDocStatePack,
 } from "../core/cache/DocStateTable";
 import {
   MindooTenant,
@@ -59,6 +62,15 @@ class RecordingTable implements DocStateTable {
     this.writes.push(change);
     await this.inner.write(dbKey, change);
   }
+  snapshotReads = 0;
+  async readSnapshot(dbKey: string) {
+    const rows = (await this.inner.readSnapshot?.(dbKey)) ?? null;
+    if (rows) this.snapshotReads++;
+    return rows;
+  }
+  wantsSnapshot(dbKey: string, rowCount: number) {
+    return this.inner.wantsSnapshot?.(dbKey, rowCount) ?? false;
+  }
   clear(dbKey: string) {
     return this.inner.clear(dbKey);
   }
@@ -80,6 +92,8 @@ describe("index backend sqlite (DocStateTable)", () => {
     table = new RecordingTable(
       new SqliteDocStateTable(createNodeSqliteExecutor(new DatabaseSync(":memory:")), {
         insertBatchRows: 3,
+        snapshotMinRows: 6,
+        snapshotMinChanged: 2,
       }),
     );
     tableEnabled = true;
@@ -192,6 +206,76 @@ describe("index backend sqlite (DocStateTable)", () => {
     expect(seen[seen.length - 1]).toBe(ids[4]);
     expect(seen.sort()).toEqual([...ids].sort());
   }, 60000);
+
+  it("opens from a packed snapshot plus the rows written after it", async () => {
+    const db = await tenant.openDB("packed", { documentCacheConfig: { maxEntries: 3 } });
+    const ids = await createDocs(db, 8);
+    await flush();
+    // 8 rows ≥ snapshotMinRows: the first write carries a snapshot.
+    expect(table.writes[table.writes.length - 1].snapshot).toHaveLength(8);
+
+    // A change after the snapshot: written as a row only.
+    await db.changeDoc(await db.getDocument(ids[1]), (d: MindooDoc) => {
+      d.getData().idx = 10;
+    });
+    await flush();
+    expect(table.writes[table.writes.length - 1].snapshot).toBeUndefined();
+    const before = indexState(db);
+    const l2Before = new Map((db as any).l2RecordChangeSeqs);
+
+    restart();
+    const reopened = await tenant.openDB("packed", { documentCacheConfig: { maxEntries: 3 } });
+    expect(table.snapshotReads).toBe(1);
+    expect(indexState(reopened)).toEqual(before);
+    expect(new Map((reopened as any).l2RecordChangeSeqs)).toEqual(l2Before);
+    expect((await reopened.getDocument(ids[1])).getData().idx).toBe(10);
+
+    // More changes than snapshotMinChanged: the next write takes a new snapshot.
+    for (const i of [2, 3, 4]) {
+      await reopened.changeDoc(await reopened.getDocument(ids[i]), (d: MindooDoc) => {
+        d.getData().idx = 100 + i;
+      });
+      await flush();
+    }
+    expect(table.writes.some((w) => w.snapshot?.length === 8)).toBe(true);
+
+    restart();
+    table.snapshotReads = 0;
+    const third = await tenant.openDB("packed", { documentCacheConfig: { maxEntries: 3 } });
+    expect(table.snapshotReads).toBe(1);
+    expect((await third.getDocument(ids[3])).getData().idx).toBe(103);
+  }, 60000);
+
+  it("drops the snapshot when rows are removed", async () => {
+    const sqlTable = new SqliteDocStateTable(createNodeSqliteExecutor(new DatabaseSync(":memory:")), { snapshotMinRows: 2 });
+    const row = (docId: string, changeSeq: number): DocStateRow => ({
+      docId, changeSeq, lastModified: changeSeq, isDeleted: false, decryptionKeyId: "default",
+      accessState: "visible", awaitingWitness: false, witnessed: false, l2ChangeSeq: null, l2DeltaCount: 0,
+    });
+    const all = [row("a", 1), row("b", 2), row("c", 3)];
+    await sqlTable.write("db", { metaJson: "{}", upserts: all, deletes: [], replaceAll: true, snapshot: all });
+    await sqlTable.write("db", { metaJson: "{}", upserts: [row("b", 4)], deletes: [], replaceAll: false });
+    expect(await sqlTable.readSnapshot("db")).toEqual([row("a", 1), row("b", 4), row("c", 3)]);
+    await sqlTable.write("db", { metaJson: "{}", upserts: [], deletes: ["c"], replaceAll: false });
+    expect(await sqlTable.readSnapshot("db")).toBeNull();
+    expect(sqlTable.wantsSnapshot("db", 2)).toBe(true);
+  });
+
+  it("packs and unpacks doc-state rows", () => {
+    const rows: DocStateRow[] = [
+      { docId: "a", changeSeq: 1, lastModified: 1700000000123, isDeleted: false, decryptionKeyId: "default", accessState: "visible", awaitingWitness: false, witnessed: true, l2ChangeSeq: null, l2DeltaCount: 0 },
+      { docId: "ünï_😀", changeSeq: 2, lastModified: 0, isDeleted: true, decryptionKeyId: "k2", accessState: "inaccessible", awaitingWitness: true, witnessed: false, l2ChangeSeq: 2, l2DeltaCount: 7 },
+      { docId: "c", changeSeq: 2 ** 40, lastModified: 5, isDeleted: false, decryptionKeyId: "default", accessState: "visible", awaitingWitness: false, witnessed: false, l2ChangeSeq: 2 ** 40, l2DeltaCount: 1 },
+    ];
+    expect(decodeDocStatePack(encodeDocStatePack(rows)!)).toEqual(rows);
+    expect(decodeDocStatePack(encodeDocStatePack([])!)).toEqual([]);
+    expect(encodeDocStatePack([{ ...rows[0], docId: "a\nb" }])).toBeNull();
+    // A view into a larger buffer at an odd offset (as drivers may return).
+    const packed = encodeDocStatePack(rows)!;
+    const shifted = new Uint8Array(packed.length + 3);
+    shifted.set(packed, 3);
+    expect(decodeDocStatePack(shifted.subarray(3))).toEqual(rows);
+  });
 
   it("migrates a db-meta checkpoint into rows and back", async () => {
     tableEnabled = false;
