@@ -40,6 +40,11 @@ export interface StoreRpcTarget {
   dbId: string;
   kind: StoreKind;
   options?: OpenStoreOptions;
+  /**
+   * Hex key of encrypted store files (SQLCipher), sent with every request;
+   * the server uses it when it opens the scope's stores.
+   */
+  key?: string;
 }
 
 export interface StoreRpcRequest {
@@ -97,6 +102,8 @@ export interface RpcContentAddressedStoreFactoryOptions {
   scope: string;
   /** Optional methods to expose; defaults to {@link SQLITE_STORE_RPC_METHODS}. */
   optionalMethods?: StoreRpcOptionalMethod[];
+  /** Hex key of encrypted store files (see {@link StoreRpcTarget.key}). */
+  key?: string;
 }
 
 type Callable = (...args: unknown[]) => Promise<unknown>;
@@ -284,7 +291,13 @@ export class RpcContentAddressedStoreFactory implements ContentAddressedStoreFac
   }
 
   createStore(dbId: string, options?: OpenStoreOptions): CreateStoreResult {
-    const target = (kind: StoreKind): StoreRpcTarget => ({ scope: this.options.scope, dbId, kind, options });
+    const target = (kind: StoreKind): StoreRpcTarget => ({
+      scope: this.options.scope,
+      dbId,
+      kind,
+      options,
+      ...(this.options.key ? { key: this.options.key } : {}),
+    });
     return {
       docStore: new RpcContentAddressedStore(this.transport, target(StoreKind.docs), this.optionalMethods),
       attachmentStore: new RpcContentAddressedStore(this.transport, target(StoreKind.attachments), this.optionalMethods),

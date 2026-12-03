@@ -1,0 +1,255 @@
+/**
+ * SQL over RPC: MindooDB's SQLite tables run unchanged through
+ * RpcSqliteExecutor against a SqlRpcServer, with few round trips per
+ * transaction and blobs over the binary channel.
+ */
+
+import { DatabaseSync } from "node:sqlite";
+
+import {
+  RpcSqliteExecutor,
+  SqlRpcServer,
+  isSqlRpcRequest,
+  type SqlRpcClientTransport,
+  type SqlRpcRequest,
+} from "../core/appendonlystores/rpc/SqlRpc";
+import { createNodeSqliteExecutor } from "../node/appendonlystores/sqlite/NodeSqliteStore";
+import { SqliteDocStateTable, type DocStateRow } from "../core/cache/DocStateTable";
+import { SqliteSummaryTable } from "../core/cache/SummaryTable";
+import { SqliteFulltextTable } from "../core/cache/FulltextTable";
+import { SqliteLocalCacheStore } from "../core/cache/SqliteLocalCacheStore";
+import type { SqliteExecutor } from "../core/appendonlystores/sqlite/SqliteDriver";
+import { createSqliteCacheStore } from "../core/cache/createSqliteCacheStore";
+import { BaseMindooTenantFactory } from "../core/BaseMindooTenantFactory";
+import { InMemoryContentAddressedStore } from "../core/appendonlystores/InMemoryContentAddressedStore";
+import { CacheManager } from "../core/cache/CacheManager";
+import { StoreKind, type ContentAddressedStoreFactory, type CreateStoreResult, type OpenStoreOptions } from "../core/types";
+import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
+import { createViewLanguage } from "../core/expressions";
+import { setSummarySqlMinEntries } from "../core/query/executeQuery";
+
+/** Client and server in one process, like the native bridge: JSON requests, a blob map. */
+function inProcess(): {
+  transport: SqlRpcClientTransport;
+  calls: SqlRpcRequest[];
+  openedWith: Array<{ scope: string; connection: string; key?: string }>;
+} {
+  const databases = new Map<string, DatabaseSync>();
+  const blobs = new Map<string, Uint8Array>();
+  const calls: SqlRpcRequest[] = [];
+  const openedWith: Array<{ scope: string; connection: string; key?: string }> = [];
+  const server = new SqlRpcServer({
+    openDatabase: async (scope, connection, key) => {
+      openedWith.push({ scope, connection, key });
+      // Connections of a scope share one database (one file on the device).
+      let db = databases.get(scope);
+      if (!db) {
+        db = new DatabaseSync(":memory:");
+        databases.set(scope, db);
+      }
+      return createNodeSqliteExecutor(db);
+    },
+    bytes: {
+      take: async (id) => {
+        const bytes = blobs.get(id) ?? null;
+        blobs.delete(id);
+        return bytes;
+      },
+      offer: async (id, bytes) => {
+        blobs.set(id, bytes);
+      },
+    },
+  });
+  const transport: SqlRpcClientTransport = {
+    call: async (request) => {
+      // Through JSON, as over the bridge.
+      const sent = JSON.parse(JSON.stringify(request)) as SqlRpcRequest;
+      expect(isSqlRpcRequest(sent)).toBe(true);
+      calls.push(sent);
+      return JSON.parse(JSON.stringify(await server.handle(sent)));
+    },
+    sendBytes: async (id, bytes) => {
+      blobs.set(id, new Uint8Array(bytes));
+    },
+    receiveBytes: async (id) => {
+      const bytes = blobs.get(id);
+      blobs.delete(id);
+      if (!bytes) throw new Error("no such blob");
+      return bytes;
+    },
+  };
+  return { transport, calls, openedWith };
+}
+
+function row(docId: string, changeSeq: number): DocStateRow {
+  return {
+    docId,
+    changeSeq,
+    lastModified: changeSeq,
+    isDeleted: false,
+    decryptionKeyId: "default",
+    accessState: "visible",
+    awaitingWitness: false,
+    witnessed: false,
+    l2ChangeSeq: changeSeq % 2 === 0 ? changeSeq : null,
+    l2DeltaCount: 0,
+  };
+}
+
+describe("SQL over RPC", () => {
+  it("runs statements, reads rows and moves blobs as bytes", async () => {
+    const { transport, calls, openedWith } = inProcess();
+    const sql: SqliteExecutor = new RpcSqliteExecutor(transport, { scope: "tenant-a", key: "00ff" });
+    await sql.exec("CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER, data BLOB, changes TEXT)");
+    const blob = new Uint8Array([0, 1, 2, 255]);
+    expect(await sql.run("INSERT INTO t VALUES (?, ?, ?, ?)", ["a", 1, blob, "x"])).toEqual({ changes: 1 });
+    expect(await sql.get("SELECT * FROM t WHERE id = ?", ["a"])).toEqual({ id: "a", n: 1, data: blob, changes: "x" });
+    expect(await sql.get("SELECT * FROM t WHERE id = ?", ["missing"])).toBeUndefined();
+    expect(await sql.all("SELECT id FROM t")).toEqual([{ id: "a" }]);
+    // The blob went as bytes, not as JSON.
+    expect(JSON.stringify(calls)).not.toContain("255");
+    expect(openedWith).toEqual([{ scope: "tenant-a", connection: "main", key: "00ff" }]);
+  });
+
+  it("sends a transaction's statements together and reports a failing one at COMMIT", async () => {
+    const { transport, calls } = inProcess();
+    const sql = new RpcSqliteExecutor(transport, { scope: "s" });
+    await sql.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+    calls.length = 0;
+    await sql.exec("BEGIN IMMEDIATE");
+    for (let i = 0; i < 100; i++) await sql.run("INSERT INTO t VALUES (?)", [i]);
+    await sql.exec("COMMIT");
+    expect(calls).toHaveLength(1);
+    expect((await sql.get("SELECT count(*) AS n FROM t"))!.n).toBe(100);
+
+    // A duplicate key inside a transaction: COMMIT throws, ROLLBACK undoes it.
+    await sql.exec("BEGIN IMMEDIATE");
+    await sql.run("INSERT INTO t VALUES (?)", [1000]);
+    await sql.run("INSERT INTO t VALUES (?)", [5]);
+    await expect(sql.exec("COMMIT")).rejects.toThrow(/UNIQUE/);
+    await sql.exec("ROLLBACK");
+    expect((await sql.get("SELECT count(*) AS n FROM t"))!.n).toBe(100);
+    // The connection is usable afterwards.
+    await sql.exec("BEGIN IMMEDIATE");
+    await sql.run("INSERT INTO t VALUES (?)", [2000]);
+    await sql.exec("COMMIT");
+    expect((await sql.get("SELECT count(*) AS n FROM t"))!.n).toBe(101);
+  });
+
+  it("runs the doc-state, summary, full-text and cache tables", async () => {
+    const { transport, calls } = inProcess();
+    const executor = (connection: string) => new RpcSqliteExecutor(transport, { scope: "tenant", connection });
+
+    const docState = new SqliteDocStateTable(executor("doc_state"), { snapshotMinRows: 2 });
+    const rows = [row("a", 1), row("b", 2), row("c", 3)];
+    calls.length = 0;
+    await docState.write("db", { metaJson: "{\"m\":1}", upserts: rows, deletes: [], replaceAll: true, snapshot: rows });
+    // Schema setup aside, one write is a handful of round trips.
+    expect(calls.length).toBeLessThanOrEqual(8);
+    expect(await docState.readMeta("db")).toBe("{\"m\":1}");
+    expect(await docState.readSnapshot("db")).toEqual(rows);
+
+    const summary = new SqliteSummaryTable(executor("summary"), { collation: "root" });
+    await summary.write("sum", {
+      metaJson: "{}",
+      upserts: [
+        { docId: "a", fields: { folder: "Inbox", title: "Zebra" }, lastModified: 1, changeSeq: 1, decryptionKeyId: null },
+        { docId: "b", fields: { folder: "Inbox", title: "apple" }, lastModified: 2, changeSeq: 2, decryptionKeyId: null },
+      ],
+      deletes: [],
+      replaceAll: true,
+      sortFields: ["folder", "title"],
+      indexes: [["folder", "title"]],
+    });
+    expect(
+      await summary.selectDocIds("sum", {
+        where: "json_extract(fields, '$.\"folder\"') = ?",
+        params: ["Inbox"],
+        orderBy: "json_extract(sort_keys, '$.\"title\"') ASC, doc_key ASC, doc_id ASC",
+      }),
+    ).toEqual(["b", "a"]);
+    expect(await summary.count("sum", { where: null, params: [], orderBy: null })).toBe(2);
+
+    const fulltext = new SqliteFulltextTable(executor("fulltext"));
+    await fulltext.write("ft", { metaJson: "{}", fields: ["body"], upserts: [["a", "hello 0hello"], ["b", "world"]], deletes: [], clearAll: false });
+    expect((await fulltext.search("ft", '"hel"*')).map((hit) => hit.docId)).toEqual(["a"]);
+
+    const cache = new SqliteLocalCacheStore(executor("cache"));
+    const value = new Uint8Array(100_000).map((_, i) => i % 251);
+    await cache.put("doc", "t/db/a", value);
+    expect(await cache.get("doc", "t/db/a")).toEqual(value);
+    expect(await cache.listPrefix("doc", "t/db/")).toEqual(["t/db/a"]);
+  });
+});
+
+class PersistentInMemoryStoreFactory implements ContentAddressedStoreFactory {
+  private stores = new Map<string, CreateStoreResult>();
+  createStore(dbId: string, options?: OpenStoreOptions): CreateStoreResult {
+    let pair = this.stores.get(dbId);
+    if (!pair) {
+      pair = {
+        docStore: new InMemoryContentAddressedStore(dbId, StoreKind.docs, undefined, options),
+        attachmentStore: new InMemoryContentAddressedStore(dbId, StoreKind.attachments, undefined, options),
+      };
+      this.stores.set(dbId, pair);
+    }
+    return pair;
+  }
+}
+
+describe("a tenant's cache in SQLite over RPC", () => {
+  afterEach(() => setSummarySqlMinEntries(2000));
+
+  it("keeps index, summary, full text and documents across a restart", async () => {
+    const { transport, calls } = inProcess();
+    const cacheStore = createSqliteCacheStore(
+      (connection) => new RpcSqliteExecutor(transport, { scope: "tenant-x", connection, key: "abcd" }),
+      { collation: "root", encryptedAtRest: true },
+    );
+    const factory = new BaseMindooTenantFactory(new PersistentInMemoryStoreFactory(), new NodeCryptoAdapter(), undefined, cacheStore);
+    const tenant = (
+      await factory.createTenant({
+        tenantId: "rpc-tenant",
+        adminName: "CN=admin/O=test",
+        adminPassword: "adminpw",
+        userName: "CN=user/O=test",
+        userPassword: "userpw",
+      })
+    ).tenant as any;
+    const replaceCacheManager = () => {
+      const old = tenant.cacheManager;
+      if (old.timer) clearTimeout(old.timer);
+      old.disposed = true;
+      tenant.cacheManager = new CacheManager(old.getStore(), { flushIntervalMs: 60000 });
+    };
+    // SQLCipher encrypts: the tenant adds no AES-GCM layer of its own.
+    expect(tenant.cacheManager.getStore()).toBe(cacheStore);
+    replaceCacheManager();
+    const v = createViewLanguage<Record<string, unknown>>();
+    setSummarySqlMinEntries(0);
+
+    const db = await tenant.openDB("mail");
+    db.getSummaryStore({ indexes: ["folder"] });
+    db.getFullTextIndex({ enabled: true });
+    await db.createDocuments(
+      Array.from({ length: 30 }, (_, i) => ({ id: `m_${i}`, initialValues: { folder: i % 3 === 0 ? "Inbox" : "Sent", subject: `Mail number ${i} about ${i % 2 ? "cats" : "dogs"}` } })),
+    );
+    const before = await db.query({ filter: v.eq(v.field("folder"), "Inbox"), sortBy: [{ field: "folder" }], limit: 5 });
+    expect(before.total).toBe(10);
+    expect((await db.getFullTextIndex().search("cats")).hits).toHaveLength(15);
+    await tenant.cacheManager.flush();
+    expect(calls.some((call) => call.connection === "doc_state")).toBe(true);
+    expect(calls.every((call) => call.key === "abcd")).toBe(true);
+
+    replaceCacheManager();
+    tenant.databaseCache.clear();
+    const reopened = await tenant.openDB("mail");
+    reopened.getSummaryStore({ indexes: ["folder"] });
+    reopened.getFullTextIndex({ enabled: true });
+    expect((await reopened.getAllDocumentIds()).filter((id: string) => id.startsWith("m_"))).toHaveLength(30);
+    expect(await reopened.query({ filter: v.eq(v.field("folder"), "Inbox"), sortBy: [{ field: "folder" }], limit: 5 })).toEqual(before);
+    expect((await reopened.getFullTextIndex().search("dogs")).hits).toHaveLength(15);
+    expect((await reopened.getDocument("m_7")).getData().subject).toBe("Mail number 7 about cats");
+    await tenant.disposeCacheManager?.();
+  }, 60000);
+});

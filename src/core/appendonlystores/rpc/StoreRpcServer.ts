@@ -19,8 +19,12 @@ export interface StoreRpcServerBytes {
 }
 
 export interface StoreRpcServerOptions {
-  /** Store factory for a scope (e.g. one SQLite file set per Haven tenant namespace). */
-  createFactory(scope: string): ContentAddressedStoreFactory;
+  /**
+   * Store factory for a scope (e.g. one SQLite file set per Haven tenant
+   * namespace); `key` is the hex key of encrypted store files, if the client
+   * sent one.
+   */
+  createFactory(scope: string, key?: string): ContentAddressedStoreFactory;
   bytes: StoreRpcServerBytes;
 }
 
@@ -72,7 +76,7 @@ export class StoreRpcServer {
     if (!pair) {
       let factory = this.factories.get(scope);
       if (!factory) {
-        factory = this.options.createFactory(scope);
+        factory = this.options.createFactory(scope, request.target.key);
         this.factories.set(scope, factory);
       }
       pair = factory.createStore(dbId, options);

@@ -187,11 +187,15 @@ CREATE TABLE IF NOT EXISTS ${this.prefix}fts_meta (
         for (const docId of change.deletes) {
           await this.deleteDoc(names, docId);
         }
+        // Statements only (no reads), so an executor over a bridge can send
+        // the whole write in one round trip.
         for (const [docId, tokens] of change.upserts) {
           await this.deleteDoc(names, docId);
           await this.executor.run(`INSERT INTO ${names.docs} (doc_id) VALUES (?)`, [docId]);
-          const row = await this.executor.get(`SELECT id FROM ${names.docs} WHERE doc_id = ?`, [docId]);
-          await this.executor.run(`INSERT INTO ${names.text} (rowid, tokens) VALUES (?, ?)`, [Number(row!.id), tokens]);
+          await this.executor.run(
+            `INSERT INTO ${names.text} (rowid, tokens) SELECT id, ? FROM ${names.docs} WHERE doc_id = ?`,
+            [tokens, docId],
+          );
         }
         await this.executor.run(
           `INSERT OR REPLACE INTO ${this.prefix}fts_meta (index_key, meta_json, fields) VALUES (?, ?, ?)`,
@@ -206,10 +210,8 @@ CREATE TABLE IF NOT EXISTS ${this.prefix}fts_meta (
   }
 
   private async deleteDoc(names: { text: string; docs: string }, docId: string): Promise<void> {
-    const row = await this.executor.get(`SELECT id FROM ${names.docs} WHERE doc_id = ?`, [docId]);
-    if (!row) return;
-    await this.executor.run(`DELETE FROM ${names.text} WHERE rowid = ?`, [Number(row.id)]);
-    await this.executor.run(`DELETE FROM ${names.docs} WHERE id = ?`, [Number(row.id)]);
+    await this.executor.run(`DELETE FROM ${names.text} WHERE rowid IN (SELECT id FROM ${names.docs} WHERE doc_id = ?)`, [docId]);
+    await this.executor.run(`DELETE FROM ${names.docs} WHERE doc_id = ?`, [docId]);
   }
 
   async search(indexKey: string, match: string, limit?: number): Promise<FulltextTableHit[]> {

@@ -68,6 +68,13 @@ export interface LocalCacheStore {
   listPrefix?(type: string, prefix: string): Promise<string[]>;
 
   /**
+   * `true` when the store encrypts at rest itself (e.g. a SQLCipher
+   * database): the tenant then uses it as it is instead of wrapping it in an
+   * `EncryptedLocalCacheStore` (AES-GCM per value).
+   */
+  readonly encryptedAtRest?: boolean;
+
+  /**
    * Wipe all data from the cache store.
    */
   clear(): Promise<void>;
