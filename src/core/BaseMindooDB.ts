@@ -278,7 +278,7 @@ import {
   type DepositKeyInfo,
 } from "./userkeys/depositKeys";
 import { fingerprintPublicKeyPem } from "./userkeys/fingerprint";
-import type { LocalCacheStore } from "./cache/LocalCacheStore";
+import { listCacheIds, type LocalCacheStore } from "./cache/LocalCacheStore";
 import type { ICacheable } from "./cache/CacheManager";
 import type { CacheManager } from "./cache/CacheManager";
 import { DocumentSummaryStore } from "./indexing/summary/DocumentSummaryStore";
@@ -3007,9 +3007,7 @@ export class BaseMindooDB implements MindooDB {
     baseKeys: string[],
   ): Promise<void> {
     try {
-      const deltaKeys = (await store.list(DOC_DELTA_CACHE_TYPE)).filter((key) =>
-        key.startsWith(docPrefix),
-      );
+      const deltaKeys = await listCacheIds(store, DOC_DELTA_CACHE_TYPE, docPrefix);
       if (deltaKeys.length === 0) {
         return;
       }
@@ -3584,9 +3582,10 @@ export class BaseMindooDB implements MindooDB {
       }
 
       // 3. Load cached documents
-      const docIds = await store.list("doc");
+      // Only this database's records (stores with sorted keys list them
+      // without reading the ids of every other database).
       const docPrefix = `${prefix}/`;
-      const allOwnedKeys = docIds.filter((id) => id.startsWith(docPrefix));
+      const allOwnedKeys = await listCacheIds(store, "doc", docPrefix);
 
       // The persisted per-doc L2 state must not outlive its record (a
       // record lost outside this instance would otherwise be skipped by the

@@ -1,5 +1,5 @@
 import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
-import type { LocalCacheStore } from "./LocalCacheStore";
+import { listCacheIds, type LocalCacheStore } from "./LocalCacheStore";
 import { getDocStateTable } from "./DocStateTable";
 import type { DocumentSummaryEntry } from "../indexing/summary/types";
 import { collationKey, type CollationName } from "../collation/collationKey";
@@ -127,6 +127,7 @@ export function withSummaryTable(store: LocalCacheStore, table: SummaryTable): S
     put: (type, id, value) => store.put(type, id, value),
     delete: (type, id) => store.delete(type, id),
     list: (type) => store.list(type),
+    listPrefix: (type: string, prefix: string) => listCacheIds(store, type, prefix),
     clear: async () => {
       await store.clear();
       await table.clearAll();

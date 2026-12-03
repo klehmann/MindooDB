@@ -11,6 +11,8 @@
  * - BENCH_INDEX=sqlite: keep the per-document state as rows of a
  *   DocStateTable (`<dir>/index.db`) instead of the `db-meta` checkpoint
  * - BENCH_SKIP_QUERY=1: stop after the open phases (no summary, no query)
+ * - BENCH_CACHE=sqlite: keep the local cache (L2 records …) in a SQLite file
+ *   (SqliteLocalCacheStore) instead of memory
  * - BENCH_SUMMARY_SQL=1: keep the summary rows in a SummaryTable (SQLite file)
  *   for the query phase, and compare SQL queries with the in-memory scan
  * - BENCH_SUMMARY_DURING_SEED=1: activate the summary before writing, so it
@@ -38,6 +40,7 @@ import { SqliteDocStateTable, withDocStateTable, type DocStateWrite } from "../c
 import { DatabaseSync } from "node:sqlite";
 import { statSync } from "fs";
 import { SqliteSummaryTable, withSummaryTable } from "../core/cache/SummaryTable";
+import { SqliteLocalCacheStore } from "../core/cache/SqliteLocalCacheStore";
 import { setSummarySqlMinEntries } from "../core/query/executeQuery";
 import { MindooLogger, LogLevel } from "../core/logging";
 import { createViewLanguage } from "../core/expressions";
@@ -57,6 +60,13 @@ const INDEX_SQLITE = process.env.BENCH_INDEX === "sqlite";
 const SKIP_QUERY = process.env.BENCH_SKIP_QUERY === "1";
 const SUMMARY_DURING_SEED = process.env.BENCH_SUMMARY_DURING_SEED === "1";
 const SUMMARY_SQL = process.env.BENCH_SUMMARY_SQL === "1";
+const CACHE_SQLITE = process.env.BENCH_CACHE === "sqlite";
+
+function openSqliteCache(dir: string): SqliteLocalCacheStore {
+  const db = new DatabaseSync(path.join(dir, "cache.db"));
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+  return new SqliteLocalCacheStore(createNodeSqliteExecutor(db));
+}
 const collectGarbage = (): void => (globalThis as { gc?: () => void }).gc?.();
 const BENCH_SUMMARY_CONFIG = { indexes: [["folder", "receivedAt"], "receivedAt", "subject"] };
 const TENANT_ID = "bench-large";
@@ -259,8 +269,11 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       let storeFactory = new NodeSqliteStoreFactory(dir);
       const measuringStore = new MeasuringCacheStore();
       let docStateTable = INDEX_SQLITE ? openDocStateTable(dir) : null;
+      // BENCH_CACHE=sqlite: L2 records and the rest of the cache in a SQLite file.
+      const sqliteCache = CACHE_SQLITE ? openSqliteCache(dir) : null;
+      const baseCacheStore: LocalCacheStore = sqliteCache ?? measuringStore;
       const cacheStoreFor = (): LocalCacheStore =>
-        docStateTable ? withDocStateTable(measuringStore, docStateTable) : measuringStore;
+        docStateTable ? withDocStateTable(baseCacheStore, docStateTable) : baseCacheStore;
       log(`index backend: ${INDEX_SQLITE ? "sqlite (doc-state rows)" : "checkpoint (db-meta)"}`);
       const opened = await openTenant(storeFactory, cacheStoreFor());
       let tenant = opened.tenant;
@@ -344,6 +357,13 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       });
       await stop("warm");
       log(`warm open: ${s(warm.ms)}, heap +${(heapMb() - heap0).toFixed(0)} MB${warm.error ? `, FAILED ${warm.error}` : ""}`);
+      // Documents read after the open (from L2 where cached, else materialized).
+      const allIds = await db.getAllDocumentIds();
+      const sample = Array.from({ length: Math.min(2000, allIds.length) }, (_, i) => allIds[Math.floor((i * allIds.length) / 2000)]);
+      const reads = await timed(async () => {
+        for (const docId of sample) await db.getDocument(docId);
+      });
+      log(`read ${sample.length} documents after warm open: ${s(reads.ms)}${reads.error ? `, FAILED ${reads.error}` : ""}`);
       const flushAfterWarm = await timed(async () => tenant.getCacheManager()!.flush());
       log(`flush after warm open: ${flushAfterWarm.ms.toFixed(0)} ms, ${describeFlush()}`);
       await tenant.disposeCacheManager();

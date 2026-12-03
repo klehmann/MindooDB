@@ -298,6 +298,26 @@ export class IndexedDBLocalCacheStore implements LocalCacheStore {
     });
   }
 
+  async listPrefix(type: string, idPrefix: string): Promise<string[]> {
+    return this.runWithReconnect(async () => {
+    const db = await this.getDb();
+    const typePrefix = `${type}\0`;
+    const prefix = `${typePrefix}${idPrefix}`;
+
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const store = tx.objectStore(STORE_NAME);
+      const range = IDBKeyRange.bound(prefix, prefix + "\uffff", false, false);
+      const request = store.getAllKeys(range);
+      request.onsuccess = () => {
+        const keys = request.result as string[];
+        resolve(keys.map(k => k.slice(typePrefix.length)));
+      };
+      request.onerror = () => reject(request.error);
+    });
+    });
+  }
+
   async clear(): Promise<void> {
     return this.runWithReconnect(async () => {
     const db = await this.getDb();

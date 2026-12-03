@@ -1,5 +1,5 @@
 import type { SqliteExecutor } from "../appendonlystores/sqlite/SqliteDriver";
-import type { LocalCacheStore } from "./LocalCacheStore";
+import { listCacheIds, type LocalCacheStore } from "./LocalCacheStore";
 
 /**
  * Per-document state a database keeps between opens: its changefeed index
@@ -109,6 +109,7 @@ export function withDocStateTable(
     put: (type, id, value) => store.put(type, id, value),
     delete: (type, id) => store.delete(type, id),
     list: (type) => store.list(type),
+    listPrefix: (type: string, prefix: string) => listCacheIds(store, type, prefix),
     clear: async () => {
       await store.clear();
       await table.clearAll();

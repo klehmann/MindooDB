@@ -1,6 +1,6 @@
 import { getDocStateTable, type DocStateTable } from "./DocStateTable";
 import { getSummaryTable, type SummaryTable } from "./SummaryTable";
-import { LocalCacheStore } from "./LocalCacheStore";
+import { listCacheIds, LocalCacheStore } from "./LocalCacheStore";
 import { CryptoAdapter } from "../crypto/CryptoAdapter";
 import { DEFAULT_PBKDF2_ITERATIONS, resolvePbkdf2Iterations } from "../crypto/pbkdf2Iterations";
 import { Logger, MindooLogger, getDefaultLogLevel } from "../logging";
@@ -265,6 +265,10 @@ export class EncryptedLocalCacheStore implements LocalCacheStore {
 
   async list(type: string): Promise<string[]> {
     return this.inner.list(type);
+  }
+
+  async listPrefix(type: string, prefix: string): Promise<string[]> {
+    return listCacheIds(this.inner, type, prefix);
   }
 
   /**

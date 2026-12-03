@@ -33,6 +33,7 @@ The cache system consists of four layers:
 │  ─ FileSystemLocalCacheStore  (Node.js)      │
 │  ─ IndexedDBLocalCacheStore   (Browser)      │
 │  ─ MMKVLocalCacheStore        (React Native) │
+│  ─ SqliteLocalCacheStore      (any SQLite)   │
 └──────────────────────────────────────────────┘
 ```
 
@@ -317,6 +318,17 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 const store = new MMKVLocalCacheStore(null, AsyncStorage);
 ```
 
+### SQLite — `SqliteLocalCacheStore`
+
+**Import:** `import { SqliteLocalCacheStore } from "mindoodb"`
+
+Keeps every record as a row of one table (`cache_record`, keyed by type and id) on any `SqliteExecutor` (node:sqlite, Expo SQLite, a native bridge). `getMany` reads a batch in one query, and `listPrefix` lists the records of one database from the key index: an open lists only its own L2 records, not those of every database in the cache. Values are stored as given: keep the `EncryptedLocalCacheStore` around it, or put the table into an encrypted database (SQLCipher). It combines with `withDocStateTable` and `withSummaryTable`, also on the same database file.
+
+```typescript
+const db = new DatabaseSync("cache.db");
+const store = new SqliteLocalCacheStore(createNodeSqliteExecutor(db));
+```
+
 ### In-Memory — `InMemoryLocalCacheStore`
 
 **Import:** `import { InMemoryLocalCacheStore } from "mindoodb"`
@@ -332,10 +344,15 @@ interface LocalCacheStore {
   get(type: string, id: string): Promise<Uint8Array | null>;
   put(type: string, id: string, value: Uint8Array): Promise<void>;
   delete(type: string, id: string): Promise<void>;
+  getMany(type: string, ids: string[]): Promise<Array<Uint8Array | null>>;
   list(type: string): Promise<string[]>;
+  /** Optional: ids of a type starting with a prefix (one database's records). */
+  listPrefix?(type: string, prefix: string): Promise<string[]>;
   clear(): Promise<void>;
 }
 ```
+
+Implement `listPrefix` when the backend keeps its keys sorted: without it, an open lists the ids of every database in the cache and filters them.
 
 ---
 
