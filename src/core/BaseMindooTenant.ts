@@ -1,4 +1,5 @@
 import type { SelfGrantKeyRecord } from "./userkeys/selfGrantKeyRecord";
+import { fingerprintPublicKeyPem } from "./userkeys/fingerprint";
 import { INVITATION_DOC_ID_PREFIX, JOIN_REQUESTS_DB_ID } from "./joinrequests/types";
 import {
   MindooTenant,
@@ -758,6 +759,20 @@ export class BaseMindooTenant implements MindooTenant {
     const userKeys = await this.userKeys.userKeyUnwrapStamp();
     const deviceKey = await this.getEncryptionPrivateKeyForReconcile();
     return `u:${userKeys}|d:${deviceKey ? 1 : 0}|p:${[...this.depositUnwrapKeys.keys()].sort().join(",")}`;
+  }
+
+  async getSealedUnwrapFingerprints(): Promise<ReadonlySet<string> | null> {
+    const userKeys = await this.userKeys.userKeyUnwrapStamp();
+    if (!userKeys || userKeys === "local") return null;
+    const fingerprints = new Set(userKeys.split(","));
+    fingerprints.add(
+      await fingerprintPublicKeyPem(
+        this.currentUser.userEncryptionKeyPair.publicKey,
+        this.cryptoAdapter.getSubtle(),
+      ),
+    );
+    for (const fingerprint of this.depositUnwrapKeys.keys()) fingerprints.add(fingerprint);
+    return fingerprints;
   }
 
   private async sealedUnwrapKeys(options?: { fresh?: boolean }): Promise<CryptoKey[]> {

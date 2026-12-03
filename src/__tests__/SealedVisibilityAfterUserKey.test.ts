@@ -24,6 +24,7 @@ describe("sealed documents after the User-Key arrives", () => {
   let fixture: MultiDeviceFixture;
   let desktop: DeviceHandle;
   let phone: DeviceHandle;
+  let dave: DeviceHandle;
 
   async function publishUserKey(device: DeviceHandle): Promise<void> {
     await device.factory.ensureUserKeyPair!(device.user, device.password);
@@ -34,8 +35,10 @@ describe("sealed documents after the User-Key arrives", () => {
   beforeAll(async () => {
     fixture = await makeTenant({ tenantId: "tenant-sealed-after-userkey" });
     desktop = await addPerson(fixture, "carol", "desktop");
+    dave = await addPerson(fixture, "dave", "laptop");
     await syncAll(fixture, "directory");
     await publishUserKey(desktop);
+    await publishUserKey(dave);
     await syncAll(fixture, USER_DIRECTORY_DB_ID);
   });
 
@@ -47,6 +50,13 @@ describe("sealed documents after the User-Key arrives", () => {
       initialValues: { form: "userdata", type: "mailaccounts", schemaVersion: 1 },
     });
     const docId = accounts.getId();
+    // Somebody else's personal document: every member syncs it, nobody else opens it.
+    const daveDb = await dave.tenant.openDB(USER_DIRECTORY_DB_ID);
+    const daves = await daveDb.createDocument({
+      idPrefix: "wks",
+      recipients: [],
+      initialValues: { form: "userdata", type: "mailaccounts", schemaVersion: 1 },
+    });
 
     // The phone joins and syncs userdirectory while it is still waiting for
     // approval: the document arrives, but nothing can open it yet.
@@ -60,6 +70,9 @@ describe("sealed documents after the User-Key arrives", () => {
     expect(phoneDb.getInaccessibleDocumentCount()).toBeGreaterThan(0);
 
     // The desktop approves the phone; the phone takes the User-Key over.
+    // From here on Dave's document must be ruled out by its wrap fingerprints,
+    // without an unwrap try.
+    const ingest = jest.spyOn(phoneDb as unknown as { ingestSealed: (keyId: string) => Promise<void> }, "ingestSealed");
     desktop.tenant.noteUserDirectoryFetched!();
     await desktop.tenant.reconcileUserKeys!();
     const pending = (await desktop.tenant.listPendingUserKeyDevices!()).find(
@@ -72,10 +85,12 @@ describe("sealed documents after the User-Key arrives", () => {
 
     // No new entry for the document itself: only the key changed.
     await phoneDb.syncStoreChanges();
+    expect(ingest.mock.calls.map(([keyId]) => keyId)).not.toContain(`$sealed:${daves.getId()}`);
+    ingest.mockRestore();
     expect(await phoneDb.getAllDocumentIds({ idPrefix: "wks" })).toContain(docId);
     expect((await phoneDb.getDocument(docId)).getData().type).toBe("mailaccounts");
-    expect(await phoneDb.listInaccessibleDocuments()).not.toContainEqual(
-      expect.objectContaining({ docId }),
-    );
+    const stillHidden = (await phoneDb.listInaccessibleDocuments()).map((info) => info.docId);
+    expect(stillHidden).not.toContain(docId);
+    expect(stillHidden).toContain(daves.getId());
   });
 });

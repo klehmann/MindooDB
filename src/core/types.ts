@@ -1258,6 +1258,13 @@ export interface MindooTenant {
    * open before (`BaseMindooDB.recheckInaccessibleSealedDocuments`).
    */
   getSealedUnwrapKeyStamp?(): Promise<string>;
+  /**
+   * Fingerprints of the keys behind {@link getSealedUnwrapKeyStamp}, to match
+   * against the `keyFingerprint` of recipient wraps without trying to unwrap.
+   * `null` when they are not all known (a device still waiting for the
+   * User-Key opens with its local pair, whose fingerprint is not tracked).
+   */
+  getSealedUnwrapFingerprints?(): Promise<ReadonlySet<string> | null>;
   /** True while a partial series was not yet completed from the key document's whole history. */
   needsDeepSealedIngest?(keyId: string): boolean;
   ingestSealedRecipients?(

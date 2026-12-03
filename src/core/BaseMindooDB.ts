@@ -4667,11 +4667,23 @@ export class BaseMindooDB implements MindooDB {
     const stamp = await this.tenant.getSealedUnwrapKeyStamp();
     if (stamp === this.sealedUnwrapKeyStampChecked) return;
     this.sealedUnwrapKeyStampChecked = stamp;
+    // Most tallied documents are other people's (their personal documents in
+    // `userdirectory`): their wraps name keys this session does not hold, which
+    // the metadata shows without trying an RSA unwrap.
+    const fingerprints = (await this.tenant.getSealedUnwrapFingerprints?.()) ?? null;
     let changed = false;
     for (const docId of [...this.inaccessibleDocIds]) {
       const metadata = await this.scanAllMetadata(this.store, { docId });
       const visibility = this.deriveDocumentVisibilityMetadata(metadata);
       if (!visibility || !isSealedKeyId(visibility.decryptionKeyId)) continue;
+      const block = newestRecipientBlock(metadata);
+      if (
+        fingerprints &&
+        block?.wraps?.length &&
+        !block.wraps.some((wrap) => fingerprints.has(wrap.keyFingerprint))
+      ) {
+        continue;
+      }
       await this.ingestSealed(visibility.decryptionKeyId, metadata);
       // A probe that failed before the key arrived must not answer for it now.
       this.partialSeriesProbes.delete(docId);
