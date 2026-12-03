@@ -754,6 +754,12 @@ export class BaseMindooTenant implements MindooTenant {
     return this.sealedGenerations.get(keyId) ?? [];
   }
 
+  async getSealedUnwrapKeyStamp(): Promise<string> {
+    const userKeys = await this.userKeys.userKeyUnwrapStamp();
+    const deviceKey = await this.getEncryptionPrivateKeyForReconcile();
+    return `u:${userKeys}|d:${deviceKey ? 1 : 0}|p:${[...this.depositUnwrapKeys.keys()].sort().join(",")}`;
+  }
+
   private async sealedUnwrapKeys(options?: { fresh?: boolean }): Promise<CryptoKey[]> {
     if (options?.fresh) this.lastFreshSealedUnwrapKeysAt = Date.now();
     return [

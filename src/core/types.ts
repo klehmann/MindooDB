@@ -1250,6 +1250,14 @@ export interface MindooTenant {
   getSealedSeries?(keyId: string): Array<{ epoch: number; key: Uint8Array }>;
   /** True when some generation of the series is not held (joined without the history). */
   isPartialSealedSeries?(keyId: string): boolean;
+  /**
+   * Which keys this session can open sealed recipient wraps with (User-Key
+   * generations, device key, deposit keys), as an opaque stamp. It changes
+   * when one arrives, for instance the User-Key after this device was
+   * approved, so a database can look again at sealed documents it could not
+   * open before (`BaseMindooDB.recheckInaccessibleSealedDocuments`).
+   */
+  getSealedUnwrapKeyStamp?(): Promise<string>;
   /** True while a partial series was not yet completed from the key document's whole history. */
   needsDeepSealedIngest?(keyId: string): boolean;
   ingestSealedRecipients?(
