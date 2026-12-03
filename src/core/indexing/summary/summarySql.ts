@@ -3,7 +3,7 @@ import type { MindooDBAppExpression } from "../../expressions/types";
 import { compareOrdered, expressionToNumber } from "../../expressions/evaluateExpression";
 import { collationKey, type CollationName } from "../../collation/collationKey";
 import { summarySortKey } from "./summarySortKey";
-import { summaryIndexColumn } from "../../cache/SummaryTable";
+import { summaryIndexColumn, summaryValueColumn } from "../../cache/SummaryTable";
 
 /**
  * Compiles query filters and sort orders to SQL over the summary rows of a
@@ -18,8 +18,10 @@ import { summaryIndexColumn } from "../../cache/SummaryTable";
  */
 
 export interface CompiledSqlCondition {
-  /** SQL expression that is 0 or 1 for every row (never NULL). */
+  /** SQL expression that is 0 or 1 for every row (NULL only when `nullable`, meaning false). */
   sql: string;
+  /** `sql` can be NULL (for false): wrap it (see strict) before negating or combining with OR. */
+  nullable?: boolean;
   params: SqliteValue[];
   /** The condition matches exactly the rows the evaluator accepts. */
   exact: boolean;
@@ -80,18 +82,21 @@ function operand(expression: MindooDBAppExpression, context: SummarySqlContext):
 
 /** SQL for `value === literal` (`null` when the literal type is not supported). */
 function equalsLiteral(target: Operand, literal: unknown, context: SummarySqlContext): CompiledSqlCondition | null {
-  const condition = equalsLiteralByValue(target, literal);
-  if (!condition || target.kind !== "field" || !context.isSortField(target.key) || condition.sql === "0") return condition;
-  // Equal values have equal sort keys: the key condition lets an index find
-  // the candidates, the value condition keeps the result exact.
-  const key = summarySortKey(literal, context.collation);
-  if (key === null) return condition;
-  return {
-    sql: `${summaryIndexColumn(target.key)} = ? AND ${condition.sql}`,
-    params: [key, ...condition.params],
-    exact: condition.exact,
-    pinned: [target.key],
-  };
+  if (target.kind === "field" && typeof literal === "string" && !/^[\[{]/.test(literal)) {
+    // json_extract yields TEXT only for JSON strings (numbers and booleans
+    // are numbers, arrays and objects JSON text starting with [ or {), so
+    // comparing it with the text is exact, and an index on it finds and
+    // counts the rows without reading them.
+    return {
+      sql: `${summaryValueColumn(target.key)} = ?`,
+      params: [literal],
+      exact: true,
+      // NULL for a missing field: an index can only use the bare comparison.
+      nullable: true,
+      ...(context.isSortField(target.key) ? { pinned: [target.key] } : {}),
+    };
+  }
+  return equalsLiteralByValue(target, literal);
 }
 
 function equalsLiteralByValue(target: Operand, literal: unknown): CompiledSqlCondition | null {
@@ -226,13 +231,20 @@ function existsCondition(target: Operand): CompiledSqlCondition | null {
   };
 }
 
+/** The condition's SQL, never NULL. */
+function strict(condition: CompiledSqlCondition): string {
+  return condition.nullable ? `IFNULL((${condition.sql}), 0)` : condition.sql;
+}
+
 function negate(condition: CompiledSqlCondition): CompiledSqlCondition {
   if (!condition.exact) return TRUE;
-  return { sql: `NOT (${condition.sql})`, params: condition.params, exact: true };
+  return { sql: `NOT (${strict(condition)})`, params: condition.params, exact: true };
 }
 
 function withoutPins(condition: CompiledSqlCondition): CompiledSqlCondition {
-  return condition.pinned ? { sql: condition.sql, params: condition.params, exact: condition.exact } : condition;
+  return condition.pinned
+    ? { sql: condition.sql, params: condition.params, exact: condition.exact, ...(condition.nullable ? { nullable: true } : {}) }
+    : condition;
 }
 
 /**
@@ -263,6 +275,7 @@ export function compileSummaryFilter(
         sql: useful.map((part) => (part.pinned ? part.sql : `(${part.sql})`)).join(" AND "),
         params: useful.flatMap((part) => part.params),
         exact: parts.every((part) => part.exact),
+        ...(useful.some((part) => part.nullable) ? { nullable: true } : {}),
         ...(pinned.length > 0 ? { pinned } : {}),
       };
     }
@@ -272,7 +285,7 @@ export function compileSummaryFilter(
       if (parts.some((part) => part.sql === "1")) return parts.every((part) => part.exact) ? { sql: "1", params: [], exact: true } : TRUE;
       return {
         // (no pins: a row may match another alternative)
-        sql: parts.map((part) => `(${part.sql})`).join(" OR "),
+        sql: parts.map((part) => `(${strict(part)})`).join(" OR "),
         params: parts.flatMap((part) => part.params),
         exact: parts.every((part) => part.exact),
       };

@@ -136,6 +136,17 @@ export class DocumentSummaryStore implements ICacheable {
   private legacyRecordsMayExist: boolean = true;
   /** Table writes, one after the other. */
   private tableWrites: Promise<unknown> = Promise.resolve();
+  /**
+   * Restored from a SummaryTable without reading the rows: `entries` holds
+   * only the entries written since, `lazyRemoved` the documents removed
+   * since. Queries read the rows they need from the table; whatever iterates
+   * every entry calls {@link ensureAllEntries} first.
+   */
+  private lazy: boolean = false;
+  private lazyRemoved: Set<string> = new Set();
+  /** Number of rows in the table, as of the last table write (lazy mode; the table counts them). */
+  private lazyCount: number = 0;
+  private loadAllPromise: Promise<void> | null = null;
   private readonly bucketCount: number = DEFAULT_BUCKET_COUNT;
   /** Buckets changed since the last snapshot (rewritten by the next snapshot). */
   private dirtyBuckets: Set<number> = new Set();
@@ -231,6 +242,11 @@ export class DocumentSummaryStore implements ICacheable {
     const scope = this.config.idPrefixes;
     if (!scope) {
       return;
+    }
+    if (this.lazy) {
+      // Rows outside the scope may be in the table: the next table write
+      // reads every row first (ensureAllEntries prunes) and rewrites them.
+      this.tableInSync = false;
     }
     for (const docId of [...this.entries.keys()]) {
       if (!matchesAnyDocIdPrefix(docId, scope)) {
@@ -346,16 +362,109 @@ export class DocumentSummaryStore implements ICacheable {
   // Reads
   // ---------------------------------------------------------------------------
 
+  /**
+   * The entry of a document. After a restore from a SummaryTable it is only
+   * known once {@link ensureAllEntries} ran (or when written since): use
+   * {@link getEntries} for documents that may only be in the table.
+   */
   getEntry(docId: string): DocumentSummaryEntry | undefined {
     return this.entries.get(docId);
   }
 
+  /** Every entry. After a restore from a SummaryTable, call {@link ensureAllEntries} first. */
   getAllEntries(): IterableIterator<DocumentSummaryEntry> {
+    if (this.lazy) {
+      throw new Error("The summary entries are still in the summary table: await ensureAllEntries() before iterating them.");
+    }
     return this.entries.values();
   }
 
+  /**
+   * Number of entries. After a restore from a SummaryTable (until
+   * {@link ensureAllEntries}), the number of rows as of the last table
+   * write.
+   */
   getSize(): number {
-    return this.entries.size;
+    return this.lazy ? this.lazyCount : this.entries.size;
+  }
+
+  /** Whether the entries are all in memory (see {@link ensureAllEntries}). */
+  hasAllEntries(): boolean {
+    return !this.lazy;
+  }
+
+  /**
+   * The entries of `docIds` that exist, read from the table where they are
+   * not in memory.
+   */
+  async getEntries(docIds: readonly string[]): Promise<Map<string, DocumentSummaryEntry>> {
+    const result = new Map<string, DocumentSummaryEntry>();
+    const missing: string[] = [];
+    for (const docId of docIds) {
+      const entry = this.entries.get(docId);
+      if (entry) result.set(docId, entry);
+      else if (this.lazy && !this.lazyRemoved.has(docId)) missing.push(docId);
+    }
+    const table = missing.length > 0 ? this.getTable() : null;
+    if (table) {
+      for (const entry of await table.readEntriesByIds(this.getCachePrefix(), missing)) {
+        // Written or removed while the rows were read: memory is newer.
+        if (!this.entries.has(entry.docId) && !this.lazyRemoved.has(entry.docId)) {
+          result.set(entry.docId, entry);
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Read every row of the summary table into memory (after a restore from
+   * the table), for readers that iterate every entry: views, include
+   * lookups and queries no index answers.
+   */
+  async ensureAllEntries(): Promise<void> {
+    await this.ensureRestored();
+    if (!this.lazy) return;
+    if (!this.loadAllPromise) {
+      this.loadAllPromise = this.loadAllFromTable().finally(() => {
+        this.loadAllPromise = null;
+      });
+    }
+    return this.loadAllPromise;
+  }
+
+  private async loadAllFromTable(): Promise<void> {
+    const table = this.getTable();
+    const prefix = this.getCachePrefix();
+    if (table) {
+      let after: string | null = null;
+      for (;;) {
+        const page = await table.readEntries(prefix, after, TABLE_READ_PAGE);
+        if (!this.lazy) return;
+        for (const entry of page) {
+          // Entries written or removed since the restore are newer.
+          if (!this.entries.has(entry.docId) && !this.lazyRemoved.has(entry.docId)) {
+            this.entries.set(entry.docId, this.interner.internEntry(entry));
+          }
+        }
+        if (page.length < TABLE_READ_PAGE) break;
+        after = page[page.length - 1].docId;
+      }
+    }
+    if (!this.lazy) return;
+    this.lazy = false;
+    this.lazyRemoved.clear();
+    this.rebuildSeqLog();
+    this.pruneOutOfScope();
+  }
+
+  /** Remove a document's entry; returns whether there may have been one. */
+  private deleteEntry(docId: string): boolean {
+    const deleted = this.entries.delete(docId);
+    if (!this.lazy) return deleted;
+    // The row may be in the table.
+    this.lazyRemoved.add(docId);
+    return true;
   }
 
   getCursor(): ProcessChangesCursor | null {
@@ -516,7 +625,7 @@ export class DocumentSummaryStore implements ICacheable {
         this.applyConfig(config);
       }
       // Drop a stale entry left over from before the setup doc was skipped.
-      if (this.entries.delete(docId)) {
+      if (this.deleteEntry(docId)) {
         this.recordRemoval(docId);
         this.markBucketDirty(docId);
       }
@@ -524,7 +633,7 @@ export class DocumentSummaryStore implements ICacheable {
     }
 
     if (doc.isDeleted()) {
-      if (this.entries.delete(docId)) {
+      if (this.deleteEntry(docId)) {
         this.recordRemoval(docId);
         this.markBucketDirty(docId);
       }
@@ -570,6 +679,7 @@ export class DocumentSummaryStore implements ICacheable {
     decryptionKeyId: string | null,
   ): void {
     const updateSeq = ++this.updateSeq;
+    this.lazyRemoved.delete(docId);
     this.entries.set(docId, this.interner.internEntry({
       docId,
       fields,
@@ -729,7 +839,7 @@ export class DocumentSummaryStore implements ICacheable {
    */
   removeDocument(docId: string): void {
     this.prepared.delete(docId);
-    if (this.entries.delete(docId)) {
+    if (this.deleteEntry(docId)) {
       this.recordRemoval(docId);
       this.markBucketDirty(docId);
       this.cacheManager?.markDirty();
@@ -739,6 +849,8 @@ export class DocumentSummaryStore implements ICacheable {
   /** Drop all entries and cursors (e.g. after the underlying store was cleared). */
   reset(): void {
     this.entries.clear();
+    this.lazy = false;
+    this.lazyRemoved.clear();
     this.prepared.clear();
     this.cursor = null;
     // Delta readers must rescan: start a new modification generation.
@@ -818,8 +930,10 @@ export class DocumentSummaryStore implements ICacheable {
     const table = this.getTable();
     if (!table) return null;
     try {
+      if (this.lazy && this.tableNeedsFullWrite()) await this.ensureAllEntries();
       if (this.tableNeedsFullWrite() || this.journalPending.size > 0) {
         await this.writeTable(table, false);
+        if (this.lazy) this.lazyCount = await table.count(this.getCachePrefix(), { where: null, params: [], orderBy: null });
       } else {
         await this.tableWrites;
       }
@@ -890,9 +1004,11 @@ export class DocumentSummaryStore implements ICacheable {
 
     const table = this.getTable(store);
     if (table) {
-      // A full write before the restore would replace the stored rows with
-      // the few entries changed since the start.
+      // A full write before the restore (or while the rows are only in the
+      // table) would replace the stored rows with the few entries changed
+      // since the start.
       await this.ensureRestored();
+      if (this.lazy && this.tableNeedsFullWrite()) await this.ensureAllEntries();
       return this.writeTable(table, true, store);
     }
 
@@ -1004,6 +1120,11 @@ export class DocumentSummaryStore implements ICacheable {
     // Take the state synchronously: rows and meta must describe the same
     // state, and changes made while the write is in flight stay pending.
     const replaceAll = this.tableNeedsFullWrite();
+    if (replaceAll && this.lazy) {
+      // Callers read every row first (ensureAllEntries): never replace the
+      // table with the entries written since the restore.
+      return Promise.reject(new Error("summary table: full write while the rows are not in memory"));
+    }
     const pending = this.journalPending;
     const tombstones = this.pendingTombstones;
     this.journalPending = new Map();
@@ -1264,15 +1385,8 @@ export class DocumentSummaryStore implements ICacheable {
       if (!stored) return false;
       meta = JSON.parse(stored.metaJson) as SummaryMetaPayload;
       sortFields = stored.sortFields;
-      let after: string | null = null;
-      for (;;) {
-        const page = await table.readEntries(prefix, after, TABLE_READ_PAGE);
-        for (const entry of page) {
-          this.entries.set(entry.docId, this.interner.internEntry(entry));
-        }
-        if (page.length < TABLE_READ_PAGE) break;
-        after = page[page.length - 1].docId;
-      }
+      // The rows stay in the table until a reader needs all of them.
+      this.lazyCount = await table.count(prefix, { where: null, params: [], orderBy: null });
     } catch {
       // An unreadable table only loses cached summaries: rebuild from the
       // changefeed and rewrite every row.
@@ -1284,6 +1398,7 @@ export class DocumentSummaryStore implements ICacheable {
     this.tableInSync = true;
     this.tableSortFields = sortFields ? JSON.stringify(sortFields) : null;
     this.legacyRecordsMayExist = false;
+    this.lazy = true;
     this.applyRestoredMeta(meta);
     return true;
   }

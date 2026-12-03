@@ -342,10 +342,12 @@ async function selectWithSql(
   const where = conditions.length > 0 ? conditions.map((c) => `(${c.sql})`).join(" AND ") : null;
   const params: SqliteValue[] = conditions.flatMap((c) => c.params);
 
-  const pageFromIds = (ids: string[]): CandidateRow[] => {
+  const pageFromIds = async (ids: string[]): Promise<CandidateRow[]> => {
+    // From memory, or from the table after a restore that left the rows there.
+    const entries = await summary.getEntries(ids);
     const rows: CandidateRow[] = [];
     for (const docId of ids) {
-      const entry = summary.getEntry(docId);
+      const entry = entries.get(docId);
       // Re-checked in JavaScript: a document that changed after the table
       // write is judged by its current entry.
       const candidate = entry ? toCandidate(entry) : null;
@@ -373,7 +375,7 @@ async function selectWithSql(
         offset,
       });
       const hasMore = limit !== undefined && ids.length > limit;
-      const paged = pageFromIds(limit === undefined ? ids : ids.slice(0, limit));
+      const paged = await pageFromIds(limit === undefined ? ids : ids.slice(0, limit));
       const last = paged[paged.length - 1];
       const nextCursor = hasMore && last
         ? encodeQueryCursor(sortKeys, { sortValues: last.sortValues, docId: last.docId })
@@ -383,7 +385,7 @@ async function selectWithSql(
   }
 
   const ids = await table.selectDocIds(key, { where, params, orderBy: null });
-  return sortAndPage(pageFromIds(ids), query, sortKeys);
+  return sortAndPage(await pageFromIds(ids), query, sortKeys);
 }
 
 /**
@@ -513,6 +515,7 @@ export async function executeQuery(
 
   let page = textMatch ? null : await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate);
   if (!page) {
+    await summary.ensureAllEntries?.();
     const candidates: CandidateRow[] = [];
     for (const entry of summary.getAllEntries()) {
       const candidate = toCandidate(entry);
