@@ -4483,7 +4483,23 @@ export class BaseMindooDB implements MindooDB {
    * If a cache store is available, attempts to restore from cache first,
    * then processes only the delta. Falls back to full rebuild on cache miss.
    */
+  /**
+   * False until {@link initialize} returned. The re-check of unreadable sealed
+   * documents waits for it: resolving the User-Key opens `userdirectory`, which
+   * from within that database's own open would wait for the open that waits
+   * for it (see recheckInaccessibleSealedDocuments).
+   */
+  private opened = false;
+
   async initialize(): Promise<void> {
+    try {
+      await this.initializeInternal();
+    } finally {
+      this.opened = true;
+    }
+  }
+
+  private async initializeInternal(): Promise<void> {
     this.logger.info(
       `Initializing database ${this.store.getId()} in tenant ${this.tenant.getId()}`,
     );
@@ -4671,6 +4687,8 @@ export class BaseMindooDB implements MindooDB {
   private async recheckInaccessibleSealedDocuments(): Promise<void> {
     if (this.isTimeTravelMode() || this.inaccessibleDocIds.size === 0) return;
     if (typeof this.tenant.getSealedUnwrapKeyStamp !== "function") return;
+    // During the open the next sync does it (see `opened`).
+    if (!this.opened) return;
     // Resolving the unwrap keys reads `directory` and `userdirectory`, which
     // syncs them: from this database's own sync run, that would wait for the
     // run that waits for it. Nested syncs return at once, as during an ingest.
