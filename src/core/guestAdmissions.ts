@@ -31,6 +31,28 @@ export const GUEST_ADMISSION_ID_REGEX = /^[a-z0-9]{12,40}$/;
 
 /** Longest an admission may last (a meeting, plus some slack). */
 export const MAX_GUEST_ADMISSION_LIFETIME_MS = 24 * 60 * 60 * 1000;
+/** Longest an admission with chat rights may last: a meeting's chat stays readable a while after it. */
+export const MAX_GUEST_CHAT_ADMISSION_LIFETIME_MS = 31 * 24 * 60 * 60 * 1000;
+
+/** Document id prefixes: a lowercase letter, then letters, digits and `_`. */
+const DOC_PREFIX_REGEX = /^[a-z][a-z0-9_]{0,63}$/;
+
+/**
+ * Which documents of the database a guest with chat rights reaches
+ * (docs/accesscontrol.md §6.15, "chat from admission"). The server serves
+ * only these, and of them only what it witnessed from `readFrom` on, plus
+ * every entry of the group document (its key series is how the guest reads).
+ * The guest writes only documents whose id starts with `writePrefix`, which
+ * names the admission, so whose a document is follows from its id.
+ */
+export interface GuestAdmissionChat {
+  /** The group document whose key series encrypts the chat (the guest is one of its readers). */
+  groupDocId: string;
+  /** Id prefixes of the documents the guest reads, e.g. `m_` and `mg_`. */
+  readPrefixes: string[];
+  /** With `chatWrite`: the prefix of the guest's own documents, ending in `<admissionId>_`. */
+  writePrefix?: string;
+}
 
 /**
  * What an admitted guest may do. Stage 1 knows only `call`: the call's live
@@ -55,6 +77,8 @@ export interface GuestAdmissionRecord {
   rights: GuestAdmissionRight[];
   /** Chat rights: entries witnessed before this time stay out of the guest's reach. */
   readFrom?: number;
+  /** Chat rights: which documents. */
+  chat?: GuestAdmissionChat;
   /** ms since epoch, server clock. */
   expiresAt: number;
   /** ms since epoch, client clock (informational). */
@@ -87,6 +111,21 @@ export interface GuestAdmissionAccess {
   dbId: string;
   rights: GuestAdmissionRight[];
   readFrom?: number;
+  chat?: GuestAdmissionChat;
+  /** The guest's RSA key (the server wraps what it serves the guest to it). */
+  guestEncryptionKey?: string;
+}
+
+/** The longest lifetime an admission with these rights may have. */
+export function guestAdmissionMaxLifetime(rights: readonly GuestAdmissionRight[]): number {
+  return rights.includes("chatRead") ? MAX_GUEST_CHAT_ADMISSION_LIFETIME_MS : MAX_GUEST_ADMISSION_LIFETIME_MS;
+}
+
+/** Whether a guest with chat access may read `docId` at witness time `at` (ms). */
+export function guestChatMayRead(chat: GuestAdmissionChat, readFrom: number | undefined, docId: string, at: number): boolean {
+  if (docId === chat.groupDocId) return true;
+  if (!chat.readPrefixes.some((prefix) => docId.startsWith(prefix))) return false;
+  return readFrom === undefined || at >= readFrom;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -121,6 +160,23 @@ export function guestAdmissionRecordProblem(record: GuestAdmissionRecord): strin
     return "writing to the chat needs reading it";
   }
   if (record.readFrom !== undefined && !Number.isFinite(record.readFrom)) return "readFrom must be a time";
+  if (record.rights.includes("chatRead")) {
+    const chat = record.chat;
+    if (!chat || !/^[a-z0-9][a-z0-9_]{0,63}$/.test(chat.groupDocId)) return "chat rights need the chat's group document";
+    if (!chat.readPrefixes.length || chat.readPrefixes.some((prefix) => !DOC_PREFIX_REGEX.test(prefix))) {
+      return "chat rights need the prefixes of the documents to read";
+    }
+    if (record.rights.includes("chatWrite")) {
+      if (!chat.writePrefix || !DOC_PREFIX_REGEX.test(chat.writePrefix) || !chat.writePrefix.endsWith(`${record.admissionId}_`)) {
+        return "writing to the chat needs a prefix that names the admission";
+      }
+      if (!chat.readPrefixes.some((prefix) => chat.writePrefix!.startsWith(prefix))) return "the guest must read what it writes";
+    } else if (chat.writePrefix) {
+      return "a write prefix needs the chatWrite right";
+    }
+  } else if (record.chat) {
+    return "chat documents need the chatRead right";
+  }
   if (!Number.isFinite(record.expiresAt) || record.expiresAt <= 0) return "expiresAt missing";
   return null;
 }
@@ -151,6 +207,14 @@ export function parseGuestAdmission(data: Record<string, unknown> | null | undef
   };
   const readFrom = num(data.readFrom);
   if (readFrom !== undefined) record.readFrom = readFrom;
+  if (isObject(data.chat)) {
+    const groupDocId = text(data.chat.groupDocId);
+    const readPrefixes = Array.isArray(data.chat.readPrefixes)
+      ? data.chat.readPrefixes.map((prefix) => text(prefix)).filter((prefix): prefix is string => Boolean(prefix))
+      : [];
+    const writePrefix = text(data.chat.writePrefix);
+    if (groupDocId) record.chat = { groupDocId, readPrefixes, ...(writePrefix ? { writePrefix } : {}) };
+  }
   return record;
 }
 
@@ -162,6 +226,35 @@ export function parseGuestAdmissionRevocation(
   const admissionId = text(data.admissionId);
   if (!admissionId || !GUEST_ADMISSION_ID_REGEX.test(admissionId)) return null;
   return { form: GUEST_ADMISSION_REVOCATION_FORM, admissionId, revokedAt: num(data.revokedAt) ?? 0 };
+}
+
+/**
+ * Whether `entry` in `dbId` is one an admitted guest may have written into
+ * the chat: a create or change of its own documents (`writePrefix`), or a
+ * chunk of their attachments, under the chat's key series, witnessed while the
+ * admission lasted. Structure and time only; the server checked the token when
+ * the guest pushed it.
+ */
+export function isGuestChatEntryShape(
+  admission: Pick<GuestAdmissionInfo, "record" | "createdAtTrusted">,
+  entry: { entryType: string; docId: string; decryptionKeyId?: string; receivedAt?: number; recipients?: unknown },
+  dbId: string,
+): boolean {
+  const { record } = admission;
+  const chat = record.chat;
+  if (!chat?.writePrefix || record.dbId !== dbId || !record.rights.includes("chatWrite")) return false;
+  if (!entry.docId || !entry.docId.startsWith(chat.writePrefix)) return false;
+  const kinds = record.rights.includes("attachments") ? ["doc_create", "doc_change", "attachment_chunk"] : ["doc_create", "doc_change"];
+  if (!kinds.includes(entry.entryType)) return false;
+  if (entry.decryptionKeyId !== `$sealed:${chat.groupDocId}`) return false;
+  // No key material from a guest: a recipient block on its entry would be read
+  // as the group's key series (the group document alone carries those).
+  if (entry.recipients !== undefined && entry.recipients !== null) return false;
+  // Only what a trusted server witnessed while the admission lasted.
+  if (entry.receivedAt === undefined) return false;
+  const end = Math.min(record.expiresAt, admission.createdAtTrusted + guestAdmissionMaxLifetime(record.rights));
+  if (entry.receivedAt < admission.createdAtTrusted - 5 * 60_000 || entry.receivedAt > end) return false;
+  return true;
 }
 
 /** Live sub-channels a guest with an admission may use (`call:<id>`). */

@@ -2048,9 +2048,10 @@ without any tenant key. Two keys keep the link from being enough:
 |---|---|
 | `ticketId`, `dbId` | the knock ticket and its database |
 | `guestSigningKey`, `guestEncryptionKey` | the guest's public keys (SPKI PEM) |
-| `rights` | `call` (the call's sub-channels `call:<id>`); `chatRead`, `chatWrite`, `attachments` are reserved |
+| `rights` | `call` (the call's sub-channels `call:<id>`); `chatRead`, `chatWrite`, `attachments` (the chat of a meeting, below) |
 | `readFrom` | for the chat rights: entries witnessed before stay out of reach |
-| `expiresAt` | at most 24 hours after the admission |
+| `chat` | for the chat rights: `groupDocId` (the chat's group document), `readPrefixes` (ids of the documents to read), `writePrefix` (with `chatWrite`: the guest's own documents, ending in `<admissionId>_`) |
+| `expiresAt` | at most 24 hours after the admission, with chat rights 31 days |
 
 No name is stored: the name the guest typed stays inside the room, encrypted
 with the room's key.
@@ -2062,8 +2063,9 @@ member who can read the database may end an admission with a revocation
 them out does not. The tenant default policy switches this off with
 `guestMeetings: "off"` (default `"members"`), independent of `guestTickets`.
 
-**What the server lets a guest do.** Both kinds of guest token open no
-documents (every store operation is refused). On the live channel:
+**What the server lets a guest do.** A knock ticket's token and an admission
+without chat rights open no documents (every store operation is refused). On
+the live channel:
 
 | Token | Listen | Publish |
 |---|---|---|
@@ -2077,6 +2079,34 @@ with `to`. Payloads stay opaque: knocks are sealed to a key of the room
 (`sealForPublicKey`), answers to the guest's RSA key; the server sees who
 knocked where and when. A revocation ends the guest's token at its next use;
 rotating the call's media key so the guest cannot follow is the clients' part.
+
+**Chat from admission** (`chatRead`, optional `chatWrite`, `attachments`). For
+a meeting's chat the member also adds the guest's RSA key as a reader of the
+chat's group document without the earlier history (`addRecipients(group,
+[{ devicePem }], { history: "none" })`): the key rotates and the guest holds
+only the new generation. The admitted guest's token then reaches the
+database's stores, served through the same read gate as members' with one
+filter (`guestChatMayRead`): every entry of the group document (its recipient
+blocks carry the key series), and entries of documents under `readPrefixes`
+the server witnessed at or after `readFrom`. Older entries, and documents
+under other prefixes (a chat's lobby keys, settings), never reach the guest,
+not even as metadata. Payloads are wrapped to the admission's
+`guestEncryptionKey`.
+
+A guest with `chatWrite` pushes only entries it signed itself: creates and
+changes of documents under its `writePrefix`, with `attachments` their chunks,
+all under the group's key series (`$sealed:<groupDocId>`). Every other push is
+refused. Since the prefix names the admission, whose a message is follows from
+its id: an app shows `writePrefix` documents as the guest's and never takes an
+author field inside them for a member. Members' replicas trust such entries
+like grant-signed ones (`isGuestTicketEntry`, `isGuestChatEntryShape`): signed
+by the admission's key, its database, its prefix, the group's key, witnessed
+while the admission lasted. `mindoodb/guest` reads and writes such a chat
+without a tenant (`GuestChat`): it opens the generations wrapped to its key,
+decrypts, replays with Automerge and builds its own entries like BaseMindooDB.
+The guest does not check members' signatures itself (it holds no directory);
+the server checked them on push, and only holders of the group key produce
+entries that decrypt.
 
 ## 7. Evaluation algorithm
 
