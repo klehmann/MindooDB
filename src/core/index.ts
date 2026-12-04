@@ -6,6 +6,7 @@ export * from "./databaseIdValidation";
 export * from "./values";
 export * from "./changeAttribution";
 export * from "./filing";
+export * from "./activity";
 export {
   evaluateBuiltinWrite,
   hasBuiltinWriteInvariant,
