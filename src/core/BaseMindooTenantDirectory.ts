@@ -56,8 +56,9 @@ import {
   GUEST_ADMISSION_ID_REGEX,
   GUEST_ADMISSION_REVOCATION_DOC_ID_PREFIX,
   GUEST_ADMISSION_REVOCATION_FORM,
-  MAX_GUEST_ADMISSION_LIFETIME_MS,
+  guestAdmissionMaxLifetime,
   guestAdmissionRecordProblem,
+  isGuestChatEntryShape,
   parseGuestAdmission,
   parseGuestAdmissionRevocation,
   type GuestAdmissionAccess,
@@ -2567,11 +2568,21 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    * (they never count as anything but a delivery).
    */
   async isGuestTicketEntry(
-    entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string },
+    entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string; receivedAt?: number },
     dbId: string,
   ): Promise<boolean> {
     const ticket = await this.getGuestTicketForSigningKey(entry.createdByPublicKey);
-    return !!ticket && isGuestTicketEntryShape(ticket.record, entry, dbId);
+    if (ticket) return isGuestTicketEntryShape(ticket.record, entry, dbId);
+    // A guest with chat rights (§6.15) wrote it: only its own documents, under
+    // the chat's key series, while the admission lasted.
+    let admission = await this.getGuestAdmissionForSigningKey(entry.createdByPublicKey);
+    if (!admission && this.buildingGuestAdmissionIndex) {
+      // The index is being rebuilt (a new admission arrived) and the lookup got
+      // the previous one: wait for the new one before calling the entry untrusted.
+      await this.buildingGuestAdmissionIndex.catch(() => undefined);
+      admission = this.guestAdmissionIndex?.byKey.get(normalizeGuestTicketKey(entry.createdByPublicKey)) ?? null;
+    }
+    return !!admission && isGuestChatEntryShape(admission, entry, dbId);
   }
 
   /**
@@ -2916,7 +2927,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     const { record } = admission;
     if (admission.revoked) return { ok: false, reason: "the guest was put out of the call", admission };
     if (now >= record.expiresAt) return { ok: false, reason: "the guest's admission expired", admission };
-    if (record.expiresAt - admission.createdAtTrusted > MAX_GUEST_ADMISSION_LIFETIME_MS) {
+    if (record.expiresAt - admission.createdAtTrusted > guestAdmissionMaxLifetime(record.rights)) {
       return { ok: false, reason: "the guest's admission lasts too long", admission };
     }
     const head = await this.getDirectoryStateHead();
@@ -2934,6 +2945,8 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
         dbId: record.dbId,
         rights: [...record.rights],
         ...(record.readFrom !== undefined ? { readFrom: record.readFrom } : {}),
+        ...(record.chat ? { chat: { ...record.chat, readPrefixes: [...record.chat.readPrefixes] } } : {}),
+        guestEncryptionKey: record.guestEncryptionKey,
       },
     };
   }
@@ -2952,7 +2965,13 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     /** Default `["call"]`. */
     rights?: GuestAdmissionRight[];
     readFrom?: number;
-    /** Default: in 12 hours. At most 24 hours. */
+    /**
+     * With chat rights: the chat's group document and the prefixes of the
+     * documents to read; `writePrefix` (with `chatWrite`) is the start of the
+     * guest's own document ids, the admission id and `_` are appended.
+     */
+    chat?: { groupDocId: string; readPrefixes: string[]; writePrefix?: string };
+    /** Default: in 12 hours. At most 24 hours, with chat rights 31 days. */
     expiresAt?: number;
   }): Promise<{ admissionId: string; docId: string; record: GuestAdmissionRecord }> {
     const ticket = await this.getGuestTicket(input.ticketId);
@@ -2975,6 +2994,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     const now = Date.now();
     const crypto = this.tenant.getCryptoAdapter();
     const admissionId = Array.from(crypto.getRandomValues(new Uint8Array(20)), (b) => GUEST_TICKET_ID_ALPHABET[b % 36]).join("");
+    const rights: GuestAdmissionRight[] = input.rights && input.rights.length > 0 ? [...new Set(input.rights)] : ["call"];
     const record: GuestAdmissionRecord = {
       form: GUEST_ADMISSION_FORM,
       admissionId,
@@ -2982,9 +3002,18 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       dbId: ticket.record.dbId,
       guestSigningKey: input.guestSigningKey,
       guestEncryptionKey: input.guestEncryptionKey,
-      rights: input.rights && input.rights.length > 0 ? [...new Set(input.rights)] : ["call"],
+      rights,
       ...(input.readFrom !== undefined ? { readFrom: input.readFrom } : {}),
-      expiresAt: Math.min(input.expiresAt ?? now + 12 * 60 * 60 * 1000, now + MAX_GUEST_ADMISSION_LIFETIME_MS - 60_000),
+      ...(input.chat
+        ? {
+            chat: {
+              groupDocId: input.chat.groupDocId,
+              readPrefixes: [...input.chat.readPrefixes],
+              ...(input.chat.writePrefix ? { writePrefix: `${input.chat.writePrefix}${admissionId}_` } : {}),
+            },
+          }
+        : {}),
+      expiresAt: Math.min(input.expiresAt ?? now + 12 * 60 * 60 * 1000, now + guestAdmissionMaxLifetime(rights) - 60_000),
       createdAt: now,
     };
     const problem = guestAdmissionRecordProblem(record);

@@ -639,7 +639,7 @@ class CompositeMindooDirectory implements Pick<
   }
 
   async isGuestTicketEntry(
-    entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string },
+    entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string; receivedAt?: number },
     dbId: string,
   ): Promise<boolean> {
     return typeof this.inner.isGuestTicketEntry === "function" ? this.inner.isGuestTicketEntry(entry, dbId) : false;
@@ -1758,6 +1758,7 @@ export class TenantManager {
           : {
               guestTicketEntryCheck: (entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string }, entryDbId: string) =>
                 (tenant.directory as unknown as CompositeMindooDirectory).isGuestTicketEntry(entry, entryDbId),
+              guestAdmissionAccess: (admissionId: string, signingKey: string) => tenant.guestAdmissions.access(admissionId, signingKey),
             }),
         ...this.peerAccessControl,
       },

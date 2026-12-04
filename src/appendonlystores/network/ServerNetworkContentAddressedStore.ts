@@ -1,4 +1,10 @@
 import type { GuestTicketAccess } from "../../core/guestTickets";
+import {
+  guestChatMayRead,
+  isGuestChatEntryShape,
+  type GuestAdmissionAccess,
+  type GuestAdmissionChat,
+} from "../../core/guestAdmissions";
 import type { ContentAddressedStore } from "../../core/types";
 import type {
   StoreEntry,
@@ -232,6 +238,8 @@ type ResolvedTokenPayload = NetworkAuthTokenPayload & {
   denyWriteDocIdPrefixes?: string[];
   /** Set for a guest ticket (§6.14): deposit quotas, or the one document it may read. */
   guestTicket?: GuestTicketAccess;
+  /** Set for an admitted guest with chat rights (§6.15): which documents it reads and writes. */
+  guestChat?: GuestAdmissionAccess & { chat: GuestAdmissionChat };
 };
 
 /**
@@ -346,6 +354,11 @@ export interface ServerAccessControlOptions {
   guestTicketUsage?: ServerGuestTicketUsage;
   /** Trust for entries guest tickets wrote (§6.14). */
   guestTicketEntryCheck?: ServerGuestTicketEntryCheck;
+  /**
+   * What an admitted guest's token may do now (§6.15), or null when the
+   * admission no longer holds for this key. Supplied by the host server.
+   */
+  guestAdmissionAccess?: (admissionId: string, signingKey: string) => Promise<GuestAdmissionAccess | null>;
 }
 
 /** See {@link ServerAccessControlOptions.joinRequestsWriteCheck}. */
@@ -434,6 +447,7 @@ export class ServerNetworkContentAddressedStore {
   private purgeRequestValidator?: ServerPurgeRequestValidator;
   private guestTicketUsage?: ServerGuestTicketUsage;
   private guestTicketEntryCheck?: ServerGuestTicketEntryCheck;
+  private guestAdmissionAccess?: (admissionId: string, signingKey: string) => Promise<GuestAdmissionAccess | null>;
   /** Internal mail limits (§6.11): bytes per deposited document, accept times per sender. */
   /** Bytes per internal mail doc and when it was last seen (pruned after an hour). */
   private internalMailBytesByDocId = new Map<string, { bytes: number; at: number }>();
@@ -498,6 +512,7 @@ export class ServerNetworkContentAddressedStore {
     this.purgeRequestValidator = accessControl?.purgeRequestValidator;
     this.guestTicketUsage = accessControl?.guestTicketUsage;
     this.guestTicketEntryCheck = accessControl?.guestTicketEntryCheck;
+    this.guestAdmissionAccess = accessControl?.guestAdmissionAccess;
   }
 
   /**
@@ -518,6 +533,10 @@ export class ServerNetworkContentAddressedStore {
     // A guest (§6.14) has no grant: it sent a transport key when signing in.
     if (payload.guestTicketId) {
       return payload.guestEncryptionPublicKey ?? null;
+    }
+    // An admitted guest (§6.15): the key its admission names.
+    if (payload.guestChat) {
+      return payload.guestChat.guestEncryptionKey ?? null;
     }
     if (payload.deviceSigningKey && typeof this.directory.getUserBySigningPublicKey === "function") {
       const lookup = await this.directory.getUserBySigningPublicKey(payload.deviceSigningKey);
@@ -709,6 +728,14 @@ export class ServerNetworkContentAddressedStore {
     metas: T[],
     payload: ResolvedTokenPayload,
   ): Promise<T[]> {
+    // A guest in a meeting's chat (§6.15): its chat's documents from its admission on.
+    if (payload.guestChat) {
+      const access = payload.guestChat;
+      return metas.filter((meta) => {
+        const at = (meta as { receivedAt?: number; createdAt?: number }).receivedAt ?? (meta as { createdAt?: number }).createdAt ?? 0;
+        return guestChatMayRead(access.chat, access.readFrom, meta.docId, at);
+      });
+    }
     // A read guest ticket (§6.14) sees its one document and nothing else.
     if (payload.guestTicket) {
       const only = payload.guestTicket.mode === "read" ? payload.guestTicket.docId : null;
@@ -721,6 +748,14 @@ export class ServerNetworkContentAddressedStore {
 
   /** Both per-user read filters (§13 revoked keys, §6.12 read scope) on ids. */
   private async filterIdsForReader(ids: string[], payload: ResolvedTokenPayload): Promise<string[]> {
+    if (payload.guestChat) {
+      const kept: string[] = [];
+      for (const id of ids) {
+        const meta = await this.localStore.getEntryMetadata(id);
+        if (meta && (await this.filterMetasForReader([meta], payload)).length === 1) kept.push(id);
+      }
+      return kept;
+    }
     if (payload.guestTicket) return [];
     const revoked = await this.resolveRevokedKeyIds(payload);
     const scope = await this.resolveReadScope(payload);
@@ -1464,6 +1499,15 @@ export class ServerNetworkContentAddressedStore {
       // (its token was checked against the ticket), anyone else only with
       // the receipt of a trusted server that accepted it from the guest.
       let guestEntry = false;
+      if (tokenPayload.guestChat) {
+        const problem = this.guestChatWriteProblem(entry, tokenPayload);
+        if (problem) {
+          this.rejectEntry(rejected, entry.id, `Entry ${entry.id}: ${problem}`, "policy");
+          continue;
+        }
+        isValidKey = true;
+        guestEntry = true;
+      }
       if (!isValidKey) {
         // The guest's own entries: its token was checked against the ticket,
         // and the deposit check below decides what it may push.
@@ -2228,14 +2272,11 @@ export class ServerNetworkContentAddressedStore {
     if (payload?.guestTicketId) {
       return this.validateGuestToken(payload, allowDeposit, allowGuestRead, denyGuest);
     }
-    // An admitted guest (§6.15) is in a call, not in the database: its token
-    // carries live sub-channels only (MindooDBServerCore), never entries.
+    // An admitted guest (§6.15) is in a call: its token carries live
+    // sub-channels (MindooDBServerCore). Only with chat rights does it reach
+    // documents, those of its chat (see guestChatMayRead).
     if (payload?.guestAdmissionId) {
-      const dbid = this.witnessDbid ?? this.localStore.getId();
-      throw new NetworkError(
-        NetworkErrorType.ACCESS_DENIED,
-        `Access denied to database "${dbid}": an admitted guest opens no documents`,
-      );
+      return this.validateGuestChatToken(payload, allowDeposit, allowGuestRead);
     }
 
     if (!payload) {
@@ -2329,6 +2370,44 @@ export class ServerNetworkContentAddressedStore {
    * mode. Fails closed where no database gate is wired (the `directory`
    * store) or the gate does not report the ticket.
    */
+  private async validateGuestChatToken(
+    payload: NetworkAuthTokenPayload,
+    allowPush: boolean,
+    allowGuestRead: boolean,
+  ): Promise<ResolvedTokenPayload> {
+    const dbid = this.witnessDbid ?? this.localStore.getId();
+    const denied = (reason: string) =>
+      new NetworkError(NetworkErrorType.ACCESS_DENIED, `Access denied to database "${dbid}": ${reason}`);
+    if (!allowPush && !allowGuestRead) throw denied("not available to guests");
+    const access =
+      this.guestAdmissionAccess && payload.deviceSigningKey
+        ? await this.guestAdmissionAccess(payload.guestAdmissionId!, payload.deviceSigningKey)
+        : null;
+    if (!access || access.dbId !== dbid || !access.rights.includes("chatRead") || !access.chat) {
+      throw denied("an admitted guest opens no documents here");
+    }
+    const guestChat = { ...access, chat: access.chat };
+    return {
+      ...payload,
+      guestChat,
+      ...(access.rights.includes("chatWrite") ? {} : { readOnly: true }),
+    };
+  }
+
+  /**
+   * What an admitted guest may push into its chat (§6.15): only entries it
+   * signed itself, creates and changes of its own documents (`writePrefix`),
+   * with `attachments` their chunks, under the chat's key series. Null when allowed.
+   */
+  private guestChatWriteProblem(entry: StoreEntry, payload: ResolvedTokenPayload): string | null {
+    const access = payload.guestChat!;
+    if (entry.createdByPublicKey !== payload.deviceSigningKey) return "a guest pushes only what it signed";
+    if (!isGuestChatEntryShape({ record: { ...access, chat: access.chat, rights: access.rights } as never, createdAtTrusted: 0 }, { ...entry, receivedAt: undefined }, access.dbId)) {
+      return `a guest writes only its own documents (${access.chat.writePrefix ?? "none"}) under the chat's key`;
+    }
+    return null;
+  }
+
   private async validateGuestToken(
     payload: NetworkAuthTokenPayload,
     allowDeposit: boolean,

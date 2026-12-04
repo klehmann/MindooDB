@@ -20,6 +20,7 @@ import type { ClientNetworkContentAddressedStore } from "../appendonlystores/net
 import {
   createGuestCallKeys,
   GuestCallSignInError,
+  GuestChat,
   GuestLiveChannel,
   openSealedForKey,
   sealForPublicKey,
@@ -407,5 +408,62 @@ describe("guests in calls on a real server (HTTP)", () => {
 
     lobby.close();
     call.close();
+  });
+
+  test("a guest with chat rights reads the chat from its admission on and writes only its own messages", async () => {
+    const t = await setup();
+    // A private chat in the room: the group document's key series encrypts every message.
+    const room = await openDb(t.karsten, ROOM);
+    const group = await room.createDocument({ id: "group", assumeUniqueId: true, recipients: [t.janeUser.username], initialValues: { form: "chat" } } as never);
+    await room.createDocument({ id: "m_202612_before", assumeUniqueId: true, groupKeyDocId: "group", initialValues: { text: "before the guest" } } as never);
+    await push(t.karsten, ROOM);
+
+    const ticket = await knockTicket(t);
+    const keys = await createGuestCallKeys(crypto);
+    const karstenDirectory = (await t.karsten.openDirectory()) as MindooTenantDirectory;
+    const admission = await karstenDirectory.createGuestAdmission!({
+      ticketId: ticket.ticketId,
+      guestSigningKey: keys.signingPublicKey,
+      guestEncryptionKey: keys.encryptionPublicKey,
+      rights: ["call", "chatRead", "chatWrite"],
+      readFrom: Date.now(),
+      chat: { groupDocId: "group", readPrefixes: ["m_", "mg_"], writePrefix: "mg_" },
+      expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    } as never);
+    const writePrefix = `mg_${admission.admissionId}_`;
+    expect((admission.record as { chat?: { writePrefix?: string } }).chat?.writePrefix).toBe(writePrefix);
+    await push(t.karsten, USER_DIRECTORY_DB_ID);
+    // The guest becomes a reader of the group, without the earlier history.
+    await room.addRecipients(group, [{ devicePem: keys.encryptionPublicKey, label: "guest" }], { history: "none" });
+    await room.createDocument({ id: "m_202612_after", assumeUniqueId: true, groupKeyDocId: "group", initialValues: { text: "welcome" } } as never);
+    await room.createDocument({ id: "gl_secretlobbykey1", assumeUniqueId: true, groupKeyDocId: "group", initialValues: { key: "lobby" } } as never);
+    await push(t.karsten, ROOM);
+
+    const admitted = await signInAdmittedGuest({ serverUrl: baseUrl, tenantId: t.tenantId, keys, cryptoAdapter: crypto });
+    const chat = new GuestChat({ serverUrl: baseUrl, tenantId: t.tenantId, dbId: ROOM, groupDocId: "group", writePrefix, keys, token: () => admitted.token, cryptoAdapter: crypto });
+    let docs = await chat.refresh();
+    expect(chat.canRead).toBe(true);
+    // Only the chat's documents from the admission on: not the earlier message, not the lobby key.
+    expect(docs.map((doc) => [doc.docId, doc.data.text])).toEqual([["m_202612_after", "welcome"]]);
+
+    // The guest writes and edits its own message; Karsten reads both.
+    const mine = await chat.create("202612_g1", { form: "message", text: "hello from the guest" });
+    expect(mine).toBe(`${writePrefix}202612_g1`);
+    await chat.update(mine, { text: "hello from the guest (edited)" });
+    const karstenRoom = await pull(t.karsten, ROOM);
+    expect((await karstenRoom.getDocument(mine)).getData().text).toBe("hello from the guest (edited)");
+    // Nothing outside its prefix: the server refuses a message posing as a member's.
+    const impostor = new GuestChat({ serverUrl: baseUrl, tenantId: t.tenantId, dbId: ROOM, groupDocId: "group", writePrefix: "m_", keys, token: () => admitted.token, cryptoAdapter: crypto });
+    await impostor.refresh();
+    await expect(impostor.create("202612_fake", { text: "I am Karsten" })).rejects.toThrow(/own documents/);
+
+    docs = await chat.refresh();
+    expect(docs.map((doc) => doc.docId)).toEqual(["m_202612_after", mine]);
+    expect(docs.find((doc) => doc.docId === mine)?.mine).toBe(true);
+
+    // Put out: the token stops working for the documents too.
+    await karstenDirectory.revokeGuestAdmission!(admission.admissionId);
+    await push(t.karsten, USER_DIRECTORY_DB_ID);
+    await expect(chat.refresh()).rejects.toThrow();
   });
 });
