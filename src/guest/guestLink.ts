@@ -4,7 +4,8 @@
  * owner's client that builds it (Haven, Mindoo Mail) and the guest pages
  * (haven-ext) that read it.
  *
- * `https://haven-ext.mindoodb.com/upload#v1.<base64url(JSON)>` and `/read#…`.
+ * `https://haven-ext.mindoodb.com/upload#v1.<base64url(JSON)>`, `/read#…` and
+ * `/meet#…` (a call, docs/accesscontrol.md §6.15).
  */
 
 import type { CryptoAdapter } from "../core/crypto/CryptoAdapter";
@@ -27,9 +28,29 @@ export interface GuestLinkDeposit {
   mailboxId?: string;
 }
 
+/** A call the guest may knock on (§6.15). */
+export interface GuestLinkMeet {
+  /** The knock ticket. */
+  ticketId: string;
+  /** Its Ed25519 private key, PKCS#8 base64url. */
+  privateKey: string;
+  /** The call's database (the room). */
+  dbId: string;
+  /** The room's waiting-room key (RSA-OAEP), SPKI PEM: the knock is sealed to it. */
+  lobbyKey: string;
+  /** The tenant's media gateway (https). */
+  gatewayUrl: string;
+  /** Title of the call or meeting, shown to the guest. */
+  title?: string;
+  /** The ticket needs a PIN. */
+  needsPin?: boolean;
+  /** The inviter's longest call (ms), when limited. */
+  maxCallMs?: number;
+}
+
 export interface GuestLink {
-  /** `upload` (send files to the owner) or `read` (a secured message). */
-  mode: "upload" | "read";
+  /** `upload` (send files to the owner), `read` (a secured message) or `meet` (knock on a call). */
+  mode: "upload" | "read" | "meet";
   /** Origin of the tenant's sync server. */
   serverUrl: string;
   tenantId: string;
@@ -52,6 +73,8 @@ export interface GuestLink {
   };
   /** `read`: a deposit ticket for answers, when the owner allows them. */
   reply?: GuestLinkDeposit;
+  /** `meet`: the call to knock on. */
+  meet?: GuestLinkMeet;
 }
 
 function toBase64Url(text: string): string {
@@ -119,6 +142,20 @@ export function encodeGuestLink(link: GuestLink): string {
       ? { r: { k: link.read.ticketId, p: link.read.privateKey, d: link.read.dbId, o: link.read.docId, c: link.read.contentKey } }
       : {}),
     ...(link.reply ? { a: packDeposit(link.reply) } : {}),
+    ...(link.meet
+      ? {
+          c: {
+            k: link.meet.ticketId,
+            p: link.meet.privateKey,
+            d: link.meet.dbId,
+            l: pemBody(link.meet.lobbyKey),
+            g: link.meet.gatewayUrl,
+            ...(link.meet.title ? { n: link.meet.title } : {}),
+            ...(link.meet.needsPin ? { q: 1 } : {}),
+            ...(link.meet.maxCallMs ? { x: link.meet.maxCallMs } : {}),
+          },
+        }
+      : {}),
   };
   return `v1.${toBase64Url(JSON.stringify(payload))}`;
 }
@@ -136,7 +173,7 @@ export function decodeGuestLink(fragment: string): GuestLink | null {
   } catch {
     return null;
   }
-  if (payload.v !== GUEST_LINK_VERSION || (payload.m !== "upload" && payload.m !== "read")) return null;
+  if (payload.v !== GUEST_LINK_VERSION || (payload.m !== "upload" && payload.m !== "read" && payload.m !== "meet")) return null;
   if (typeof payload.s !== "string" || typeof payload.t !== "string" || typeof payload.n !== "string") return null;
   let server: URL;
   try {
@@ -165,6 +202,31 @@ export function decodeGuestLink(fragment: string): GuestLink | null {
       link.read = { ticketId: r.k as string, privateKey: r.p as string, dbId: r.d as string, docId: r.o as string, contentKey: r.c as string };
     }
   }
+  if (payload.c && typeof payload.c === "object") {
+    const c = payload.c as Record<string, unknown>;
+    if ([c.k, c.p, c.d, c.l, c.g].every((v) => typeof v === "string")) {
+      let gateway: URL | null = null;
+      try {
+        gateway = new URL(c.g as string);
+      } catch {
+        gateway = null;
+      }
+      const gatewayLoopback = gateway && (gateway.hostname === "localhost" || gateway.hostname === "127.0.0.1");
+      if (gateway && (gateway.protocol === "https:" || (gateway.protocol === "http:" && gatewayLoopback))) {
+        link.meet = {
+          ticketId: c.k as string,
+          privateKey: c.p as string,
+          dbId: c.d as string,
+          lobbyKey: pemFromBody(c.l as string),
+          gatewayUrl: gateway.origin,
+          ...(typeof c.n === "string" ? { title: c.n.slice(0, 200) } : {}),
+          ...(c.q === 1 ? { needsPin: true } : {}),
+          ...(typeof c.x === "number" && Number.isFinite(c.x) && c.x > 0 ? { maxCallMs: c.x } : {}),
+        };
+      }
+    }
+  }
+  if (link.mode === "meet" && !link.meet) return null;
   if (link.mode === "upload" && !link.deposit) return null;
   if (link.mode === "read" && !link.read) return null;
   return link;

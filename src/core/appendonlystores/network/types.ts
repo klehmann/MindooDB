@@ -99,6 +99,12 @@ export interface StoreLiveEvent {
   sender: string;
   /** Base64 of the client-encrypted message. */
   payload: string;
+  /** The sub-channel (`lobby`, `call:<id>`, §6.15); absent: the main channel. */
+  channel?: string;
+  /** The message was addressed to this stream only. */
+  addressed?: boolean;
+  /** The publisher's stream id: answer it with `publishLive(..., { to })`. */
+  from?: string;
 }
 
 /**
@@ -182,6 +188,13 @@ export interface NetworkAuthTokenPayload {
    * guest has no grant, so entries it reads are wrapped to this key.
    */
   guestEncryptionPublicKey?: string;
+
+  /**
+   * Set for a guest a member let into a call (docs/accesscontrol.md §6.15):
+   * the admission id. Such a token opens no documents; it carries the call's
+   * live sub-channels of the admission's database while the admission holds.
+   */
+  guestAdmissionId?: string;
 }
 
 /**
@@ -210,6 +223,9 @@ export interface AuthChallenge {
 
   /** Issued for a guest ticket key (docs/accesscontrol.md §6.14): signing in also needs the PIN. */
   guest?: boolean;
+
+  /** Issued for an admitted guest's key (§6.15): no PIN, the admission is the proof. */
+  guestAdmission?: boolean;
 
   /**
    * Timestamp when the challenge was created (Unix epoch milliseconds)

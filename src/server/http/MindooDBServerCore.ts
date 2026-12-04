@@ -56,6 +56,7 @@ import type { SystemAdminAuthService } from "../SystemAdminAuth";
 import { DeviceDiscoveryAuthError, type DeviceDiscoveryService } from "../DeviceDiscoveryService";
 import { isConfigBackupFilename, validateServerConfig, type ServerConfigRepository } from "../serverConfig";
 import type { SyncChangeEvent, SyncLiveEvent } from "../SyncEventBus";
+import { GUEST_CALL_CHANNEL_REGEX, isLiveSubChannel } from "../../core/guestAdmissions";
 import { isPeerAttachmentMode, isPeerRole, isPeerSyncDirection } from "../peer/types";
 import type {
   ListTenantsResponse,
@@ -253,9 +254,10 @@ export function formatSyncHelloEvent(): string {
  * when the event belongs to someone else. Events carry only metadata.
  */
 export function formatSyncChangeEvent(
-  subscription: { tenantId: string; storeKind: string },
+  subscription: { tenantId: string; storeKind: string; liveOnly?: boolean },
   event: SyncChangeEvent,
 ): string | null {
+  if (subscription.liveOnly) return null;
   if (event.tenantId !== subscription.tenantId || event.storeKind !== subscription.storeKind) {
     return null;
   }
@@ -280,22 +282,44 @@ export const LIVE_RATE_WINDOW_MS = 10_000;
  * null when the message is for someone else (or is the subscriber's own).
  */
 export function formatSyncLiveEvent(
-  subscription: { tenantId: string; liveDbIds?: string[]; liveClientId?: string },
+  subscription: {
+    tenantId: string;
+    liveDbIds?: string[];
+    liveClientId?: string;
+    liveChannels?: string[];
+    liveAddressedDbIds?: string[];
+  },
   event: SyncLiveEvent,
 ): string | null {
-  if (
-    event.tenantId !== subscription.tenantId ||
-    !subscription.liveDbIds?.includes(event.dbId) ||
-    (event.clientId !== undefined && event.clientId === subscription.liveClientId)
-  ) {
+  if (event.tenantId !== subscription.tenantId) return null;
+  if (event.clientId !== undefined && event.clientId === subscription.liveClientId) return null;
+  if (event.to !== undefined) {
+    // An answer to one stream: only that stream, and only if it carries the database in some way.
+    if (subscription.liveClientId === undefined || event.to !== subscription.liveClientId) return null;
+    const carries =
+      subscription.liveDbIds?.includes(event.dbId) ||
+      subscription.liveAddressedDbIds?.includes(event.dbId) ||
+      subscription.liveChannels?.some((entry) => entry.startsWith(`${event.dbId}|`));
+    if (!carries) return null;
+  } else if (event.channel !== undefined) {
+    if (!subscription.liveChannels?.includes(`${event.dbId}|${event.channel}`)) return null;
+  } else if (!subscription.liveDbIds?.includes(event.dbId)) {
     return null;
   }
   return `event: live\ndata: ${JSON.stringify({
     dbId: event.dbId,
     sender: event.sender,
     payload: event.payload,
+    ...(event.channel !== undefined ? { channel: event.channel } : {}),
+    ...(event.to !== undefined ? { addressed: true } : {}),
+    ...(event.clientId !== undefined ? { from: event.clientId } : {}),
   })}\n\n`;
 }
+
+/** Most sub-channels (`?livech=`) one event stream may carry. */
+export const MAX_LIVE_CHANNELS_PER_STREAM = 16;
+
+const LIVE_CLIENT_ID_REGEX = /^[A-Za-z0-9_-]{8,64}$/;
 
 /** Comment frame that keeps proxies from closing an idle stream. */
 export function formatSyncHeartbeat(now: number): string {
@@ -1424,6 +1448,58 @@ export class MindooDBServerCore {
     try {
       const token = extractToken(req);
       const tenantId = req.tenantId!;
+      const liveClientId =
+        typeof req.query.client === "string" && LIVE_CLIENT_ID_REGEX.test(req.query.client)
+          ? req.query.client
+          : undefined;
+      const requestedChannels =
+        typeof req.query.livech === "string" && req.query.livech
+          ? [...new Set(req.query.livech.split(",").filter(Boolean))]
+          : [];
+      if (requestedChannels.length > MAX_LIVE_CHANNELS_PER_STREAM) {
+        return jsonResponse(400, { error: `At most ${MAX_LIVE_CHANNELS_PER_STREAM} live channels per stream` });
+      }
+      const parsedChannels: Array<{ dbId: string; channel: string }> = [];
+      for (const entry of requestedChannels) {
+        const separator = entry.indexOf("|");
+        const channel = separator > 0 ? entry.slice(separator + 1) : "";
+        if (!isLiveSubChannel(channel)) return jsonResponse(400, { error: `Unknown live channel "${entry}"` });
+        parsedChannels.push({ dbId: validateDbId(entry.slice(0, separator)), channel });
+      }
+
+      // Guests (§6.15) have no database to pass a read gate for: a knock
+      // ticket hears answers addressed to it, an admitted guest its calls.
+      const authService = await this.tenantManager.getAuthService(tenantId);
+      const tokenPayload = await authService.validateToken(token);
+      if (tokenPayload && (tokenPayload.guestTicketId || tokenPayload.guestAdmissionId)) {
+        if (!this.liveChannelEnabled() || storeKind !== StoreKind.docs) {
+          return jsonResponse(404, { error: "Live channel not available" });
+        }
+        const scope = await this.tenantManager.guestLiveScope(tenantId, tokenPayload);
+        if (scope === null || scope === "member") {
+          return jsonResponse(403, { error: "This guest has no live channel" });
+        }
+        if (!liveClientId) return jsonResponse(400, { error: "A guest's stream needs a client id" });
+        const liveChannels: string[] = [];
+        for (const { dbId, channel } of parsedChannels) {
+          if (scope.kind !== "admitted" || dbId !== scope.dbId || !GUEST_CALL_CHANNEL_REGEX.test(channel)) {
+            return jsonResponse(403, { error: `A guest may not listen on "${dbId}|${channel}"` });
+          }
+          liveChannels.push(`${dbId}|${channel}`);
+        }
+        return {
+          status: 200,
+          events: {
+            tenantId,
+            storeKind,
+            liveOnly: true,
+            liveClientId,
+            liveAddressedDbIds: [scope.dbId],
+            ...(liveChannels.length > 0 ? { liveChannels } : {}),
+          },
+        };
+      }
+
       const gateDbId = validateDbId(
         typeof req.query.dbId === "string" && req.query.dbId ? req.query.dbId : "directory",
       );
@@ -1450,17 +1526,26 @@ export class MindooDBServerCore {
           liveDbIds.push(validDbId);
         }
       }
-      const liveClientId =
-        typeof req.query.client === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(req.query.client)
-          ? req.query.client
-          : undefined;
+      // `?livech=<dbId>|<channel>`: the lobby and call sub-channels, same read gate.
+      const liveChannels: string[] = [];
+      if (this.liveChannelEnabled()) {
+        for (const { dbId, channel } of parsedChannels) {
+          if (dbId !== gateDbId && !liveDbIds.includes(dbId)) {
+            await (await this.serverStore(req, dbId, storeKind)).handleGetCapabilities(token);
+          }
+          liveChannels.push(`${dbId}|${channel}`);
+        }
+      }
+      const live = liveDbIds.length > 0 || liveChannels.length > 0;
 
       return {
         status: 200,
         events: {
           tenantId,
           storeKind,
-          ...(liveDbIds.length > 0 ? { liveDbIds, ...(liveClientId ? { liveClientId } : {}) } : {}),
+          ...(liveDbIds.length > 0 ? { liveDbIds } : {}),
+          ...(liveChannels.length > 0 ? { liveChannels } : {}),
+          ...(live && liveClientId ? { liveClientId } : {}),
         },
       };
     } catch (error) {
@@ -1491,17 +1576,45 @@ export class MindooDBServerCore {
         return jsonResponse(404, { error: "Live channel not available" });
       }
       const token = extractToken(req);
-      const { dbId, payload, clientId } = req.body as { dbId?: unknown; payload?: unknown; clientId?: unknown };
+      const { dbId, payload, clientId, channel, to } = req.body as {
+        dbId?: unknown;
+        payload?: unknown;
+        clientId?: unknown;
+        channel?: unknown;
+        to?: unknown;
+      };
       const validDbId = validateDbId(dbId);
       if (typeof payload !== "string" || payload.length === 0 || payload.length > MAX_LIVE_PAYLOAD_LENGTH) {
         return jsonResponse(400, { error: `payload must be a string of at most ${MAX_LIVE_PAYLOAD_LENGTH} characters` });
       }
-
-      // Token, revocation and the database's read gate.
-      const serverStore = await this.serverStore(req, validDbId, storeKind);
-      await serverStore.handleGetCapabilities(token);
+      if (channel !== undefined && (typeof channel !== "string" || !isLiveSubChannel(channel))) {
+        return jsonResponse(400, { error: "channel must be lobby or call:<id>" });
+      }
+      if (to !== undefined && (typeof to !== "string" || !LIVE_CLIENT_ID_REGEX.test(to))) {
+        return jsonResponse(400, { error: "to must be a stream id" });
+      }
 
       const authService = await this.tenantManager.getAuthService(req.tenantId!);
+      const validated = await authService.validateToken(token);
+      if (validated && (validated.guestTicketId || validated.guestAdmissionId)) {
+        // Guests (§6.15): a knock ticket knocks in its lobby (to all members
+        // listening there), an admitted guest speaks in its calls.
+        const scope = await this.tenantManager.guestLiveScope(req.tenantId!, validated);
+        if (scope === null || scope === "member" || scope.dbId !== validDbId) {
+          return jsonResponse(403, { error: "This guest may not publish here" });
+        }
+        if (scope.kind === "knock" && (channel !== "lobby" || to !== undefined)) {
+          return jsonResponse(403, { error: "A knock ticket may only knock in the lobby" });
+        }
+        if (scope.kind === "admitted" && (typeof channel !== "string" || !GUEST_CALL_CHANNEL_REGEX.test(channel))) {
+          return jsonResponse(403, { error: "An admitted guest may only use call channels" });
+        }
+      } else {
+        // Token, revocation and the database's read gate.
+        const serverStore = await this.serverStore(req, validDbId, storeKind);
+        await serverStore.handleGetCapabilities(token);
+      }
+
       const issued = await authService.readIssuedToken(token);
       if (!issued || issued.tenantId !== req.tenantId) {
         return jsonResponse(401, { error: "Invalid or expired token" });
@@ -1528,7 +1641,9 @@ export class MindooDBServerCore {
         dbId: validDbId,
         payload,
         sender: issued.sub,
-        ...(typeof clientId === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(clientId) ? { clientId } : {}),
+        ...(typeof clientId === "string" && LIVE_CLIENT_ID_REGEX.test(clientId) ? { clientId } : {}),
+        ...(typeof channel === "string" ? { channel } : {}),
+        ...(typeof to === "string" ? { to } : {}),
       });
       return jsonResponse(200, { ok: true });
     } catch (error) {

@@ -53,6 +53,9 @@ export type BuiltinWriteOp = "doc_create" | "doc_change" | "doc_delete" | "doc_u
  * `ptkt_` — a guest ticket (docs/accesscontrol.md §6.14), `$publicinfos`, so
  *   the sync server can let a guest outside the tenant deposit into the
  *   owner's mailbox or read one document of theirs.
+ * `pgst_` — a guest admission (§6.15): a member let a guest into a call,
+ *   `$publicinfos` so the sync server and the media gateway can check it.
+ * `pgrv_` — a member ended a guest admission early (§6.15), `$publicinfos`.
  *
  * They differ in who may *read* them, which this rule does not care about:
  * `wks_` documents are sealed to their owner, while `dev_` and `qtn_` are
@@ -60,7 +63,7 @@ export type BuiltinWriteOp = "doc_create" | "doc_change" | "doc_delete" | "doc_u
  * and audit refused writes while the hoster still sees ciphertext. Ownership is
  * the creator either way.
  */
-export const PERSONAL_DOC_ID_PREFIXES = ["wks_", "dev_", "qtn_", "dcert_", "rcv_", "rpp_", "sgk_", "pbox_", "tbox_", "ptkt_"] as const;
+export const PERSONAL_DOC_ID_PREFIXES = ["wks_", "dev_", "qtn_", "dcert_", "rcv_", "rpp_", "sgk_", "pbox_", "tbox_", "ptkt_", "pgst_", "pgrv_"] as const;
 
 /** Is this a personal-data document id inside `userdirectory`? */
 export function isPersonalUserdirectoryDocId(docId: string | undefined | null): boolean {

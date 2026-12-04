@@ -783,6 +783,34 @@ export {
   type GuestTicketRecord,
   type GuestTicketStatus,
 } from "./guestTickets";
+export { DEFAULT_KNOCK_TICKET_MAX_USES } from "./guestTickets";
+
+// Guests in calls (docs/accesscontrol.md §6.15)
+export {
+  openLiveSubChannel,
+  isLiveSubChannelName,
+  LIVE_SUB_MAX_AGE_MS,
+  LIVE_SUB_MAX_PAYLOAD_BYTES,
+  type LiveSubChannel,
+  type LiveSubMessage,
+  type LiveSubSender,
+  type LiveSubChannelState,
+  type LiveSubTransport,
+} from "./live/LiveSubChannel";
+export {
+  GUEST_ADMISSION_DOC_ID_PREFIX,
+  GUEST_ADMISSION_REVOCATION_DOC_ID_PREFIX,
+  GUEST_ADMISSION_FORM,
+  GUEST_CALL_CHANNEL_REGEX,
+  LOBBY_CHANNEL,
+  MAX_GUEST_ADMISSION_LIFETIME_MS,
+  isLiveSubChannel,
+  parseGuestAdmission,
+  type GuestAdmissionAccess,
+  type GuestAdmissionInfo,
+  type GuestAdmissionRecord,
+  type GuestAdmissionRight,
+} from "./guestAdmissions";
 export { argon2id, blake2b, type Argon2idParams } from "./crypto/argon2id";
 export {
   encodeGuestLink,

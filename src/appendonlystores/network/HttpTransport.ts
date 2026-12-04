@@ -918,12 +918,15 @@ export class HttpTransport implements NetworkTransport {
     options?: {
       signal?: AbortSignal;
       onOpen?: () => void;
-      live?: { clientId: string; onLive: (event: StoreLiveEvent) => void };
+      live?: { clientId: string; onLive: (event: StoreLiveEvent) => void; channels?: string[] };
     },
   ): Promise<void> {
     const dbId = this.config.dbId ?? "directory";
+    const channels = options?.live?.channels?.length
+      ? `&livech=${encodeURIComponent(options.live.channels.map((channel) => `${dbId}|${channel}`).join(","))}`
+      : "";
     const live = options?.live
-      ? `&live=${encodeURIComponent(dbId)}&client=${encodeURIComponent(options.live.clientId)}`
+      ? `&live=${encodeURIComponent(dbId)}&client=${encodeURIComponent(options.live.clientId)}${channels}`
       : "";
     const url = `${this.getSyncBasePath()}/events?dbId=${encodeURIComponent(dbId)}${live}`;
     this.logger.debug(`Subscribing to change events at ${url}`);
@@ -1042,14 +1045,26 @@ export class HttpTransport implements NetworkTransport {
    * Publish one message on this store's live channel. Not retried: a live
    * message that does not get through at once is stale anyway.
    */
-  async publishLive(token: string, payload: string, clientId: string): Promise<void> {
+  async publishLive(
+    token: string,
+    payload: string,
+    clientId: string,
+    options?: { channel?: string; to?: string },
+  ): Promise<void> {
     const response = await this.safeFetch(`${this.getSyncBasePath()}/publishLive`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Authorization": `Bearer ${token}`,
       },
-      body: JSON.stringify({ tenantId: this.config.tenantId, dbId: this.config.dbId, payload, clientId }),
+      body: JSON.stringify({
+        tenantId: this.config.tenantId,
+        dbId: this.config.dbId,
+        payload,
+        clientId,
+        ...(options?.channel ? { channel: options.channel } : {}),
+        ...(options?.to ? { to: options.to } : {}),
+      }),
     });
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));

@@ -145,7 +145,7 @@ export class GuestTicketService implements GuestTicketAuthority, ServerGuestTick
     if (this.isLocked(state)) {
       return { known: true, ok: false, ticketId: ticket.ticketId, reason: "locked after too many wrong PINs" };
     }
-    if (ticket.record.mode === "read" && state.uses >= limits.maxUses) {
+    if (ticket.record.mode !== "deposit" && state.uses >= limits.maxUses) {
       return { known: true, ok: false, ticketId: ticket.ticketId, reason: "all uses of the guest ticket are spent" };
     }
     return { known: true, ok: true, ticketId: ticket.ticketId };
@@ -166,14 +166,19 @@ export class GuestTicketService implements GuestTicketAuthority, ServerGuestTick
       const { ticket, limits } = evaluation;
       const state = this.stateFor(ticket.ticketId, guestTicketPinFingerprint(ticket.record.pin));
       if (this.isLocked(state)) return { ok: false, reason: "locked after too many wrong PINs", locked: true };
-      if (ticket.record.mode === "read" && state.uses >= limits.maxUses) {
+      if (ticket.record.mode !== "deposit" && state.uses >= limits.maxUses) {
         return { ok: false, reason: "all uses of the guest ticket are spent" };
       }
-      let matches = false;
-      try {
-        matches = await this.verifyPin(pin, ticket.record.pin);
-      } catch {
-        return { ok: false as const, reason: "the ticket's PIN could not be checked" };
+      // Knock tickets may have no PIN: a member letting the guest in is the second factor.
+      const pinHash = ticket.record.pin;
+      if (pinHash && pin.length === 0) return { ok: false as const, reason: "the PIN is required" };
+      let matches = !pinHash;
+      if (pinHash) {
+        try {
+          matches = await this.verifyPin(pin, pinHash);
+        } catch {
+          return { ok: false as const, reason: "the ticket's PIN could not be checked" };
+        }
       }
       if (!matches) {
         state.failedPinAttempts += 1;
@@ -184,7 +189,7 @@ export class GuestTicketService implements GuestTicketAuthority, ServerGuestTick
           ? { ok: false, reason: "wrong PIN; the ticket is now locked", locked: true, remainingPinAttempts: 0 }
           : { ok: false, reason: `wrong PIN (${remaining} attempts left)`, remainingPinAttempts: remaining };
       }
-      if (ticket.record.mode === "read" && state.uses >= limits.maxUses) {
+      if (ticket.record.mode !== "deposit" && state.uses >= limits.maxUses) {
         return { ok: false, reason: "all uses of the guest ticket are spent" };
       }
       state.uses += 1;

@@ -16,6 +16,11 @@
  *   `tmail_<mailboxId>`), at most `maxDocs` documents and `maxBytes` bytes.
  * - `read`: the entries and attachments of exactly one document in one of the
  *   owner's databases, at most `maxUses` sign-ins.
+ * - `knock`: nothing in any database. The guest may only ask to join a call in
+ *   one database (a waiting-room message on its live channel) and receive the
+ *   answers addressed to them. A member who lets them in writes a guest
+ *   admission (`pgst_`, guestAdmissions.ts) for a key the guest's browser made.
+ *   The PIN is optional here: a member admitting the guest is the second factor.
  *
  * Who may write tickets for a database: for `mmail_<grant>` (and the other
  * personal databases) a device of that grant's person, for `tmail_<id>` a
@@ -70,7 +75,10 @@ export const DEFAULT_GUEST_TICKET_LIMITS = {
   maxBytes: 25 * 1024 * 1024,
 } as const;
 
-export type GuestTicketMode = "deposit" | "read";
+export type GuestTicketMode = "deposit" | "read" | "knock";
+
+/** Knock tickets: sign-ins (knocks) allowed by default. */
+export const DEFAULT_KNOCK_TICKET_MAX_USES = 50;
 
 /** How the PIN was chosen; only for the guest's page (hint) and the owner's UI. */
 export type GuestTicketPinKind = "generated" | "knowledge" | "password";
@@ -92,7 +100,10 @@ export interface GuestTicketRecord {
   mode: GuestTicketMode;
   /** SPKI PEM of the ticket's Ed25519 public key. */
   publicKey: string;
-  /** Target database: `mmail_<grant>` / `tmail_<id>` (deposit), any database of the owner (read). */
+  /**
+   * Target database: `mmail_<grant>` / `tmail_<id>` (deposit), any database of
+   * the owner (read), the database of the call's room (knock).
+   */
   dbId: string;
   /** Deposit: the allowed document id prefix, always `memo_t<ticketId>`. */
   docIdPrefix?: string;
@@ -100,13 +111,18 @@ export interface GuestTicketRecord {
   docId?: string;
   /** Deposit: at most this many documents (default 1). */
   maxDocs?: number;
-  /** Read: at most this many sign-ins (default 1). */
+  /** Read: at most this many sign-ins (default 1). Knock: knocks (default {@link DEFAULT_KNOCK_TICKET_MAX_USES}). */
   maxUses?: number;
   /** Deposit: bytes of all entries together (both stores); default and cap from the tenant policy. */
   maxBytes?: number;
   /** ms since epoch; judged by the server's clock. */
   expiresAt: number;
-  pin: GuestTicketPinHash;
+  /** Knock: not usable before this time (ms since epoch, server clock), e.g. 15 minutes before a meeting. */
+  validFrom?: number;
+  /** Knock: longest call the guest may stay in (the inviter's edition limit), for the guest's page. */
+  maxCallMs?: number;
+  /** Required for deposit and read tickets; optional for knock tickets. */
+  pin?: GuestTicketPinHash;
   pinKind?: GuestTicketPinKind;
   /** Shown to the guest before they enter the PIN, e.g. "Your date of birth". */
   pinHint?: string;
@@ -135,7 +151,8 @@ export interface GuestTicketInfo {
 /** What a guest ticket token may do in its database, as the sync server's gate reports it. */
 export type GuestTicketAccess =
   | { ticketId: string; mode: "deposit"; maxDocs: number; maxBytes: number }
-  | { ticketId: string; mode: "read"; docId: string };
+  | { ticketId: string; mode: "read"; docId: string }
+  | { ticketId: string; mode: "knock"; dbId: string };
 
 /** What the server reports about a ticket to its owner. */
 export interface GuestTicketStatus {
@@ -254,9 +271,9 @@ export function verifyGuestTicketPin(pin: string, hash: GuestTicketPinHash): boo
   return equalBytes(actual, expected);
 }
 
-/** A short stable fingerprint of the PIN hash; a new PIN resets the server's lock. */
-export function guestTicketPinFingerprint(hash: GuestTicketPinHash): string {
-  return `${hash.salt}:${hash.hash}`;
+/** A short stable fingerprint of the PIN hash; a new PIN resets the server's lock. "" without a PIN. */
+export function guestTicketPinFingerprint(hash: GuestTicketPinHash | undefined): string {
+  return hash ? `${hash.salt}:${hash.hash}` : "";
 }
 
 /**
@@ -269,8 +286,26 @@ export function guestTicketRecordProblem(record: GuestTicketRecord, extraPersona
   if (!record.publicKey || !record.publicKey.includes("PUBLIC KEY")) return "public key missing";
   if (!record.displayName || record.displayName.length > 200) return "display name must be 1 to 200 characters";
   if (!Number.isFinite(record.expiresAt) || record.expiresAt <= 0) return "expiresAt missing";
-  if (!guestTicketPinParamsAcceptable(record.pin)) return "PIN hash missing or its parameters out of bounds";
-  if (!record.pin.salt || !record.pin.hash) return "PIN hash missing";
+  if (record.pin || record.mode !== "knock") {
+    if (!record.pin || !guestTicketPinParamsAcceptable(record.pin)) return "PIN hash missing or its parameters out of bounds";
+    if (!record.pin.salt || !record.pin.hash) return "PIN hash missing";
+  }
+  if (record.mode === "knock") {
+    if (!/^[A-Za-z0-9_.:-]{1,200}$/.test(record.dbId)) return "knock tickets name the database of the call";
+    if (record.maxUses !== undefined && (!Number.isInteger(record.maxUses) || record.maxUses < 1 || record.maxUses > 10000)) {
+      return "maxUses must be 1 to 10000";
+    }
+    if (record.validFrom !== undefined && (!Number.isFinite(record.validFrom) || record.validFrom >= record.expiresAt)) {
+      return "validFrom must be before expiresAt";
+    }
+    if (record.maxCallMs !== undefined && (!Number.isInteger(record.maxCallMs) || record.maxCallMs < 60_000)) {
+      return "maxCallMs must be at least a minute";
+    }
+    if (record.docId || record.docIdPrefix || record.maxDocs !== undefined || record.maxBytes !== undefined) {
+      return "knock tickets open no documents";
+    }
+    return null;
+  }
   if (!personalDatabaseOwner(record.dbId, extraPersonalPrefixes)) {
     return `"${record.dbId}" is not a personal or team database`;
   }
@@ -307,19 +342,30 @@ export function parseGuestTicket(data: Record<string, unknown> | null | undefine
   const dbId = text(data.dbId);
   const displayName = text(data.displayName);
   const expiresAt = num(data.expiresAt);
-  if (!ticketId || (mode !== "deposit" && mode !== "read") || !publicKey || !dbId || !displayName || expiresAt === undefined) {
+  if (
+    !ticketId ||
+    (mode !== "deposit" && mode !== "read" && mode !== "knock") ||
+    !publicKey ||
+    !dbId ||
+    !displayName ||
+    expiresAt === undefined
+  ) {
     return null;
   }
-  if (!isObject(data.pin)) return null;
-  const pin: GuestTicketPinHash = {
-    algorithm: "argon2id",
-    salt: text(data.pin.salt) ?? "",
-    hash: text(data.pin.hash) ?? "",
-    memoryKiB: num(data.pin.memoryKiB) ?? 0,
-    iterations: num(data.pin.iterations) ?? 0,
-    parallelism: num(data.pin.parallelism) ?? 0,
-  };
-  if (text(data.pin.algorithm) !== "argon2id") return null;
+  let pin: GuestTicketPinHash | undefined;
+  if (isObject(data.pin)) {
+    if (text(data.pin.algorithm) !== "argon2id") return null;
+    pin = {
+      algorithm: "argon2id",
+      salt: text(data.pin.salt) ?? "",
+      hash: text(data.pin.hash) ?? "",
+      memoryKiB: num(data.pin.memoryKiB) ?? 0,
+      iterations: num(data.pin.iterations) ?? 0,
+      parallelism: num(data.pin.parallelism) ?? 0,
+    };
+  } else if (mode !== "knock") {
+    return null;
+  }
   const pinKind = text(data.pinKind);
   const record: GuestTicketRecord = {
     form: GUEST_TICKET_FORM,
@@ -328,7 +374,7 @@ export function parseGuestTicket(data: Record<string, unknown> | null | undefine
     publicKey,
     dbId,
     expiresAt,
-    pin,
+    ...(pin ? { pin } : {}),
     displayName,
     revoked: data.revoked === true,
     createdAt: num(data.createdAt) ?? 0,
@@ -337,7 +383,7 @@ export function parseGuestTicket(data: Record<string, unknown> | null | undefine
   if (docIdPrefix) record.docIdPrefix = docIdPrefix;
   const docId = text(data.docId);
   if (docId) record.docId = docId;
-  for (const field of ["maxDocs", "maxUses", "maxBytes"] as const) {
+  for (const field of ["maxDocs", "maxUses", "maxBytes", "validFrom", "maxCallMs"] as const) {
     const value = num(data[field]);
     if (value !== undefined) record[field] = value;
   }

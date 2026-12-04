@@ -47,6 +47,14 @@ export interface SyncLiveEvent {
   sender: string;
   /** The publisher's stream id, so its own stream does not echo the message. */
   clientId?: string;
+  /**
+   * A sub-channel of the database's live channel (§6.15): `lobby` for knocks
+   * of guests and the answers to them, `call:<id>` for one call. Absent: the
+   * database's main channel (members only).
+   */
+  channel?: string;
+  /** Deliver only to the stream with this id (an answer to one guest). */
+  to?: string;
 }
 
 export type SyncLiveListener = (event: SyncLiveEvent) => void;

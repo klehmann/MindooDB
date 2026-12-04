@@ -93,6 +93,13 @@ function canShareCapabilities(transport: NetworkTransport): boolean {
  * 2. **Sync-based**: Use a local store (e.g., InMemoryContentAddressedStore) with MindooDB,
  *    then sync with a ClientNetworkContentAddressedStore via pullChangesFrom/pushChangesTo.
  */
+/** One `subscribeToLive` caller; `channels: null` = the main channel only. */
+interface LiveSubscriber {
+  onMessage: (event: StoreLiveEvent) => void;
+  channels: Set<string> | null;
+  onState?: (state: "connecting" | "connected" | "unavailable") => void;
+}
+
 export class ClientNetworkContentAddressedStore implements ContentAddressedStore {
   private dbId: string;
   private readonly storeKind: StoreKind;
@@ -654,8 +661,11 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
     return () => controller.abort();
   }
 
-  /** This client's id on live channels, so the server does not echo its own messages. */
-  private readonly liveClientId = Array.from(
+  /**
+   * This client's id on live channels, so the server does not echo its own
+   * messages; others answer it with `publishLive(..., { to })` (§6.15).
+   */
+  readonly liveClientId = Array.from(
     globalThis.crypto.getRandomValues(new Uint8Array(12)),
     (byte) => byte.toString(16).padStart(2, "0"),
   ).join("");
@@ -671,34 +681,102 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
    */
   subscribeToLive(
     onMessage: (event: StoreLiveEvent) => void,
-    options?: { onState?: (state: "connecting" | "connected" | "unavailable") => void },
+    options?: {
+      onState?: (state: "connecting" | "connected" | "unavailable") => void;
+      /** Sub-channels to carry too: `lobby` (guests knocking), `call:<id>` (§6.15). */
+      channels?: string[];
+    },
   ): () => void {
+    // All live subscribers of this store share ONE event stream (the main
+    // channel plus the union of their sub-channels). Browsers allow only six
+    // HTTP/1.1 connections per server; a stream per subscriber used them up and
+    // left every other request of the app waiting.
+    const subscriber: LiveSubscriber = {
+      onMessage,
+      channels: options?.channels?.length ? new Set(options.channels) : null,
+      ...(options?.onState ? { onState: options.onState } : {}),
+    };
+    this.liveSubscribers.add(subscriber);
+    this.reportLiveState(subscriber, this.liveState);
+    this.syncLiveStream();
+    return () => {
+      if (this.liveSubscribers.delete(subscriber)) this.syncLiveStream();
+    };
+  }
+
+  private readonly liveSubscribers = new Set<LiveSubscriber>();
+  private liveStream: { key: string; controller: AbortController } | null = null;
+  private liveState: "connecting" | "connected" | "unavailable" = "connecting";
+
+  private reportLiveState(subscriber: LiveSubscriber, state: "connecting" | "connected" | "unavailable") {
+    try {
+      subscriber.onState?.(state);
+    } catch (error) {
+      this.logger.warn("Live subscription onState callback failed", error);
+    }
+  }
+
+  private setLiveState(state: "connecting" | "connected" | "unavailable") {
+    if (this.liveState === state) return;
+    this.liveState = state;
+    for (const subscriber of [...this.liveSubscribers]) this.reportLiveState(subscriber, state);
+  }
+
+  /** (Re)open the shared live stream for the current subscribers, or close it when none are left. */
+  private syncLiveStream() {
+    const channels = [...new Set([...this.liveSubscribers].flatMap((subscriber) => [...(subscriber.channels ?? [])]))].sort();
+    const key = this.liveSubscribers.size > 0 ? JSON.stringify(channels) : "";
+    if (this.liveStream?.key === key) return;
+    this.liveStream?.controller.abort();
+    this.liveStream = null;
+    if (!key) {
+      this.liveState = "connecting";
+      return;
+    }
     const controller = new AbortController();
-    const report = (state: "connecting" | "connected" | "unavailable") => {
-      try {
-        options?.onState?.(state);
-      } catch (error) {
-        this.logger.warn("Live subscription onState callback failed", error);
+    this.liveStream = { key, controller };
+    const dispatch = (event: StoreLiveEvent) => {
+      for (const subscriber of [...this.liveSubscribers]) {
+        const wanted = event.channel === undefined ? subscriber.channels === null : !!subscriber.channels?.has(event.channel);
+        if (!wanted) continue;
+        try {
+          subscriber.onMessage(event);
+        } catch (error) {
+          this.logger.warn("Live subscription handler failed", error);
+        }
       }
     };
-    report("connecting");
     void this.runChangeSubscriptionLoop(
       () => undefined,
       controller.signal,
-      () => report("connected"),
-      { onLive: onMessage, onDown: () => report("connecting"), onUnavailable: () => report("unavailable") },
+      () => {
+        if (!controller.signal.aborted) this.setLiveState("connected");
+      },
+      {
+        onLive: dispatch,
+        onDown: () => {
+          if (!controller.signal.aborted) this.setLiveState("connecting");
+        },
+        onUnavailable: () => {
+          if (!controller.signal.aborted) this.setLiveState("unavailable");
+        },
+        ...(channels.length ? { channels } : {}),
+      },
     );
-    return () => controller.abort();
   }
 
-  /** Publish one message (already encrypted by the caller) on this store's live channel. */
-  async publishLive(payload: Uint8Array): Promise<void> {
+  /**
+   * Publish one message (already encrypted by the caller) on this store's live
+   * channel, or on a sub-channel (`channel`), or to one stream only (`to`, the
+   * `from` of a message received, §6.15).
+   */
+  async publishLive(payload: Uint8Array, options?: { channel?: string; to?: string }): Promise<void> {
     const capabilities = await this.getCapabilities();
     if (!capabilities.supportsLiveChannel || !this.transport.publishLive) {
       throw new NetworkError(NetworkErrorType.SERVER_ERROR, "The server has no live channel");
     }
     const send = async () =>
-      this.transport.publishLive!(await this.ensureAuthenticated(), bytesToBase64(payload), this.liveClientId);
+      this.transport.publishLive!(await this.ensureAuthenticated(), bytesToBase64(payload), this.liveClientId, options);
     try {
       await send();
     } catch (error) {
@@ -715,7 +793,12 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
     onChange: (event: StoreChangeEvent) => void,
     signal: AbortSignal,
     onConnected?: () => void,
-    live?: { onLive: (event: StoreLiveEvent) => void; onDown: () => void; onUnavailable: () => void },
+    live?: {
+      onLive: (event: StoreLiveEvent) => void;
+      onDown: () => void;
+      onUnavailable: () => void;
+      channels?: string[];
+    },
   ): Promise<void> {
     const initialBackoffMs = 1_000;
     const maxBackoffMs = 60_000;
@@ -753,7 +836,15 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
                 this.logger.warn("Change subscription onConnected callback failed", error);
               }
             },
-            ...(live ? { live: { clientId: this.liveClientId, onLive: live.onLive } } : {}),
+            ...(live
+              ? {
+                  live: {
+                    clientId: this.liveClientId,
+                    onLive: live.onLive,
+                    ...(live.channels?.length ? { channels: live.channels } : {}),
+                  },
+                }
+              : {}),
           },
         );
         // Orderly stream end (server restart / idle close): reconnect quickly.

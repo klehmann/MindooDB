@@ -36,6 +36,8 @@ import type {
 } from "../appendonlystores/network/ServerNetworkContentAddressedStore";
 import { PurgedDocRegistry } from "./PurgedDocRegistry";
 import { GuestTicketService } from "./GuestTicketService";
+import { GuestAdmissionService } from "./GuestAdmissionService";
+import type { GuestAdmissionAccess, GuestAdmissionInfo } from "../core/guestAdmissions";
 import type { GuestTicketAccess, GuestTicketInfo, GuestTicketPinHash, GuestTicketStatus } from "../core/guestTickets";
 import type { JoinRequestTenantAccess } from "./JoinRequestService";
 import { JOIN_REQUESTS_DB_ID } from "../core/joinrequests/types";
@@ -110,6 +112,8 @@ export interface LoadedTenant {
   serverStores: Map<string, ServerNetworkContentAddressedStore>;
   /** Sign-in, lock and quotas of guest tickets (docs/accesscontrol.md §6.14). */
   guestTickets: GuestTicketService;
+  /** Admitted guests in calls (docs/accesscontrol.md §6.15). */
+  guestAdmissions: GuestAdmissionService;
 }
 
 export interface RegisterTenantResult {
@@ -301,6 +305,8 @@ class CompositeMindooDirectory implements Pick<
           | "getGuestTicket"
           | "isGuestTicketOwner"
           | "isGuestTicketEntry"
+          | "evaluateGuestAdmission"
+          | "getGuestAdmission"
         >
       >,
     private trustedServers: TrustedServer[],
@@ -610,6 +616,22 @@ class CompositeMindooDirectory implements Pick<
 
   async getGuestTicket(ticketId: string): Promise<GuestTicketInfo | null> {
     return typeof this.inner.getGuestTicket === "function" ? this.inner.getGuestTicket(ticketId) : null;
+  }
+
+  /** Admitted guests in calls (§6.15), forwarded to the inner directory. */
+  async evaluateGuestAdmission(
+    signingKey: string,
+    now?: number,
+  ): Promise<
+    | { ok: true; admission: GuestAdmissionInfo; access: GuestAdmissionAccess }
+    | { ok: false; reason: string; admission?: GuestAdmissionInfo }
+  > {
+    if (typeof this.inner.evaluateGuestAdmission === "function") return this.inner.evaluateGuestAdmission(signingKey, now);
+    return { ok: false, reason: "guests in calls need the tenant directory on this server" };
+  }
+
+  async getGuestAdmission(admissionId: string): Promise<GuestAdmissionInfo | null> {
+    return typeof this.inner.getGuestAdmission === "function" ? this.inner.getGuestAdmission(admissionId) : null;
   }
 
   async isGuestTicketOwner(ticketId: string, signingKey: string): Promise<boolean> {
@@ -2313,6 +2335,34 @@ export class TenantManager {
     return tenant.guestTickets.statusFor(signingKey, ticketIds);
   }
 
+  /**
+   * What a guest token may do on the live channel (docs/accesscontrol.md
+   * §6.15): a knock ticket knocks in its database's lobby, an admitted guest
+   * uses the call sub-channels of the admission's database. `"member"` for a
+   * token that is neither (the caller runs the usual read gate); null for a
+   * guest token with no live rights (deposit and read tickets, an admission
+   * that no longer holds).
+   */
+  async guestLiveScope(
+    tenantId: string,
+    payload: { guestTicketId?: string; guestAdmissionId?: string; deviceSigningKey?: string },
+  ): Promise<"member" | { kind: "knock"; dbId: string; ticketId: string } | { kind: "admitted"; dbId: string; admissionId: string } | null> {
+    if (!payload.guestTicketId && !payload.guestAdmissionId) return "member";
+    const tenant = await this.getTenant(tenantId.toLowerCase());
+    if (payload.guestTicketId) {
+      const directory = tenant.directory as unknown as { getGuestTicket?(id: string): Promise<GuestTicketInfo | null> };
+      const ticket = await directory.getGuestTicket?.(payload.guestTicketId);
+      return ticket && ticket.record.mode === "knock"
+        ? { kind: "knock", dbId: ticket.record.dbId, ticketId: ticket.ticketId }
+        : null;
+    }
+    if (!payload.deviceSigningKey) return null;
+    const access = await tenant.guestAdmissions.access(payload.guestAdmissionId!, payload.deviceSigningKey);
+    return access && access.rights.includes("call")
+      ? { kind: "admitted", dbId: access.dbId, admissionId: access.admissionId }
+      : null;
+  }
+
   async getAuthService(tenantId: string): Promise<AuthenticationService> {
     const tenant = await this.getTenant(tenantId);
     return tenant.authService;
@@ -2415,11 +2465,12 @@ export class TenantManager {
       `${this.tenantKey(tenantId)}/guest-tickets.json`,
       this.guestTicketPinVerifier ? { verifyPin: this.guestTicketPinVerifier } : undefined,
     );
+    const guestAdmissions = new GuestAdmissionService(directory as unknown as CompositeMindooDirectory);
     const authService = new AuthenticationService(
       this.cryptoAdapter,
       directory,
       tenantId,
-      { jwtSecret: await this.getJwtSecret(tenantId), guestTickets },
+      { jwtSecret: await this.getJwtSecret(tenantId), guestTickets, guestAdmissions },
     );
 
     console.log(`[TenantManager] Loaded tenant: ${tenantId}`);
@@ -2432,6 +2483,7 @@ export class TenantManager {
       mindooTenant,
       serverStores: new Map(),
       guestTickets,
+      guestAdmissions,
     };
   }
 

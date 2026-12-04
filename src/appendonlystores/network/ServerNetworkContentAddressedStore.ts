@@ -2228,6 +2228,15 @@ export class ServerNetworkContentAddressedStore {
     if (payload?.guestTicketId) {
       return this.validateGuestToken(payload, allowDeposit, allowGuestRead, denyGuest);
     }
+    // An admitted guest (§6.15) is in a call, not in the database: its token
+    // carries live sub-channels only (MindooDBServerCore), never entries.
+    if (payload?.guestAdmissionId) {
+      const dbid = this.witnessDbid ?? this.localStore.getId();
+      throw new NetworkError(
+        NetworkErrorType.ACCESS_DENIED,
+        `Access denied to database "${dbid}": an admitted guest opens no documents`,
+      );
+    }
 
     if (!payload) {
       // Server-to-server replication: a trusted peer authenticates once at the
