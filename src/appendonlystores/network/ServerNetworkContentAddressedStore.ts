@@ -730,11 +730,20 @@ export class ServerNetworkContentAddressedStore {
   ): Promise<T[]> {
     // A guest in a meeting's chat (§6.15): its chat's documents from its admission on.
     if (payload.guestChat) {
+      // By when the document was created (its doc_create's witness time), not by
+      // the entry: a later change or snapshot of an older message stays out.
       const access = payload.guestChat;
-      return metas.filter((meta) => {
-        const at = (meta as { receivedAt?: number; createdAt?: number }).receivedAt ?? (meta as { createdAt?: number }).createdAt ?? 0;
-        return guestChatMayRead(access.chat, access.readFrom, meta.docId, at);
-      });
+      const kept: T[] = [];
+      for (const meta of metas) {
+        if (meta.docId === access.chat.groupDocId) {
+          kept.push(meta);
+          continue;
+        }
+        if (!access.chat.readPrefixes.some((prefix) => meta.docId.startsWith(prefix))) continue;
+        const creator = await this.docCreator(meta.docId);
+        if (creator && guestChatMayRead(access.chat, access.readFrom, meta.docId, creator.trustedTime)) kept.push(meta);
+      }
+      return kept;
     }
     // A read guest ticket (§6.14) sees its one document and nothing else.
     if (payload.guestTicket) {
@@ -1269,7 +1278,7 @@ export class ServerNetworkContentAddressedStore {
     }
     const meta = await this.localStore.getEntryMetadata(id);
     if (!meta) return null;
-    if (tokenPayload.guestTicket) {
+    if (tokenPayload.guestTicket || tokenPayload.guestChat) {
       return (await this.filterMetasForReader([meta], tokenPayload)).length > 0 ? meta : null;
     }
     // Per-user revoked-key blacklist (§13): fail-closed — never reveal metadata
@@ -2125,6 +2134,8 @@ export class ServerNetworkContentAddressedStore {
     const existingIds = await this.localStore.hasEntries(ids);
     this.logger.debug(`Found ${existingIds.length} existing entries out of ${ids.length} checked`);
     
+    // A guest in a chat learns only about what it may read.
+    if (tokenPayload.guestChat) return this.filterIdsForReader(existingIds, tokenPayload);
     const allowed = await this.wipeAllowedIds(tokenPayload);
     const scoped = allowed ? existingIds.filter((id) => allowed.has(id)) : existingIds;
     const revoked = await this.resolveRevokedKeyIds(tokenPayload);
@@ -2276,7 +2287,7 @@ export class ServerNetworkContentAddressedStore {
     // sub-channels (MindooDBServerCore). Only with chat rights does it reach
     // documents, those of its chat (see guestChatMayRead).
     if (payload?.guestAdmissionId) {
-      return this.validateGuestChatToken(payload, allowDeposit, allowGuestRead);
+      return this.validateGuestChatToken(payload, allowDeposit, allowGuestRead, denyGuest);
     }
 
     if (!payload) {
@@ -2366,19 +2377,20 @@ export class ServerNetworkContentAddressedStore {
   }
 
   /**
-   * A guest ticket token (§6.14): only the ticket's database, in the ticket's
-   * mode. Fails closed where no database gate is wired (the `directory`
-   * store) or the gate does not report the ticket.
+   * An admitted guest's token (§6.15): only with chat rights for this database,
+   * only for the operations open to guests (reads with `allowGuestRead`, pushes
+   * with `allowPush`), never where guests are refused (`denyGuest`).
    */
   private async validateGuestChatToken(
     payload: NetworkAuthTokenPayload,
     allowPush: boolean,
     allowGuestRead: boolean,
+    denyGuest = false,
   ): Promise<ResolvedTokenPayload> {
     const dbid = this.witnessDbid ?? this.localStore.getId();
     const denied = (reason: string) =>
       new NetworkError(NetworkErrorType.ACCESS_DENIED, `Access denied to database "${dbid}": ${reason}`);
-    if (!allowPush && !allowGuestRead) throw denied("not available to guests");
+    if (denyGuest || (!allowPush && !allowGuestRead)) throw denied("not available to guests");
     const access =
       this.guestAdmissionAccess && payload.deviceSigningKey
         ? await this.guestAdmissionAccess(payload.guestAdmissionId!, payload.deviceSigningKey)
@@ -2402,12 +2414,23 @@ export class ServerNetworkContentAddressedStore {
   private guestChatWriteProblem(entry: StoreEntry, payload: ResolvedTokenPayload): string | null {
     const access = payload.guestChat!;
     if (entry.createdByPublicKey !== payload.deviceSigningKey) return "a guest pushes only what it signed";
-    if (!isGuestChatEntryShape({ record: { ...access, chat: access.chat, rights: access.rights } as never, createdAtTrusted: 0 }, { ...entry, receivedAt: undefined }, access.dbId)) {
+    if (
+      !isGuestChatEntryShape(
+        { record: { ...access, chat: access.chat, rights: access.rights, expiresAt: Number.MAX_SAFE_INTEGER } as never, createdAtTrusted: 0 },
+        { ...entry, receivedAt: 1 },
+        access.dbId,
+      )
+    ) {
       return `a guest writes only its own documents (${access.chat.writePrefix ?? "none"}) under the chat's key`;
     }
     return null;
   }
 
+  /**
+   * A guest ticket token (§6.14): only the ticket's database, in the ticket's
+   * mode. Fails closed where no database gate is wired (the `directory`
+   * store) or the gate does not report the ticket.
+   */
   private async validateGuestToken(
     payload: NetworkAuthTokenPayload,
     allowDeposit: boolean,

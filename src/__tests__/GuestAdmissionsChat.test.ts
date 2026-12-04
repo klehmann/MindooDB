@@ -37,6 +37,8 @@ describe("guest admissions with chat rights", () => {
   test("a record with chat rights names the group, what to read and a write prefix with the admission", () => {
     expect(guestAdmissionRecordProblem(record())).toBeNull();
     expect(guestAdmissionRecordProblem(record({ chat: undefined }))).toMatch(/group document/);
+    // A generated id (hex ObjectId) is a group document too.
+    expect(guestAdmissionRecordProblem(record({ chat: { groupDocId: "6a1f00aa11bb22cc33dd44ee", readPrefixes: ["m_", "mg_"], writePrefix: "mg_abcdefghijkl0123_" } }))).toBeNull();
     expect(guestAdmissionRecordProblem(record({ chat: { groupDocId: "group", readPrefixes: [] } }))).toMatch(/prefixes/);
     expect(guestAdmissionRecordProblem(record({ chat: { groupDocId: "group", readPrefixes: ["m_"], writePrefix: "m_" } }))).toMatch(/names the admission/);
     expect(guestAdmissionRecordProblem(record({ chat: { groupDocId: "group", readPrefixes: ["m_"], writePrefix: "mg_abcdefghijkl0123_" } }))).toMatch(/read what it writes/);
@@ -67,5 +69,11 @@ describe("guest admissions with chat rights", () => {
     expect(isGuestChatEntryShape({ ...admission, record: record({ rights: ["call", "chatRead", "chatWrite", "attachments"] }) }, { ...entry, entryType: "attachment_chunk" }, "mchat_room")).toBe(true);
     expect(isGuestChatEntryShape(admission, { ...entry, receivedAt: 20_000 }, "mchat_room")).toBe(false);
     expect(isGuestChatEntryShape(admission, entry, "mchat_other")).toBe(false);
+    // No key material from a guest, and nothing without a trusted witness.
+    expect(isGuestChatEntryShape(admission, { ...entry, recipients: { epoch: 999, bundle: "", wraps: [] } }, "mchat_room")).toBe(false);
+    expect(isGuestChatEntryShape(admission, { ...entry, receivedAt: undefined }, "mchat_room")).toBe(false);
+    // Never past the longest lifetime, whatever the record says.
+    const long = { record: record({ expiresAt: 10 ** 13 }), createdAtTrusted: 1000 };
+    expect(isGuestChatEntryShape(long, { ...entry, receivedAt: 1000 + 40 * 24 * 60 * 60 * 1000 }, "mchat_room")).toBe(false);
   });
 });

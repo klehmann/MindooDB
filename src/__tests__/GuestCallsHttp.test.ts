@@ -439,12 +439,29 @@ describe("guests in calls on a real server (HTTP)", () => {
     await room.createDocument({ id: "gl_secretlobbykey1", assumeUniqueId: true, groupKeyDocId: "group", initialValues: { key: "lobby" } } as never);
     await push(t.karsten, ROOM);
 
+    // An edit of the earlier message after the admission stays out too (judged by the document's creation).
+    const before = await room.getDocument("m_202612_before");
+    await room.changeDoc(before, (d) => {
+      (d.getData() as Record<string, unknown>).text = "edited later";
+    });
+    await push(t.karsten, ROOM);
     const admitted = await signInAdmittedGuest({ serverUrl: baseUrl, tenantId: t.tenantId, keys, cryptoAdapter: crypto });
     const chat = new GuestChat({ serverUrl: baseUrl, tenantId: t.tenantId, dbId: ROOM, groupDocId: "group", writePrefix, keys, token: () => admitted.token, cryptoAdapter: crypto });
     let docs = await chat.refresh();
     expect(chat.canRead).toBe(true);
     // Only the chat's documents from the admission on: not the earlier message, not the lobby key.
     expect(docs.map((doc) => [doc.docId, doc.data.text])).toEqual([["m_202612_after", "welcome"]]);
+    // Nor as metadata: the lobby key's entries are unknown to the guest.
+    const karstenMetas = await (await openDb(t.karsten, ROOM)).getStore().findNewEntries([]);
+    const lobbyEntry = karstenMetas.find((meta) => meta.docId === "gl_secretlobbykey1")!;
+    const guestStore = new (await import("../appendonlystores/network/ClientNetworkContentAddressedStore")).ClientNetworkContentAddressedStore(
+      ROOM, StoreKind.docs,
+      new (await import("../appendonlystores/network/HttpTransport")).HttpTransport({ baseUrl: `${baseUrl}/${t.tenantId}`, tenantId: t.tenantId, dbId: ROOM, storeKind: StoreKind.docs }),
+      crypto, "$guest", keys.signingKey, keys.decryptionKey, undefined, keys.signingPublicKey,
+    );
+    guestStore.setExternalTokenProvider(async () => admitted.token);
+    expect(await guestStore.getEntryMetadata(lobbyEntry.id)).toBeNull();
+    expect(await guestStore.hasEntries([lobbyEntry.id])).toEqual([]);
 
     // The guest writes and edits its own message; Karsten reads both.
     const mine = await chat.create("202612_g1", { form: "message", text: "hello from the guest" });

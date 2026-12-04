@@ -51,6 +51,8 @@ interface DocState {
   createdBy: string;
   deleted: boolean;
   applied: Set<string>;
+  /** A doc_create or snapshot was applied: the document is complete enough to show. */
+  hasBase: boolean;
 }
 
 const atomic = (value: string) => new ((Automerge as unknown as { ImmutableString: new (v: string) => unknown }).ImmutableString)(value);
@@ -85,6 +87,8 @@ export class GuestChat {
   /** Generations of the group's key series this guest holds, by epoch. */
   private readonly generations = new Map<number, Uint8Array>();
   private readonly aesKeys = new Map<number, CryptoKey>();
+  /** Entries no generation the guest holds opens; tried again when a new one arrives. */
+  private readonly unreadable = new Map<string, StoreEntry>();
 
   constructor(
     private readonly options: {
@@ -128,20 +132,26 @@ export class GuestChat {
 
   /** Fetch what is new and return every document the guest can read, oldest first. */
   async refresh(): Promise<GuestChatDocument[]> {
-    const metas = await this.docsStore.findNewEntries([...this.known]);
-    if (metas.length > 0) {
-      const entries = await this.docsStore.getEntries(metas.map((meta) => meta.id));
-      // Keys first: the group document's recipient blocks.
-      for (const entry of entries) {
-        if (entry.docId === this.options.groupDocId && entry.recipients) await this.ingestKeys(entry.recipients);
-      }
-      const ordered = [...entries].sort((a, b) => (a.receivedAt ?? a.createdAt) - (b.receivedAt ?? b.createdAt));
-      for (const entry of ordered) {
-        if (await this.apply(entry)) this.known.add(entry.id);
+    const metas = await this.docsStore.findNewEntries([...this.known, ...this.unreadable.keys()]);
+    const generationsBefore = this.generations.size;
+    const entries = metas.length > 0 ? await this.docsStore.getEntries(metas.map((meta) => meta.id)) : [];
+    // Keys first: the group document's recipient blocks.
+    for (const entry of entries) {
+      if (entry.docId === this.options.groupDocId && entry.recipients) await this.ingestKeys(entry.recipients);
+    }
+    // A new generation may open what could not be read before.
+    const retry = this.generations.size > generationsBefore ? [...this.unreadable.values()] : [];
+    const ordered = [...retry, ...entries].sort((a, b) => (a.receivedAt ?? a.createdAt) - (b.receivedAt ?? b.createdAt));
+    for (const entry of ordered) {
+      if (await this.apply(entry)) {
+        this.known.add(entry.id);
+        this.unreadable.delete(entry.id);
+      } else {
+        this.unreadable.set(entry.id, entry);
       }
     }
     return [...this.docs.entries()]
-      .filter(([docId]) => docId !== this.options.groupDocId)
+      .filter(([docId, state]) => docId !== this.options.groupDocId && state.hasBase)
       .map(([docId, state]) => ({
         docId,
         data: plain(state.doc) as Record<string, unknown>,
@@ -203,6 +213,7 @@ export class GuestChat {
         createdBy: entry.createdByPublicKey,
         deleted: false,
         applied: new Set(),
+        hasBase: false,
       } satisfies DocState);
     if (state.applied.has(entry.id)) return true;
     if (entry.entryType === "doc_delete") {
@@ -223,6 +234,7 @@ export class GuestChat {
         state.createdAt = entry.receivedAt ?? entry.createdAt;
         state.createdBy = entry.createdByPublicKey;
       }
+      if (entry.entryType !== "doc_change") state.hasBase = true;
     } else {
       return true;
     }
@@ -295,6 +307,7 @@ export class GuestChat {
       createdBy: this.options.keys.signingPublicKey,
       deleted: false,
       applied: new Set(),
+      hasBase: true,
     };
     const entry = await this.entryFor(docId, state, change, "doc_create");
     await this.push(entry);

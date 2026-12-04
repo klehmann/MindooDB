@@ -162,7 +162,7 @@ export function guestAdmissionRecordProblem(record: GuestAdmissionRecord): strin
   if (record.readFrom !== undefined && !Number.isFinite(record.readFrom)) return "readFrom must be a time";
   if (record.rights.includes("chatRead")) {
     const chat = record.chat;
-    if (!chat || !/^[a-z][a-z0-9_]{0,63}$/.test(chat.groupDocId)) return "chat rights need the chat's group document";
+    if (!chat || !/^[a-z0-9][a-z0-9_]{0,63}$/.test(chat.groupDocId)) return "chat rights need the chat's group document";
     if (!chat.readPrefixes.length || chat.readPrefixes.some((prefix) => !DOC_PREFIX_REGEX.test(prefix))) {
       return "chat rights need the prefixes of the documents to read";
     }
@@ -237,7 +237,7 @@ export function parseGuestAdmissionRevocation(
  */
 export function isGuestChatEntryShape(
   admission: Pick<GuestAdmissionInfo, "record" | "createdAtTrusted">,
-  entry: { entryType: string; docId: string; decryptionKeyId?: string; receivedAt?: number },
+  entry: { entryType: string; docId: string; decryptionKeyId?: string; receivedAt?: number; recipients?: unknown },
   dbId: string,
 ): boolean {
   const { record } = admission;
@@ -247,9 +247,13 @@ export function isGuestChatEntryShape(
   const kinds = record.rights.includes("attachments") ? ["doc_create", "doc_change", "attachment_chunk"] : ["doc_create", "doc_change"];
   if (!kinds.includes(entry.entryType)) return false;
   if (entry.decryptionKeyId !== `$sealed:${chat.groupDocId}`) return false;
-  if (entry.receivedAt !== undefined && (entry.receivedAt < admission.createdAtTrusted - 5 * 60_000 || entry.receivedAt > record.expiresAt)) {
-    return false;
-  }
+  // No key material from a guest: a recipient block on its entry would be read
+  // as the group's key series (the group document alone carries those).
+  if (entry.recipients !== undefined && entry.recipients !== null) return false;
+  // Only what a trusted server witnessed while the admission lasted.
+  if (entry.receivedAt === undefined) return false;
+  const end = Math.min(record.expiresAt, admission.createdAtTrusted + guestAdmissionMaxLifetime(record.rights));
+  if (entry.receivedAt < admission.createdAtTrusted - 5 * 60_000 || entry.receivedAt > end) return false;
   return true;
 }
 
