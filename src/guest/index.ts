@@ -36,6 +36,7 @@ export {
   GUEST_LINK_VERSION,
   type GuestLink,
   type GuestLinkDeposit,
+  type GuestLinkMeet,
 } from "./guestLink";
 export {
   createGuestCallKeys,
@@ -46,7 +47,9 @@ export {
   signInAdmittedGuest,
   GuestCallSignInError,
   GuestLiveChannel,
+  requestGuestCallToken,
   type GuestCallKeys,
+  type GuestCallToken,
   type SealedForKey,
 } from "./guestCall";
 export { LOBBY_CHANNEL, GUEST_CALL_CHANNEL_REGEX, isLiveSubChannel } from "../core/guestAdmissions";

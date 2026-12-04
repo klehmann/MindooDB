@@ -294,3 +294,56 @@ export class GuestLiveChannel {
     return ok ? { signingKey: envelope.k, payload, sentAt: envelope.at } : null;
   }
 }
+
+/** What the media gateway answers: where and with what to join the call's room. */
+export interface GuestCallToken {
+  url: string;
+  token: string;
+  room: string;
+  identity: string;
+  expiresAt: number;
+}
+
+/**
+ * Ask the tenant's media gateway for a LiveKit token, as an admitted guest:
+ * a challenge, signed with the guest's own key over tenant, database and
+ * call (mindoo-media-gateway `/guest/*`).
+ */
+export async function requestGuestCallToken(options: {
+  gatewayUrl: string;
+  tenantId: string;
+  dbId: string;
+  callId: string;
+  keys: GuestCallKeys;
+  cryptoAdapter: CryptoAdapter;
+  fetchImpl?: typeof fetch;
+}): Promise<GuestCallToken> {
+  const doFetch = options.fetchImpl ?? fetch;
+  const base = options.gatewayUrl.replace(/\/+$/, "");
+  const post = async (path: string, body: unknown) => {
+    const response = await doFetch(`${base}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!response.ok) throw new GuestCallSignInError(String(data.detail ?? `media gateway refused (${response.status})`));
+    return data;
+  };
+  const { challenge } = (await post("/guest/challenge", {
+    tenantId: options.tenantId,
+    signingPublicKey: options.keys.signingPublicKey,
+  })) as { challenge?: string };
+  if (typeof challenge !== "string") throw new GuestCallSignInError("media gateway: no challenge");
+  const text = `mindoo-media-gateway/guest-call-token/v1\n${challenge}\n${options.tenantId}\n${options.dbId}\n${options.callId}`;
+  const signature = await signAsGuest(options.cryptoAdapter, options.keys, new TextEncoder().encode(text));
+  const answer = await post("/guest/call/token", {
+    tenantId: options.tenantId,
+    databaseId: options.dbId,
+    callId: options.callId,
+    signingPublicKey: options.keys.signingPublicKey,
+    challenge,
+    signature: toBase64(signature),
+  });
+  return answer as unknown as GuestCallToken;
+}
