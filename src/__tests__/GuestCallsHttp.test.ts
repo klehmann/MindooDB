@@ -64,6 +64,7 @@ describe("guests in calls on a real server (HTTP)", () => {
   jest.setTimeout(240000);
   const crypto = new NodeCryptoAdapter();
   let httpServer: Server;
+  let mindooServer: MindooDBServer;
   let baseUrl: string;
   let dataDir: string;
   let systemAdmin: PrivateUserId;
@@ -81,7 +82,8 @@ describe("guests in calls on a real server (HTTP)", () => {
         "ALL:/system/*": [{ username: systemAdmin.username, publicsignkey: systemAdmin.userSigningKeyPair.publicKey as string }],
       },
     };
-    ({ httpServer, baseUrl } = await startServer(new MindooDBServer(dataDir, SERVER_PASSWORD, undefined, config)));
+    mindooServer = new MindooDBServer(dataDir, SERVER_PASSWORD, undefined, config);
+    ({ httpServer, baseUrl } = await startServer(mindooServer));
   }, 60000);
 
   afterEach(async () => {
@@ -358,6 +360,8 @@ describe("guests in calls on a real server (HTTP)", () => {
     lobby.onMessage((m) => atLobby.push(m));
     call.onMessage((m) => atCall.push(m));
     await until(() => lobby.state === "connected" && call.state === "connected");
+    // Both sub-channels of one store share one event stream (browsers allow six connections per server).
+    expect((mindooServer as unknown as { syncEventBus: { listenerCount: number } }).syncEventBus.listenerCount).toBe(1);
 
     const keys = await createGuestCallKeys(crypto);
     const knock = await GuestTicketSession.signIn({ serverUrl: baseUrl, tenantId: t.tenantId, privateKeyPkcs8: ticket.privateKeyPkcs8!, pin: "", cryptoAdapter: crypto });

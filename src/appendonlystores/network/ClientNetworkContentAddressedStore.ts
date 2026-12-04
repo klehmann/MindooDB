@@ -93,6 +93,13 @@ function canShareCapabilities(transport: NetworkTransport): boolean {
  * 2. **Sync-based**: Use a local store (e.g., InMemoryContentAddressedStore) with MindooDB,
  *    then sync with a ClientNetworkContentAddressedStore via pullChangesFrom/pushChangesTo.
  */
+/** One `subscribeToLive` caller; `channels: null` = the main channel only. */
+interface LiveSubscriber {
+  onMessage: (event: StoreLiveEvent) => void;
+  channels: Set<string> | null;
+  onState?: (state: "connecting" | "connected" | "unavailable") => void;
+}
+
 export class ClientNetworkContentAddressedStore implements ContentAddressedStore {
   private dbId: string;
   private readonly storeKind: StoreKind;
@@ -680,27 +687,82 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
       channels?: string[];
     },
   ): () => void {
+    // All live subscribers of this store share ONE event stream (the main
+    // channel plus the union of their sub-channels). Browsers allow only six
+    // HTTP/1.1 connections per server; a stream per subscriber used them up and
+    // left every other request of the app waiting.
+    const subscriber: LiveSubscriber = {
+      onMessage,
+      channels: options?.channels?.length ? new Set(options.channels) : null,
+      ...(options?.onState ? { onState: options.onState } : {}),
+    };
+    this.liveSubscribers.add(subscriber);
+    this.reportLiveState(subscriber, this.liveState);
+    this.syncLiveStream();
+    return () => {
+      if (this.liveSubscribers.delete(subscriber)) this.syncLiveStream();
+    };
+  }
+
+  private readonly liveSubscribers = new Set<LiveSubscriber>();
+  private liveStream: { key: string; controller: AbortController } | null = null;
+  private liveState: "connecting" | "connected" | "unavailable" = "connecting";
+
+  private reportLiveState(subscriber: LiveSubscriber, state: "connecting" | "connected" | "unavailable") {
+    try {
+      subscriber.onState?.(state);
+    } catch (error) {
+      this.logger.warn("Live subscription onState callback failed", error);
+    }
+  }
+
+  private setLiveState(state: "connecting" | "connected" | "unavailable") {
+    if (this.liveState === state) return;
+    this.liveState = state;
+    for (const subscriber of [...this.liveSubscribers]) this.reportLiveState(subscriber, state);
+  }
+
+  /** (Re)open the shared live stream for the current subscribers, or close it when none are left. */
+  private syncLiveStream() {
+    const channels = [...new Set([...this.liveSubscribers].flatMap((subscriber) => [...(subscriber.channels ?? [])]))].sort();
+    const key = this.liveSubscribers.size > 0 ? JSON.stringify(channels) : "";
+    if (this.liveStream?.key === key) return;
+    this.liveStream?.controller.abort();
+    this.liveStream = null;
+    if (!key) {
+      this.liveState = "connecting";
+      return;
+    }
     const controller = new AbortController();
-    const report = (state: "connecting" | "connected" | "unavailable") => {
-      try {
-        options?.onState?.(state);
-      } catch (error) {
-        this.logger.warn("Live subscription onState callback failed", error);
+    this.liveStream = { key, controller };
+    const dispatch = (event: StoreLiveEvent) => {
+      for (const subscriber of [...this.liveSubscribers]) {
+        const wanted = event.channel === undefined ? subscriber.channels === null : !!subscriber.channels?.has(event.channel);
+        if (!wanted) continue;
+        try {
+          subscriber.onMessage(event);
+        } catch (error) {
+          this.logger.warn("Live subscription handler failed", error);
+        }
       }
     };
-    report("connecting");
     void this.runChangeSubscriptionLoop(
       () => undefined,
       controller.signal,
-      () => report("connected"),
+      () => {
+        if (!controller.signal.aborted) this.setLiveState("connected");
+      },
       {
-        onLive: onMessage,
-        onDown: () => report("connecting"),
-        onUnavailable: () => report("unavailable"),
-        ...(options?.channels?.length ? { channels: options.channels } : {}),
+        onLive: dispatch,
+        onDown: () => {
+          if (!controller.signal.aborted) this.setLiveState("connecting");
+        },
+        onUnavailable: () => {
+          if (!controller.signal.aborted) this.setLiveState("unavailable");
+        },
+        ...(channels.length ? { channels } : {}),
       },
     );
-    return () => controller.abort();
   }
 
   /**
