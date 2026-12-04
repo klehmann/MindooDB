@@ -7,6 +7,7 @@ import { Automerge } from "./automerge-adapter";
 import { applyChangesInSlices } from "./applyChangesInSlices";
 import type { MaterializeEntry, MaterializeResult, MaterializeTask } from "./materialize/materializeCore";
 import type { ResolvedSummaryConfig } from "./indexing/summary/types";
+import type { ResolvedFulltextConfig } from "./indexing/fulltext/types";
 import {
   assertDocumentLoadWithinBudget,
   getDocumentLoadBudget,
@@ -380,7 +381,9 @@ const MATERIALIZATION_PREFETCH_MAX_IDS = 5_000;
  */
 /** A bulk pass (summary build) whose windows may be materialized in workers. */
 interface BulkExtraction {
-  summary: ResolvedSummaryConfig;
+  /** What the pass extracts: summary fields or full-text fields (one consumer per pass). */
+  summary?: ResolvedSummaryConfig;
+  fulltext?: { config: ResolvedFulltextConfig; extractors: boolean };
   /** Prepared summary entries per document, taken by the iteration. */
   results: Map<string, { changeSeq: number; value: unknown }>;
   /** Documents of windows still in the pool: the iteration waits for these. */
@@ -15388,7 +15391,7 @@ export class BaseMindooDB implements MindooDB {
    */
   private async buildMaterializeTask(
     docId: string,
-    summary: ResolvedSummaryConfig,
+    bulk: BulkExtraction,
     trustedAuthors: Map<string, boolean>,
   ): Promise<{ task: MaterializeTask; entries: StoreEntry[]; snapshot: StoreEntry | null } | null> {
     if (this.docCache.has(docId) || this.l2Prefetched.get(docId)) return null;
@@ -15444,7 +15447,8 @@ export class BaseMindooDB implements MindooDB {
         ...(snapshotInput ? { snapshot: snapshotInput } : {}),
         entries: entryInputs,
         keys,
-        summary,
+        ...(bulk.summary ? { summary: bulk.summary } : {}),
+        ...(bulk.fulltext ? { fulltext: bulk.fulltext } : {}),
         loadBudget: getDocumentLoadBudget(),
       },
       entries,
@@ -15473,7 +15477,7 @@ export class BaseMindooDB implements MindooDB {
         rest.push(docId);
         continue;
       }
-      const prepared = await this.buildMaterializeTask(docId, bulk.summary, trustedAuthors).catch(() => null);
+      const prepared = await this.buildMaterializeTask(docId, bulk, trustedAuthors).catch(() => null);
       if (prepared) built.push({ docId, ...prepared });
       else rest.push(docId);
     }
@@ -15499,7 +15503,7 @@ export class BaseMindooDB implements MindooDB {
   ): void {
     results.forEach((result, index) => {
       const item = built[index];
-      if (!result || !result.ok) {
+      if (!result || !result.ok || result.fulltextNeedsDocument) {
         return;
       }
       for (const id of result.invalidEntryIds) {
@@ -15515,6 +15519,13 @@ export class BaseMindooDB implements MindooDB {
       const allMeta = [...(item.snapshot ? [item.snapshot] : []), ...item.entries];
       const createEntry = allMeta.find((entry) => entry.entryType === "doc_create");
       const changeSeq = changeSeqs.get(item.docId) ?? 0;
+      if (bulk.fulltext) {
+        bulk.results.set(item.docId, {
+          changeSeq,
+          value: { fields: result.fulltextFields ?? {}, attachmentText: result.attachmentText ?? null },
+        });
+        return;
+      }
       bulk.results.set(item.docId, {
         changeSeq,
         value: {
@@ -16176,8 +16187,15 @@ export class BaseMindooDB implements MindooDB {
     const preparedDocument = options?.preparedDocument;
     const pool = this.tenant.getMaterializationPool();
     const bulk: BulkExtraction | undefined =
-      pool && options?.bulkSummary && this.bulkMaterializationAllowed()
-        ? { summary: options.bulkSummary as ResolvedSummaryConfig, results: new Map(), pending: new Map() }
+      pool && (options?.bulkSummary || options?.bulkFulltext) && this.bulkMaterializationAllowed()
+        ? {
+            ...(options.bulkSummary ? { summary: options.bulkSummary as ResolvedSummaryConfig } : {}),
+            ...(!options.bulkSummary && options.bulkFulltext
+              ? { fulltext: options.bulkFulltext as BulkExtraction["fulltext"] }
+              : {}),
+            results: new Map(),
+            pending: new Map(),
+          }
         : undefined;
     this.logger.debug(
       `Starting iteration from cursor ${JSON.stringify(actualCursor)}`,

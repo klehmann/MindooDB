@@ -19,6 +19,8 @@ import { computeContentHash } from "../utils/idGeneration";
 import { snapshotHeadsMatch } from "../accesscontrol/materializationGuard";
 import { extractSummaryFields } from "../indexing/summary/extractSummaryFields";
 import type { ResolvedSummaryConfig } from "../indexing/summary/types";
+import { extractFulltextFields } from "../indexing/fulltext/extractFulltextText";
+import type { ResolvedFulltextConfig } from "../indexing/fulltext/types";
 import type { StoreEntryMetadata } from "../types";
 import { automergeDocToJs } from "./automergeToJs";
 
@@ -41,6 +43,12 @@ export interface MaterializeTask {
   keys: Record<string, Uint8Array[]>;
   /** Extract the summary fields with this configuration. */
   summary?: ResolvedSummaryConfig;
+  /**
+   * Extract the full-text fields with this configuration (see
+   * DocumentFullTextIndex.applyDocument). With `extractors`, attachments that
+   * an extractor would read make the result `fulltextNeedsDocument`.
+   */
+  fulltext?: { config: ResolvedFulltextConfig; extractors: boolean };
   /** The process's document load budget (setDocumentLoadBudget), in bytes. */
   loadBudget?: number | null;
 }
@@ -56,6 +64,11 @@ export type MaterializeResult =
       /** `_lastModified` of the payload, if set. */
       payloadLastModified?: number;
       summaryFields?: Record<string, unknown>;
+      /** Full-text fields, the attachment text under `attachmentText`. */
+      fulltextFields?: Record<string, string>;
+      attachmentText?: string | null;
+      /** An attachment needs an extractor: index this document in the main thread. */
+      fulltextNeedsDocument?: boolean;
     }
   | { docId: string; ok: false; reason: string };
 
@@ -132,6 +145,47 @@ async function decryptEntry(
   return null;
 }
 
+/** Attachments above this size are not extracted (DocumentFullTextIndex). */
+const MAX_ATTACHMENT_EXTRACT_BYTES = 16 * 1024 * 1024;
+
+/**
+ * DocumentFullTextIndex.applyDocument without the index: the fields, and the
+ * persisted attachment text (`extractedText`), read from the raw document
+ * like `MindooDoc.getAttachments()`.
+ */
+function fulltextOf(
+  doc: unknown,
+  data: Record<string, unknown>,
+  options: { config: ResolvedFulltextConfig; extractors: boolean },
+): { fulltextFields: Record<string, string>; attachmentText: string | null; fulltextNeedsDocument?: boolean } {
+  const fulltextFields = extractFulltextFields(data, options.config);
+  const attachments = ((doc as { _attachments?: unknown })._attachments ?? []) as Array<{
+    extractedText?: unknown;
+    extractionStatus?: unknown;
+    size?: number;
+  }>;
+  const parts: string[] = [];
+  let budget = options.config.maxFieldBytes;
+  for (const attachment of attachments) {
+    if (budget <= 0) break;
+    if (typeof attachment.extractedText === "string") {
+      const persisted = attachment.extractedText;
+      if (persisted.trim().length > 0) {
+        const clipped = persisted.length > budget ? persisted.slice(0, budget) : persisted;
+        parts.push(clipped);
+        budget -= clipped.length;
+      }
+      continue;
+    }
+    if (attachment.extractionStatus !== undefined) continue;
+    if (options.extractors && (attachment.size ?? 0) <= MAX_ATTACHMENT_EXTRACT_BYTES) {
+      // An extractor may read it: only the main thread can.
+      return { fulltextFields, attachmentText: null, fulltextNeedsDocument: true };
+    }
+  }
+  return { fulltextFields, attachmentText: parts.length > 0 ? parts.join(" ") : null };
+}
+
 export async function materializeDocument(task: MaterializeTask, deps: MaterializeDeps): Promise<MaterializeResult> {
   const { docId } = task;
   const fail = (reason: string): MaterializeResult => ({ docId, ok: false, reason });
@@ -172,7 +226,8 @@ export async function materializeDocument(task: MaterializeTask, deps: Materiali
 
     // As BaseMindooDB: `_lastModified` from the Automerge document itself.
     const lastModified = (doc as { _lastModified?: unknown })._lastModified;
-    const data = task.summary ? automergeDocToJs(doc) : {};
+    const data = task.summary || task.fulltext ? automergeDocToJs(doc) : {};
+    const fulltext = task.fulltext ? fulltextOf(doc, data, task.fulltext) : null;
     return {
       docId,
       ok: true,
@@ -180,6 +235,7 @@ export async function materializeDocument(task: MaterializeTask, deps: Materiali
       invalidEntryIds,
       ...(typeof lastModified === "number" ? { payloadLastModified: lastModified } : {}),
       ...(task.summary ? { summaryFields: extractSummaryFields(data, task.summary) } : {}),
+      ...(fulltext ?? {}),
     };
   } catch (error) {
     return fail(error instanceof Error ? `${error.name}: ${error.message}` : String(error));

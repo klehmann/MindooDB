@@ -174,6 +174,39 @@ describe("materialization pool", () => {
     expect(loads).toBeGreaterThan(50);
   }, 60000);
 
+  it("builds the same full-text index in worker threads", async () => {
+    const run = async (pool: MaterializationPool | null, name: string) => {
+      const ctx = await createWitnessingTenant(`test-tenant-${name}`);
+      const db = await ctx.tenant.openDB(name, { autoIndexing: false } as never);
+      await seed(db, 60);
+      const [withAttachment] = await db.createDocuments([{ initialValues: { subject: "attachment holder" } }]);
+      await db.changeDoc(await db.getDocument(withAttachment.getId()), async (d: MindooDoc) => {
+        const ref = await d.addAttachment(new TextEncoder().encode("pdf bytes"), "scan.pdf", "application/pdf");
+        d.setAttachmentExtractedText(ref.attachmentId, { text: "zebra invoice from the scanner" });
+      });
+      const index = db.getFullTextIndex!({ enabled: true });
+      clearDocumentCache(db);
+      ctx.tenant.setMaterializationPool!(pool);
+      const loads = await countLoads(db, () => index.update());
+      ctx.tenant.setMaterializationPool!(null);
+      const hits = async (q: string) => (await index.searchHits(q, { limit: 1000 })).map((h) => h.docId).sort();
+      return { loads, subject: await hits("Subject"), owner: await hits("owner"), zebra: await hits("zebra"), body: await hits("xxxxxxxxxxxxxxxxxxxx") };
+    };
+    const plain = await run(null, "fts-none");
+    const pooled = await run(new InlineMaterializationPool(globalThis.crypto.subtle), "fts-inline");
+    expect(plain.loads).toBeGreaterThan(50);
+    expect(pooled.loads).toBeLessThan(10);
+    expect(pooled.subject.length).toBeGreaterThan(50);
+    expect(pooled.zebra).toHaveLength(1);
+    // Same documents per term (ids differ between the two databases: compare counts).
+    expect([pooled.subject.length, pooled.owner.length, pooled.zebra.length, pooled.body.length]).toEqual([
+      plain.subject.length,
+      plain.owner.length,
+      plain.zebra.length,
+      plain.body.length,
+    ]);
+  }, 60000);
+
   it("splits tasks into slices of similar size", () => {
     const task = (docId: string, size: number) => ({
       docId,
