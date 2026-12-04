@@ -34,6 +34,7 @@ enterprise-ready infrastructure.
 | Read access by key possession | ✅ | ✅ |
 | **Built-in database invariants** — `directory` (admin-only writes), `userdirectory` (owner-only key documents), **personal databases** such as MindooMail's `mmail_<grantDocId>` (owner-only sync, deposit by designated gateways) | ✅ (§6.11) | ✅ |
 | **Guest tickets** — members let people outside the tenant deposit into their mailbox or read one document, with PIN, lock, expiry and quotas | ✅ (§6.14) | ✅ |
+| **Guests in calls** — members let people outside the tenant knock on a call and admit the guest's own key, without any tenant key | ✅ (§6.15) | ✅ |
 | **Further administrators** — the root admin delegates administration to more keys and switches them off as of a date, judged in witness time | ✅ (§6.13) | ✅ |
 | **Write governance** — who may create / change / delete / snapshot, scoped to database *and* content | — | ✅ (§2–§12) |
 | **Read governance** — who may *see* which data, by encryption-key possession (admin-blind key distribution + revoke/rotate) | — | ✅ (§13) |
@@ -2021,6 +2022,61 @@ pages on a domain of its own.
   and `bytes` stay 0; and a lock reaches the database object only with the
   next sign-in (a session that was already signed in runs until its token
   expires, at most an hour).
+
+### 6.15 Guests in calls (knock tickets, `pgst_`, `pgrv_`, built in)
+
+People outside the tenant join a call through a link, without an account and
+without any tenant key. Two keys keep the link from being enough:
+
+1. **The knock ticket** is a guest ticket (§6.14) with `mode: "knock"` for the
+   database of the call's room. Its private key travels in the link. It only
+   lets the guest knock: send a waiting-room message on the database's live
+   channel (sub-channel `lobby`) and receive the answers addressed to it. It
+   opens no documents. The PIN is optional (`pin` may be absent): a member
+   letting the guest in is the second factor. `validFrom` keeps it closed
+   before a meeting; `maxUses` counts sign-ins (default 50); `maxCallMs`
+   carries the inviter's call limit for the guest's page.
+2. **The guest's own key.** The guest's browser makes an Ed25519 and an
+   RSA-OAEP key pair (`createGuestCallKeys` in `mindoodb/guest`) and sends the
+   public halves with its knock. A member who lets the guest in writes an
+   **admission** `pgst_<admissionId>` into `userdirectory` (`$publicinfos`)
+   naming exactly these keys (`createGuestAdmission`). The guest then signs in
+   with its own key (`signInAdmittedGuest`); whoever only has the link and the
+   PIN gets nothing but another knock.
+
+| Field of `pgst_` | Meaning |
+|---|---|
+| `ticketId`, `dbId` | the knock ticket and its database |
+| `guestSigningKey`, `guestEncryptionKey` | the guest's public keys (SPKI PEM) |
+| `rights` | `call` (the call's sub-channels `call:<id>`); `chatRead`, `chatWrite`, `attachments` are reserved |
+| `readFrom` | for the chat rights: entries witnessed before stay out of reach |
+| `expiresAt` | at most 24 hours after the admission |
+
+No name is stored: the name the guest typed stays inside the room, encrypted
+with the room's key.
+
+**Who may.** A knock ticket counts while its issuer is a member who can read
+the database (`doc_read`), the same for an admission and its writer. Any
+member who can read the database may end an admission with a revocation
+`pgrv_<admissionId>_<random>`: letting someone in needs the rule, putting
+them out does not. The tenant default policy switches this off with
+`guestMeetings: "off"` (default `"members"`), independent of `guestTickets`.
+
+**What the server lets a guest do.** Both kinds of guest token open no
+documents (every store operation is refused). On the live channel:
+
+| Token | Listen | Publish |
+|---|---|---|
+| knock ticket | messages addressed to its stream (`to`) in its database | `lobby` of its database, to all listeners, never `to` someone |
+| admitted guest (`guestAdmissionId`) | `call:<id>` of its database, and messages addressed to it | `call:<id>` of its database |
+| member | main channel (`?live=`), `lobby` and `call:<id>` (`?livech=<db>|<channel>`) after the read gate | any of them, optionally `to` one stream |
+
+A guest's event stream carries live messages only, no change hints. Each
+message names the publisher's stream id (`from`) so members can answer a guest
+with `to`. Payloads stay opaque: knocks are sealed to a key of the room
+(`sealForPublicKey`), answers to the guest's RSA key; the server sees who
+knocked where and when. A revocation ends the guest's token at its next use;
+rotating the call's media key so the guest cannot follow is the clients' part.
 
 ## 7. Evaluation algorithm
 

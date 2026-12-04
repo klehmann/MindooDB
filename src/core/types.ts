@@ -4471,10 +4471,15 @@ export interface MindooTenantDirectory {
     dbId: string;
     docId?: string;
     displayName: string;
-    pin: string;
+    /** Required for deposit and read tickets; optional for knock tickets. */
+    pin?: string;
     pinKind?: import("./guestTickets").GuestTicketPinKind;
     pinHint?: string;
     expiresAt: number;
+    /** Knock: not usable before this time. */
+    validFrom?: number;
+    /** Knock: the inviter's longest call. */
+    maxCallMs?: number;
     maxDocs?: number;
     maxUses?: number;
     maxBytes?: number;
@@ -4508,6 +4513,33 @@ export interface MindooTenantDirectory {
    * ("via secured link, PIN confirmed", display name, ticket id).
    */
   getGuestTicketForSigningKey?(signingKey: string): Promise<import("./guestTickets").GuestTicketInfo | null>;
+  /** Let a guest who knocked with a knock ticket into a call (§6.15). Push `userdirectory` afterwards. */
+  createGuestAdmission?(input: {
+    ticketId: string;
+    guestSigningKey: string;
+    guestEncryptionKey: string;
+    rights?: import("./guestAdmissions").GuestAdmissionRight[];
+    readFrom?: number;
+    expiresAt?: number;
+  }): Promise<{ admissionId: string; docId: string; record: import("./guestAdmissions").GuestAdmissionRecord }>;
+  /** Put an admitted guest out (any member who can read the call's database). Push `userdirectory` afterwards. */
+  revokeGuestAdmission?(admissionId: string): Promise<void>;
+  /** Admissions for a call's database (also ended ones). */
+  listGuestAdmissions?(dbId: string): Promise<import("./guestAdmissions").GuestAdmissionInfo[]>;
+  /** An admission by id, or null. */
+  getGuestAdmission?(admissionId: string): Promise<import("./guestAdmissions").GuestAdmissionInfo | null>;
+  /** Whether a guest key may be in a call now (the server's and the media gateway's check). */
+  evaluateGuestAdmission?(
+    signingKey: string,
+    now?: number,
+  ): Promise<
+    | {
+        ok: true;
+        admission: import("./guestAdmissions").GuestAdmissionInfo;
+        access: import("./guestAdmissions").GuestAdmissionAccess;
+      }
+    | { ok: false; reason: string; admission?: import("./guestAdmissions").GuestAdmissionInfo }
+  >;
   /** Whether an entry of `dbId` is a delivery a guest ticket wrote. */
   isGuestTicketEntry?(
     entry: { createdByPublicKey: string; entryType: string; docId: string; decryptionKeyId?: string },

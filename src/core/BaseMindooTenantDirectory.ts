@@ -47,6 +47,24 @@ import {
   type GuestTicketPinKind,
   type GuestTicketRecord,
 } from "./guestTickets";
+import {
+  DEFAULT_KNOCK_TICKET_MAX_USES,
+} from "./guestTickets";
+import {
+  GUEST_ADMISSION_DOC_ID_PREFIX,
+  GUEST_ADMISSION_FORM,
+  GUEST_ADMISSION_ID_REGEX,
+  GUEST_ADMISSION_REVOCATION_DOC_ID_PREFIX,
+  GUEST_ADMISSION_REVOCATION_FORM,
+  MAX_GUEST_ADMISSION_LIFETIME_MS,
+  guestAdmissionRecordProblem,
+  parseGuestAdmission,
+  parseGuestAdmissionRevocation,
+  type GuestAdmissionAccess,
+  type GuestAdmissionInfo,
+  type GuestAdmissionRecord,
+  type GuestAdmissionRight,
+} from "./guestAdmissions";
 import type { Argon2idParams } from "./crypto/argon2id";
 import { Automerge } from "./automerge-adapter";
 import type { StoreEntryMetadata } from "./types";
@@ -284,6 +302,14 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     byId: Map<string, GuestTicketInfo>;
   } | null = null;
   private buildingGuestTicketIndex: Promise<{ byKey: Map<string, GuestTicketInfo>; byId: Map<string, GuestTicketInfo> }> | null = null;
+  // Guest admissions (`pgst_`) and their revocations (`pgrv_`), §6.15.
+  private guestAdmissionIndex: {
+    stamp: string | null;
+    at: number;
+    byKey: Map<string, GuestAdmissionInfo>;
+    byId: Map<string, GuestAdmissionInfo>;
+  } | null = null;
+  private buildingGuestAdmissionIndex: Promise<{ byKey: Map<string, GuestAdmissionInfo>; byId: Map<string, GuestAdmissionInfo> }> | null = null;
   // Remote-wipe directive index (docs/accesscontrol.md §6.5): signing public key
   // targeted for wipe -> id of the admin-signed grant document carrying the
   // directive. Self-contained key values survive key removal, so this stays
@@ -2325,7 +2351,10 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
           if (!record || createMeta.docId !== `${GUEST_TICKET_DOC_ID_PREFIX}${record.ticketId}`) continue;
           const head = await this.getDirectoryStateHead();
           if (guestTicketRecordProblem(record, head.defaultPolicy?.personalDatabasePrefixes ?? [])) continue;
-          const owner = await this.guestTicketOwner(record.dbId, createMeta.createdByPublicKey, createTrusted);
+          const owner =
+            record.mode === "knock"
+              ? await this.knockTicketIssuer(record.dbId, createMeta.createdByPublicKey, createTrusted)
+              : await this.guestTicketOwner(record.dbId, createMeta.createdByPublicKey, createTrusted);
           if (!owner) continue;
           const info: GuestTicketInfo = {
             ticketId: record.ticketId,
@@ -2406,7 +2435,33 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   async isGuestTicketOwner(ticketId: string, signingKey: string): Promise<boolean> {
     const info = await this.getGuestTicket(ticketId);
     if (!info) return false;
+    if (info.record.mode === "knock") {
+      // A knock ticket belongs to the call's database: everyone who can read it sees its state.
+      return !!(await this.knockTicketIssuer(info.record.dbId, signingKey, Number.MAX_SAFE_INTEGER));
+    }
     return !!(await this.guestTicketOwner(info.record.dbId, signingKey, Number.MAX_SAFE_INTEGER));
+  }
+
+  /**
+   * Whether `signingKey` is a current member's device that may read `dbId` at
+   * `trustedTime`: who may issue knock tickets and admissions for a call in
+   * that database (§6.15). Returned like {@link guestTicketOwner} so a ticket
+   * records where it belongs: here the database itself.
+   */
+  private async knockTicketIssuer(
+    dbId: string,
+    signingKey: string,
+    trustedTime: number,
+  ): Promise<{ prefix: string; grantDocId: string } | null> {
+    return (await this.memberCanReadDatabase(dbId, signingKey, trustedTime)) ? { prefix: "", grantDocId: dbId } : null;
+  }
+
+  /** A member (not an unknown or revoked key) whose read on `dbId` is allowed at `trustedTime`. */
+  private async memberCanReadDatabase(dbId: string, signingKey: string, trustedTime: number): Promise<boolean> {
+    const usernameHash = await this.resolveUsernameHashForSigningKey(signingKey, trustedTime);
+    if (!usernameHash) return false;
+    const decision = await this.evaluateAccessForSigningKey({ op: "doc_read", dbid: dbId, signingKey, trustedTime });
+    return decision.allowed;
   }
 
   /** The tickets the current user's person wrote, optionally only those for `dbId`. */
@@ -2419,9 +2474,12 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       const creatorHash = await this.resolveUsernameHashForSigningKey(info.creatorSigningKey, info.createdAtTrusted);
       const isMine = signingKeysEqual(info.creatorSigningKey, me.userSigningPublicKey) || (!!myHash && creatorHash === myHash);
       // Team tickets: every current member of the team sees them.
-      const teamMember = isTeamDatabasePrefix(info.owner.prefix)
-        ? !!(await this.guestTicketOwner(info.record.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))
-        : false;
+      const teamMember =
+        info.record.mode === "knock"
+          ? !!(await this.knockTicketIssuer(info.record.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))
+          : isTeamDatabasePrefix(info.owner.prefix)
+            ? !!(await this.guestTicketOwner(info.record.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))
+            : false;
       if (isMine || teamMember) result.push(info);
     }
     return result.sort((a, b) => b.createdAtTrusted - a.createdAtTrusted);
@@ -2448,6 +2506,26 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     if (now >= record.expiresAt) return { ok: false, reason: "the guest ticket expired", ticket };
     const head = await this.getDirectoryStateHead();
     const policy = head.defaultPolicy;
+    if (record.mode === "knock") {
+      if ((policy?.guestMeetings ?? "members") === "off") {
+        return { ok: false, reason: "guests in calls are switched off in this tenant", ticket };
+      }
+      if (record.validFrom !== undefined && now < record.validFrom) {
+        return { ok: false, reason: "the guest ticket is not valid yet", ticket };
+      }
+      if (!(await this.knockTicketIssuer(record.dbId, ticket.creatorSigningKey, Number.MAX_SAFE_INTEGER))) {
+        return { ok: false, reason: "the guest ticket's issuer can no longer read the database", ticket };
+      }
+      const maxLifetimeMs = policy?.guestTicketLimits?.maxLifetimeMs ?? DEFAULT_GUEST_TICKET_LIMITS.maxLifetimeMs;
+      if (record.expiresAt - ticket.createdAtTrusted > maxLifetimeMs) {
+        return { ok: false, reason: "the guest ticket's lifetime exceeds the tenant limit", ticket };
+      }
+      return {
+        ok: true,
+        ticket,
+        limits: { maxDocs: 0, maxUses: record.maxUses ?? DEFAULT_KNOCK_TICKET_MAX_USES, maxBytes: 0 },
+      };
+    }
     const mode = policy?.guestTickets ?? "off";
     if (mode === "off") return { ok: false, reason: "guest tickets are switched off in this tenant", ticket };
     if (!(await this.guestTicketOwner(record.dbId, ticket.creatorSigningKey, Number.MAX_SAFE_INTEGER))) {
@@ -2518,6 +2596,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     if (!evaluation.ok) return { mode: "none", reason: evaluation.reason };
     const { record } = evaluation.ticket;
     if (record.dbId !== input.dbid) return { mode: "none", reason: "a guest ticket opens one database only" };
+    if (record.mode === "knock") return { mode: "none", reason: "a knock ticket opens no documents" };
     if (record.mode === "deposit") {
       return {
         mode: "deposit",
@@ -2555,10 +2634,15 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     /** Read: the one document. */
     docId?: string;
     displayName: string;
-    pin: string;
+    /** Required for deposit and read tickets; optional for knock tickets. */
+    pin?: string;
     pinKind?: GuestTicketPinKind;
     pinHint?: string;
     expiresAt: number;
+    /** Knock: not usable before this time. */
+    validFrom?: number;
+    /** Knock: the inviter's longest call, for the guest's page. */
+    maxCallMs?: number;
     maxDocs?: number;
     maxUses?: number;
     maxBytes?: number;
@@ -2579,12 +2663,22 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     privateKeyPkcs8?: string;
   }> {
     const me = await this.tenant.getCurrentUserId();
-    if (!(await this.guestTicketOwner(input.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))) {
-      throw new Error(`createGuestTicket: "${input.dbId}" is not a database of the current user`);
-    }
     const head = await this.getDirectoryStateHead();
-    const mode = head.defaultPolicy?.guestTickets ?? "off";
-    if (mode === "off") throw new Error("createGuestTicket: guest tickets are switched off in this tenant");
+    if (input.mode === "knock") {
+      if (!(await this.knockTicketIssuer(input.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))) {
+        throw new Error(`createGuestTicket: the current user cannot read "${input.dbId}"`);
+      }
+      if ((head.defaultPolicy?.guestMeetings ?? "members") === "off") {
+        throw new Error("createGuestTicket: guests in calls are switched off in this tenant");
+      }
+    } else {
+      if (!(await this.guestTicketOwner(input.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))) {
+        throw new Error(`createGuestTicket: "${input.dbId}" is not a database of the current user`);
+      }
+      const mode = head.defaultPolicy?.guestTickets ?? "off";
+      if (mode === "off") throw new Error("createGuestTicket: guest tickets are switched off in this tenant");
+      if (!input.pin) throw new Error("createGuestTicket: the PIN is required");
+    }
     const limits = head.defaultPolicy?.guestTicketLimits ?? {};
     const maxLifetimeMs = limits.maxLifetimeMs ?? DEFAULT_GUEST_TICKET_LIMITS.maxLifetimeMs;
     if (input.expiresAt - Date.now() > maxLifetimeMs) {
@@ -2618,9 +2712,18 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       dbId: input.dbId,
       ...(input.mode === "deposit" ? { docIdPrefix: guestTicketDepositPrefix(ticketId), maxDocs: input.maxDocs ?? 1 } : {}),
       ...(input.mode === "read" ? { docId: input.docId, maxUses: input.maxUses ?? 1 } : {}),
+      ...(input.mode === "knock"
+        ? {
+            maxUses: input.maxUses ?? DEFAULT_KNOCK_TICKET_MAX_USES,
+            ...(input.validFrom !== undefined ? { validFrom: input.validFrom } : {}),
+            ...(input.maxCallMs !== undefined ? { maxCallMs: input.maxCallMs } : {}),
+          }
+        : {}),
       ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes } : {}),
       expiresAt: input.expiresAt,
-      pin: hashGuestTicketPin(input.pin, (n) => crypto.getRandomValues(new Uint8Array(n)), input.pinParams),
+      ...(input.pin
+        ? { pin: hashGuestTicketPin(input.pin, (n) => crypto.getRandomValues(new Uint8Array(n)), input.pinParams) }
+        : {}),
       ...(input.pinKind ? { pinKind: input.pinKind } : {}),
       ...(input.pinHint ? { pinHint: input.pinHint } : {}),
       displayName: input.displayName,
@@ -2684,6 +2787,250 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     await db.changeDoc(doc, (d) => {
       mutate(d.getData() as Record<string, unknown>);
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Guest admissions (docs/accesscontrol.md §6.15)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Read every `pgst_` admission and `pgrv_` revocation from `userdirectory`.
+   * Admissions are written once. One counts only if its writer was a member
+   * who could read the call's database at the time and the knock ticket it
+   * names is for that database. A revocation counts if its writer is a member
+   * who can read that database (anyone who may be in the call may put a guest
+   * out), or if the admission document was deleted.
+   */
+  private async loadGuestAdmissionIndex(): Promise<{ byKey: Map<string, GuestAdmissionInfo>; byId: Map<string, GuestAdmissionInfo> }> {
+    const empty = { byKey: new Map<string, GuestAdmissionInfo>(), byId: new Map<string, GuestAdmissionInfo>() };
+    if (this.buildingGuestAdmissionIndex) return this.guestAdmissionIndex ?? (await this.buildingGuestAdmissionIndex);
+    const baseTenant = this.tenant as BaseMindooTenant;
+    if (typeof baseTenant.getDocStoreForDb !== "function") return empty;
+    let store: ReturnType<BaseMindooTenant["getDocStoreForDb"]>;
+    try {
+      store = baseTenant.getDocStoreForDb(USER_DIRECTORY_DB_ID);
+    } catch {
+      return empty;
+    }
+    const storeHead = await store.getStoreHead?.().catch(() => undefined);
+    const stamp = storeHead ? `${storeHead.epoch}:${storeHead.maxReceiptOrder}` : null;
+    const cached = this.guestAdmissionIndex;
+    if (cached && stamp !== null && cached.stamp === stamp) return cached;
+    if (cached && stamp === null && Date.now() - cached.at < 2000) return cached;
+
+    const build = (async () => {
+      const byKey = new Map<string, GuestAdmissionInfo>();
+      const byId = new Map<string, GuestAdmissionInfo>();
+      const isAdmission = (m: StoreEntryMetadata): boolean => m.docId.startsWith(GUEST_ADMISSION_DOC_ID_PREFIX);
+      const isRevocation = (m: StoreEntryMetadata): boolean => m.docId.startsWith(GUEST_ADMISSION_REVOCATION_DOC_ID_PREFIX);
+      const allCreates = await store.findEntries("doc_create", null, null);
+      const creates = allCreates.filter(isAdmission);
+      if (creates.length === 0) return { byKey, byId };
+      const revocationCreates = allCreates.filter(isRevocation);
+      const deleted = new Set((await store.findEntries("doc_delete", null, null)).filter(isAdmission).map((m) => m.docId));
+      const now = Date.now();
+      const decrypt = async (ids: string[]) => {
+        const out = new Map<string, Record<string, unknown> | null>();
+        for (const entry of await store.getEntries(ids)) {
+          try {
+            out.set(entry.id, recordFromCreateChangeBytes(await baseTenant.decryptPayload(entry.encryptedData, entry.decryptionKeyId)));
+          } catch {
+            out.set(entry.id, null);
+          }
+        }
+        return out;
+      };
+      const admissionData = await decrypt(creates.map((m) => m.id));
+      for (const createMeta of creates) {
+        try {
+          const record = parseGuestAdmission(admissionData.get(createMeta.id));
+          if (!record || createMeta.docId !== `${GUEST_ADMISSION_DOC_ID_PREFIX}${record.admissionId}`) continue;
+          if (guestAdmissionRecordProblem(record)) continue;
+          const createTrusted = entryTrustedTime(createMeta, now);
+          if (!(await this.memberCanReadDatabase(record.dbId, createMeta.createdByPublicKey, createTrusted))) continue;
+          const ticket = await this.getGuestTicket(record.ticketId);
+          if (!ticket || ticket.record.mode !== "knock" || ticket.record.dbId !== record.dbId) continue;
+          const info: GuestAdmissionInfo = {
+            admissionId: record.admissionId,
+            docId: createMeta.docId,
+            record,
+            admittedBySigningKey: createMeta.createdByPublicKey,
+            createdAtTrusted: createTrusted,
+            revoked: deleted.has(createMeta.docId),
+          };
+          const key = normalizeGuestTicketKey(record.guestSigningKey);
+          // A guest key belongs to one admission; a later document claiming it counts for nothing.
+          if (byKey.has(key)) continue;
+          byKey.set(key, info);
+          byId.set(record.admissionId, info);
+        } catch {
+          // Not readable here or not an admission.
+        }
+      }
+      if (revocationCreates.length > 0) {
+        const revocationData = await decrypt(revocationCreates.map((m) => m.id));
+        for (const meta of revocationCreates) {
+          const revocation = parseGuestAdmissionRevocation(revocationData.get(meta.id));
+          const info = revocation ? byId.get(revocation.admissionId) : undefined;
+          if (!info || info.revoked) continue;
+          if (!meta.docId.startsWith(`${GUEST_ADMISSION_REVOCATION_DOC_ID_PREFIX}${info.admissionId}`)) continue;
+          if (await this.memberCanReadDatabase(info.record.dbId, meta.createdByPublicKey, entryTrustedTime(meta, now))) {
+            info.revoked = true;
+          }
+        }
+      }
+      return { byKey, byId };
+    })();
+    this.buildingGuestAdmissionIndex = build;
+    try {
+      const result = await build;
+      this.guestAdmissionIndex = { stamp, at: Date.now(), ...result };
+      return result;
+    } finally {
+      this.buildingGuestAdmissionIndex = null;
+    }
+  }
+
+  /** An admission by id (also revoked or expired ones), or null. */
+  async getGuestAdmission(admissionId: string): Promise<GuestAdmissionInfo | null> {
+    return (await this.loadGuestAdmissionIndex()).byId.get(admissionId) ?? null;
+  }
+
+  /** The admission of a guest key (also revoked or expired ones), or null. */
+  async getGuestAdmissionForSigningKey(signingKey: string): Promise<GuestAdmissionInfo | null> {
+    return (await this.loadGuestAdmissionIndex()).byKey.get(normalizeGuestTicketKey(signingKey)) ?? null;
+  }
+
+  /**
+   * Whether the guest key `signingKey` may be in a call now (the sync server's
+   * and the media gateway's check): admitted, not revoked, not expired, the
+   * member who let them in can still read the database and the tenant allows
+   * guests in calls.
+   */
+  async evaluateGuestAdmission(
+    signingKey: string,
+    now: number = Date.now(),
+  ): Promise<{ ok: true; admission: GuestAdmissionInfo; access: GuestAdmissionAccess } | { ok: false; reason: string; admission?: GuestAdmissionInfo }> {
+    const admission = await this.getGuestAdmissionForSigningKey(signingKey);
+    if (!admission) return { ok: false, reason: "unknown guest" };
+    const { record } = admission;
+    if (admission.revoked) return { ok: false, reason: "the guest was put out of the call", admission };
+    if (now >= record.expiresAt) return { ok: false, reason: "the guest's admission expired", admission };
+    if (record.expiresAt - admission.createdAtTrusted > MAX_GUEST_ADMISSION_LIFETIME_MS) {
+      return { ok: false, reason: "the guest's admission lasts too long", admission };
+    }
+    const head = await this.getDirectoryStateHead();
+    if ((head.defaultPolicy?.guestMeetings ?? "members") === "off") {
+      return { ok: false, reason: "guests in calls are switched off in this tenant", admission };
+    }
+    if (!(await this.memberCanReadDatabase(record.dbId, admission.admittedBySigningKey, Number.MAX_SAFE_INTEGER))) {
+      return { ok: false, reason: "the member who let the guest in can no longer read the database", admission };
+    }
+    return {
+      ok: true,
+      admission,
+      access: {
+        admissionId: record.admissionId,
+        dbId: record.dbId,
+        rights: [...record.rights],
+        ...(record.readFrom !== undefined ? { readFrom: record.readFrom } : {}),
+      },
+    };
+  }
+
+  /**
+   * Let a guest who knocked into a call (§6.15): writes `pgst_<admissionId>`
+   * into `userdirectory` (`$publicinfos`). The current user must be able to
+   * read the call's database. Push `userdirectory` afterwards, then answer
+   * the guest; the server and the media gateway accept the guest's key once
+   * they have the admission.
+   */
+  async createGuestAdmission(input: {
+    ticketId: string;
+    guestSigningKey: string;
+    guestEncryptionKey: string;
+    /** Default `["call"]`. */
+    rights?: GuestAdmissionRight[];
+    readFrom?: number;
+    /** Default: in 12 hours. At most 24 hours. */
+    expiresAt?: number;
+  }): Promise<{ admissionId: string; docId: string; record: GuestAdmissionRecord }> {
+    const ticket = await this.getGuestTicket(input.ticketId);
+    if (!ticket || ticket.record.mode !== "knock") throw new Error("createGuestAdmission: unknown knock ticket");
+    const me = await this.tenant.getCurrentUserId();
+    if (!(await this.memberCanReadDatabase(ticket.record.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))) {
+      throw new Error(`createGuestAdmission: the current user cannot read "${ticket.record.dbId}"`);
+    }
+    const head = await this.getDirectoryStateHead();
+    if ((head.defaultPolicy?.guestMeetings ?? "members") === "off") {
+      throw new Error("createGuestAdmission: guests in calls are switched off in this tenant");
+    }
+    if (
+      (await this.getGuestAdmissionForSigningKey(input.guestSigningKey)) ||
+      (await this.getGuestTicketForSigningKey(input.guestSigningKey)) ||
+      (await this.getUserBySigningPublicKey(input.guestSigningKey))
+    ) {
+      throw new Error("createGuestAdmission: this key is already in use");
+    }
+    const now = Date.now();
+    const crypto = this.tenant.getCryptoAdapter();
+    const admissionId = Array.from(crypto.getRandomValues(new Uint8Array(20)), (b) => GUEST_TICKET_ID_ALPHABET[b % 36]).join("");
+    const record: GuestAdmissionRecord = {
+      form: GUEST_ADMISSION_FORM,
+      admissionId,
+      ticketId: input.ticketId,
+      dbId: ticket.record.dbId,
+      guestSigningKey: input.guestSigningKey,
+      guestEncryptionKey: input.guestEncryptionKey,
+      rights: input.rights && input.rights.length > 0 ? [...new Set(input.rights)] : ["call"],
+      ...(input.readFrom !== undefined ? { readFrom: input.readFrom } : {}),
+      expiresAt: Math.min(input.expiresAt ?? now + 12 * 60 * 60 * 1000, now + MAX_GUEST_ADMISSION_LIFETIME_MS - 60_000),
+      createdAt: now,
+    };
+    const problem = guestAdmissionRecordProblem(record);
+    if (problem) throw new Error(`createGuestAdmission: ${problem}`);
+    const docId = `${GUEST_ADMISSION_DOC_ID_PREFIX}${admissionId}`;
+    const db = await this.tenant.openDB(USER_DIRECTORY_DB_ID);
+    await db.createDocument({
+      id: docId,
+      assumeUniqueId: true,
+      decryptionKeyId: PUBLIC_INFOS_KEY_ID,
+      initialValues: JSON.parse(JSON.stringify(record)) as Record<string, unknown>,
+    });
+    return { admissionId, docId, record };
+  }
+
+  /**
+   * Put a guest out (§6.15): any member who can read the call's database may.
+   * Writes `pgrv_<admissionId>_<random>`; push `userdirectory` afterwards.
+   * Rotating the call's key is the clients' part.
+   */
+  async revokeGuestAdmission(admissionId: string): Promise<void> {
+    if (!GUEST_ADMISSION_ID_REGEX.test(admissionId)) throw new Error(`guest admission: invalid id "${admissionId}"`);
+    const admission = await this.getGuestAdmission(admissionId);
+    if (!admission) throw new Error("revokeGuestAdmission: unknown admission");
+    const me = await this.tenant.getCurrentUserId();
+    if (!(await this.memberCanReadDatabase(admission.record.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))) {
+      throw new Error(`revokeGuestAdmission: the current user cannot read "${admission.record.dbId}"`);
+    }
+    const crypto = this.tenant.getCryptoAdapter();
+    const suffix = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => GUEST_TICKET_ID_ALPHABET[b % 36]).join("");
+    const db = await this.tenant.openDB(USER_DIRECTORY_DB_ID);
+    await db.createDocument({
+      id: `${GUEST_ADMISSION_REVOCATION_DOC_ID_PREFIX}${admissionId}_${suffix}`,
+      assumeUniqueId: true,
+      decryptionKeyId: PUBLIC_INFOS_KEY_ID,
+      initialValues: { form: GUEST_ADMISSION_REVOCATION_FORM, admissionId, revokedAt: Date.now() },
+    });
+  }
+
+  /** Admissions for `dbId` (also ended ones), newest first; only for members who can read it. */
+  async listGuestAdmissions(dbId: string): Promise<GuestAdmissionInfo[]> {
+    const me = await this.tenant.getCurrentUserId();
+    if (!(await this.memberCanReadDatabase(dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))) return [];
+    return [...(await this.loadGuestAdmissionIndex()).byId.values()]
+      .filter((info) => info.record.dbId === dbId)
+      .sort((a, b) => b.createdAtTrusted - a.createdAtTrusted);
   }
 
   async getTeamShares(mailboxId: string): Promise<TeamSharesRecord | null> {

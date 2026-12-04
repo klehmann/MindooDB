@@ -654,8 +654,11 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
     return () => controller.abort();
   }
 
-  /** This client's id on live channels, so the server does not echo its own messages. */
-  private readonly liveClientId = Array.from(
+  /**
+   * This client's id on live channels, so the server does not echo its own
+   * messages; others answer it with `publishLive(..., { to })` (§6.15).
+   */
+  readonly liveClientId = Array.from(
     globalThis.crypto.getRandomValues(new Uint8Array(12)),
     (byte) => byte.toString(16).padStart(2, "0"),
   ).join("");
@@ -671,7 +674,11 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
    */
   subscribeToLive(
     onMessage: (event: StoreLiveEvent) => void,
-    options?: { onState?: (state: "connecting" | "connected" | "unavailable") => void },
+    options?: {
+      onState?: (state: "connecting" | "connected" | "unavailable") => void;
+      /** Sub-channels to carry too: `lobby` (guests knocking), `call:<id>` (§6.15). */
+      channels?: string[];
+    },
   ): () => void {
     const controller = new AbortController();
     const report = (state: "connecting" | "connected" | "unavailable") => {
@@ -686,19 +693,28 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
       () => undefined,
       controller.signal,
       () => report("connected"),
-      { onLive: onMessage, onDown: () => report("connecting"), onUnavailable: () => report("unavailable") },
+      {
+        onLive: onMessage,
+        onDown: () => report("connecting"),
+        onUnavailable: () => report("unavailable"),
+        ...(options?.channels?.length ? { channels: options.channels } : {}),
+      },
     );
     return () => controller.abort();
   }
 
-  /** Publish one message (already encrypted by the caller) on this store's live channel. */
-  async publishLive(payload: Uint8Array): Promise<void> {
+  /**
+   * Publish one message (already encrypted by the caller) on this store's live
+   * channel, or on a sub-channel (`channel`), or to one stream only (`to`, the
+   * `from` of a message received, §6.15).
+   */
+  async publishLive(payload: Uint8Array, options?: { channel?: string; to?: string }): Promise<void> {
     const capabilities = await this.getCapabilities();
     if (!capabilities.supportsLiveChannel || !this.transport.publishLive) {
       throw new NetworkError(NetworkErrorType.SERVER_ERROR, "The server has no live channel");
     }
     const send = async () =>
-      this.transport.publishLive!(await this.ensureAuthenticated(), bytesToBase64(payload), this.liveClientId);
+      this.transport.publishLive!(await this.ensureAuthenticated(), bytesToBase64(payload), this.liveClientId, options);
     try {
       await send();
     } catch (error) {
@@ -715,7 +731,12 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
     onChange: (event: StoreChangeEvent) => void,
     signal: AbortSignal,
     onConnected?: () => void,
-    live?: { onLive: (event: StoreLiveEvent) => void; onDown: () => void; onUnavailable: () => void },
+    live?: {
+      onLive: (event: StoreLiveEvent) => void;
+      onDown: () => void;
+      onUnavailable: () => void;
+      channels?: string[];
+    },
   ): Promise<void> {
     const initialBackoffMs = 1_000;
     const maxBackoffMs = 60_000;
@@ -753,7 +774,15 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
                 this.logger.warn("Change subscription onConnected callback failed", error);
               }
             },
-            ...(live ? { live: { clientId: this.liveClientId, onLive: live.onLive } } : {}),
+            ...(live
+              ? {
+                  live: {
+                    clientId: this.liveClientId,
+                    onLive: live.onLive,
+                    ...(live.channels?.length ? { channels: live.channels } : {}),
+                  },
+                }
+              : {}),
           },
         );
         // Orderly stream end (server restart / idle close): reconnect quickly.

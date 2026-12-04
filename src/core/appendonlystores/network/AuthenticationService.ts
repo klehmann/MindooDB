@@ -28,6 +28,17 @@ export interface GuestTicketAuthority {
   isActive(ticketId: string, signingPublicKey: string): Promise<boolean>;
 }
 
+/**
+ * Sign-in of admitted guests (docs/accesscontrol.md §6.15): a member let the
+ * guest's own key into a call. Supplied by the sync server.
+ */
+export interface GuestAdmissionAuthority {
+  /** `known: false` for a key no admission names; otherwise whether the admission holds now. */
+  check(signingPublicKey: string): Promise<{ known: boolean; ok: boolean; admissionId?: string; reason?: string }>;
+  /** Whether a token issued for `admissionId` is still good (not revoked, not expired). */
+  isActive(admissionId: string, signingPublicKey: string): Promise<boolean>;
+}
+
 /** Longest accepted guest transport key (RSA SPKI PEM). */
 const MAX_GUEST_ENCRYPTION_KEY_LENGTH = 4096;
 
@@ -71,6 +82,7 @@ export class AuthenticationService {
   private tokenExpirationMs: number;
   private logger: Logger;
   private guestTickets?: GuestTicketAuthority;
+  private guestAdmissions?: GuestAdmissionAuthority;
 
   constructor(
     cryptoAdapter: CryptoAdapter,
@@ -89,9 +101,12 @@ export class AuthenticationService {
       acceptLegacyChallengeSignatures?: boolean;
       /** Guest ticket sign-in (docs/accesscontrol.md §6.14); absent: guest keys are unknown keys. */
       guestTickets?: GuestTicketAuthority;
+      /** Admitted guests in calls (§6.15); absent: their keys are unknown keys. */
+      guestAdmissions?: GuestAdmissionAuthority;
     }
   ) {
     this.guestTickets = options?.guestTickets;
+    this.guestAdmissions = options?.guestAdmissions;
     this.acceptLegacyChallengeSignatures = options?.acceptLegacyChallengeSignatures;
     this.cryptoAdapter = cryptoAdapter;
     this.directory = directory;
@@ -262,6 +277,17 @@ export class AuthenticationService {
       }
     }
 
+    // An admitted guest's own key (§6.15).
+    if (this.guestAdmissions) {
+      const admission = await this.guestAdmissions.check(signingPublicKey);
+      if (admission.known) {
+        if (!admission.ok) {
+          throw new NetworkError(NetworkErrorType.USER_REVOKED, `Guest: ${admission.reason ?? "not admitted"}`);
+        }
+        return this.storeChallenge({ signingPublicKey, guestAdmission: true });
+      }
+    }
+
     // No active grant for this key. It may still be the target of a remote-wipe
     // directive on a revoked grant; if the directory can resolve that, allow the
     // challenge so the device can learn it must wipe (§6.5).
@@ -274,7 +300,12 @@ export class AuthenticationService {
   }
 
   /** Persist a fresh challenge and return its string. */
-  private storeChallenge(fields: { username?: string; signingPublicKey?: string; guest?: boolean }): string {
+  private storeChallenge(fields: {
+    username?: string;
+    signingPublicKey?: string;
+    guest?: boolean;
+    guestAdmission?: boolean;
+  }): string {
     const challenge = issueAuthChallenge();
     const now = Date.now();
     const authChallenge: AuthChallenge = {
@@ -286,6 +317,7 @@ export class AuthenticationService {
     if (fields.username) authChallenge.username = fields.username;
     if (fields.signingPublicKey) authChallenge.signingPublicKey = fields.signingPublicKey;
     if (fields.guest) authChallenge.guest = true;
+    if (fields.guestAdmission) authChallenge.guestAdmission = true;
     this.challenges.set(challenge, authChallenge);
     this.cleanupExpiredChallenges();
     this.evictChallengesOverCap();
@@ -345,6 +377,9 @@ export class AuthenticationService {
 
     if (authChallenge.guest && authChallenge.signingPublicKey) {
       return this.authenticateGuest(challenge, signature, authChallenge.signingPublicKey, guest);
+    }
+    if (authChallenge.guestAdmission && authChallenge.signingPublicKey) {
+      return this.authenticateAdmittedGuest(challenge, signature, authChallenge.signingPublicKey);
     }
     
     const username = authChallenge.username;
@@ -478,11 +513,10 @@ export class AuthenticationService {
     if (!(await this.verifySignature(challenge, signature, signingPublicKey))) {
       return { success: false, error: "Invalid signature" };
     }
-    if (typeof guest?.pin !== "string" || guest.pin.length === 0) {
-      return { success: false, error: "Guest ticket: the PIN is required" };
-    }
-    if (guest.pin.length > 256) return { success: false, error: "Guest ticket: PIN too long" };
-    const encryptionPublicKey = guest.encryptionPublicKey;
+    // Knock tickets may come without a PIN; the ticket service decides whether one is needed.
+    const pin = typeof guest?.pin === "string" ? guest.pin : "";
+    if (pin.length > 256) return { success: false, error: "Guest ticket: PIN too long" };
+    const encryptionPublicKey = guest?.encryptionPublicKey;
     if (
       encryptionPublicKey !== undefined &&
       (typeof encryptionPublicKey !== "string" ||
@@ -491,7 +525,7 @@ export class AuthenticationService {
     ) {
       return { success: false, error: "Guest ticket: invalid encryption public key" };
     }
-    const result = await this.guestTickets.signIn(signingPublicKey, guest.pin);
+    const result = await this.guestTickets.signIn(signingPublicKey, pin);
     if (!result.ok) {
       return {
         success: false,
@@ -506,6 +540,28 @@ export class AuthenticationService {
       ...(encryptionPublicKey ? { guestEncryptionPublicKey: encryptionPublicKey } : {}),
     });
     this.logger.info(`Guest ticket sign-in: ${result.ticketId}`);
+    return { success: true, token };
+  }
+
+  /** Admitted guest sign-in (§6.15): the signature with the admitted key is all it takes. */
+  private async authenticateAdmittedGuest(
+    challenge: string,
+    signature: Uint8Array,
+    signingPublicKey: string,
+  ): Promise<AuthResult> {
+    if (!this.guestAdmissions) return { success: false, error: "Guests in calls are not supported by this server" };
+    if (!(await this.verifySignature(challenge, signature, signingPublicKey))) {
+      return { success: false, error: "Invalid signature" };
+    }
+    const admission = await this.guestAdmissions.check(signingPublicKey);
+    if (!admission.ok || !admission.admissionId) {
+      return { success: false, error: `Guest: ${admission.reason ?? "not admitted"}` };
+    }
+    const token = await this.generateToken(`$guest-admitted:${admission.admissionId}`, {
+      deviceSigningKey: signingPublicKey,
+      guestAdmissionId: admission.admissionId,
+    });
+    this.logger.info(`Admitted guest sign-in: ${admission.admissionId}`);
     return { success: true, token };
   }
 
@@ -588,6 +644,11 @@ export class AuthenticationService {
       if (payload.guestTicketId) {
         if (!this.guestTickets || !payload.deviceSigningKey) return null;
         return (await this.guestTickets.isActive(payload.guestTicketId, payload.deviceSigningKey)) ? payload : null;
+      }
+      // Admitted guest token (§6.15): good while the admission holds.
+      if (payload.guestAdmissionId) {
+        if (!this.guestAdmissions || !payload.deviceSigningKey) return null;
+        return (await this.guestAdmissions.isActive(payload.guestAdmissionId, payload.deviceSigningKey)) ? payload : null;
       }
 
       // Check if user is still valid (not revoked). A wipe-scoped token is the
@@ -684,7 +745,13 @@ export class AuthenticationService {
    */
   private async generateToken(
     sub: string,
-    options?: { deviceSigningKey?: string; wipe?: boolean; guestTicketId?: string; guestEncryptionPublicKey?: string },
+    options?: {
+      deviceSigningKey?: string;
+      wipe?: boolean;
+      guestTicketId?: string;
+      guestEncryptionPublicKey?: string;
+      guestAdmissionId?: string;
+    },
   ): Promise<string> {
     const subtle = this.cryptoAdapter.getSubtle();
     
@@ -699,6 +766,7 @@ export class AuthenticationService {
     if (options?.wipe) payload.wipe = true;
     if (options?.guestTicketId) payload.guestTicketId = options.guestTicketId;
     if (options?.guestEncryptionPublicKey) payload.guestEncryptionPublicKey = options.guestEncryptionPublicKey;
+    if (options?.guestAdmissionId) payload.guestAdmissionId = options.guestAdmissionId;
     
     // Create JWT header and payload
     const header = { alg: "HS256", typ: "JWT" };

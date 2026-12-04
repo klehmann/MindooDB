@@ -340,7 +340,12 @@ export interface NetworkTransport {
        * `supportsLiveChannel`): `onLive` gets every message other clients
        * publish; `clientId` keeps the server from echoing this client's own.
        */
-      live?: { clientId: string; onLive: (event: StoreLiveEvent) => void };
+      live?: {
+        clientId: string;
+        onLive: (event: StoreLiveEvent) => void;
+        /** Sub-channels of this store's database to carry too (`lobby`, `call:<id>`, §6.15). */
+        channels?: string[];
+      };
     }
   ): Promise<void>;
 
@@ -349,7 +354,12 @@ export interface NetworkTransport {
    * `supportsLiveChannel`). `payload` is base64 of bytes the server cannot
    * read; it is relayed to current subscribers and never stored.
    */
-  publishLive?(token: string, payload: string, clientId: string): Promise<void>;
+  publishLive?(
+    token: string,
+    payload: string,
+    clientId: string,
+    options?: { channel?: string; to?: string },
+  ): Promise<void>;
 
   /**
    * Check which of the provided IDs exist in the remote store.

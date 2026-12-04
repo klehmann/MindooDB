@@ -1029,7 +1029,8 @@ export class MindooDBServer {
     });
 
     // Live channels of the databases this stream asked for (`?live=`).
-    const unsubscribeLive = subscription.liveDbIds?.length
+    const unsubscribeLive =
+      subscription.liveDbIds?.length || subscription.liveChannels?.length || subscription.liveAddressedDbIds?.length
       ? this.syncEventBus.subscribeLive((event) => {
           const frame = formatSyncLiveEvent(subscription, event);
           if (frame) {

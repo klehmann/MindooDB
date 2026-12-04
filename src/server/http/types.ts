@@ -58,6 +58,15 @@ export interface SyncEventStreamSpec {
   liveDbIds?: string[];
   /** The subscriber's stream id (`?client=`): its own live messages are not echoed. */
   liveClientId?: string;
+  /**
+   * Sub-channels this stream carries (`?livech=<dbId>|<channel>`), as
+   * `<dbId>|<channel>`: the lobby and call channels (§6.15).
+   */
+  liveChannels?: string[];
+  /** Databases whose messages addressed to this stream (`to` = its id) it receives. */
+  liveAddressedDbIds?: string[];
+  /** A guest's stream: live messages only, no change events. */
+  liveOnly?: boolean;
 }
 
 export type ServerResponse =

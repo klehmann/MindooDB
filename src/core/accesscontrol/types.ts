@@ -406,6 +406,15 @@ llm?: LlmEndpointPolicy;
    */
   guestTicketLimits?: GuestTicketLimits;
   /**
+   * Guests in calls (docs/accesscontrol.md §6.15): whether a member who can
+   * read a database may issue knock tickets for its calls and let guests in
+   * (`pgst_` admissions). `"members"` (default): every such member.
+   * `"off"`: knock tickets and admissions count for nothing. Independent of
+   * {@link guestTickets}. Tenant default policy only; enforced by the sync
+   * server and the media gateway.
+   */
+  guestMeetings?: "off" | "members";
+  /**
    * How many weeks ahead clients publish free/busy times (default 12, clamped
    * to 1..52, see {@link effectiveFreeBusyWeeksAhead}). Not enforced by the
    * server; clients read it from the policy.
@@ -553,6 +562,7 @@ export const DEFAULT_POLICY_DEFAULTS: Required<
     | "mailDelegation"
     | "guestTickets"
     | "guestTicketLimits"
+    | "guestMeetings"
     | "freeBusyWeeksAhead"
     | "calendarShareMax"
     | "calendarShareDefault"
@@ -920,6 +930,9 @@ export function validateAccessPolicy(
   ) {
     throw new Error(`guestTickets "${String(policy.guestTickets)}" must be "off", "members" or "rules"`);
   }
+  if (policy.guestMeetings !== undefined && policy.guestMeetings !== "off" && policy.guestMeetings !== "members") {
+    throw new Error(`guestMeetings "${String(policy.guestMeetings)}" must be "off" or "members"`);
+  }
   if (policy.guestTicketLimits !== undefined) {
     for (const [key, value] of Object.entries(policy.guestTicketLimits)) {
       if (!["maxLifetimeMs", "maxBytes"].includes(key)) {
@@ -1205,6 +1218,7 @@ export function effectivePolicy(
     | "mailDelegation"
     | "guestTickets"
     | "guestTicketLimits"
+    | "guestMeetings"
     | "freeBusyWeeksAhead"
     | "calendarShareMax"
     | "calendarShareDefault"
