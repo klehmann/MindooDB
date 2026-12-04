@@ -1364,6 +1364,13 @@ export interface MindooTenant {
 
   getCryptoAdapter(): CryptoAdapter;
 
+  /**
+   * Worker threads for bulk passes of this tenant's databases (the summary
+   * build after a sync or a cold start), see `MaterializationPool`. `null`
+   * keeps everything in the calling thread (the default).
+   */
+  setMaterializationPool?(pool: import("./materialize/pool").MaterializationPool | null): void;
+
   // ==================== Convenience Methods ====================
 
   /**
@@ -2548,6 +2555,16 @@ export interface IterateChangesOptions {
    * documents it extracted when they were written.
    */
   preparedDocument?: (docId: string, changeSeq: number) => unknown;
+
+  /**
+   * @internal The summary configuration of a summary build. With a
+   * materialization pool on the tenant, documents the iteration would have
+   * to load are then verified, decrypted and extracted in worker threads;
+   * the result carries a placeholder document and the summary entry as
+   * {@link ProcessChangesResult.prepared} (`{ fields, lastModified,
+   * decryptionKeyId, changeSeq }`).
+   */
+  bulkSummary?: unknown;
 }
 
 /**

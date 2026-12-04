@@ -17,6 +17,9 @@
  *   (SqliteLocalCacheStore) instead of memory
  * - BENCH_SUMMARY_SQL=1: keep the summary rows in a SummaryTable (SQLite file)
  *   for the query phase, and compare SQL queries with the in-memory scan
+ * - BENCH_WORKERS=n: build the summary with n materialization worker threads
+ *   (-1: the same tasks inline in this thread, to compare)
+ *   (NodeMaterializationPool; the worker is bundled from source with esbuild)
  * - BENCH_SUMMARY_DURING_SEED=1: activate the summary before writing, so it
  *   follows the writes (auto-update) instead of being built afterwards
  *
@@ -29,6 +32,9 @@
  * - summary: build the summary buffer, time and retained heap
  * - query: filtered + sorted page (top-k), first page and a deep page
  */
+import { buildSync } from "esbuild";
+import { NodeMaterializationPool } from "../node/materialize/NodeMaterializationPool";
+import { InlineMaterializationPool } from "../core/materialize/pool";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs";
 import { Session } from "node:inspector/promises";
 import { tmpdir } from "os";
@@ -64,6 +70,8 @@ const SKIP_QUERY = process.env.BENCH_SKIP_QUERY === "1";
 const SUMMARY_DURING_SEED = process.env.BENCH_SUMMARY_DURING_SEED === "1";
 const SUMMARY_SQL = process.env.BENCH_SUMMARY_SQL === "1";
 const CACHE_SQLITE = process.env.BENCH_CACHE === "sqlite";
+/** BENCH_WORKERS=n: build the summary with a materialization pool of n worker threads. */
+const WORKERS = Number(process.env.BENCH_WORKERS ?? 0);
 /** BENCH_FULLTEXT=memory|sqlite: build and search a full-text index after the summary. */
 const FULLTEXT = process.env.BENCH_FULLTEXT === "memory" || process.env.BENCH_FULLTEXT === "sqlite" ? process.env.BENCH_FULLTEXT : null;
 
@@ -260,6 +268,21 @@ async function startProfile(phase: string): Promise<(label: string) => Promise<v
   };
 }
 
+/** The materialization worker, bundled from source (dependencies stay in node_modules). */
+function bundleWorker(): string {
+  const outfile = path.join(__dirname, "..", "..", ".tmp", "materialize-worker", "materializeWorker.js");
+  buildSync({
+    entryPoints: [path.join(__dirname, "..", "node", "materialize", "materializeWorker.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    packages: "external",
+    outfile,
+    logLevel: "silent",
+  });
+  return outfile;
+}
+
 const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
 
 (RUN ? describe : describe.skip)("large database benchmark", () => {
@@ -402,10 +425,19 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       heap0 = heapMb();
       // With a summary table: the indexes the SQL queries below use.
       const summary = SUMMARY_SQL ? db.getSummaryStore!(BENCH_SUMMARY_CONFIG) : db.getSummaryStore!();
+      const pool =
+        WORKERS > 0
+          ? new NodeMaterializationPool({ size: WORKERS, workerScript: bundleWorker() })
+          : WORKERS < 0
+            ? new InlineMaterializationPool(globalThis.crypto.subtle)
+            : null;
+      tenant.setMaterializationPool(pool);
       const stopSummary = await startProfile("summary");
       const built = await timed(async () => summary.update());
       await stopSummary("summary");
-      log(`summary build: ${s(built.ms)}, ${summary.getSize()} entries, heap +${(heapMb() - heap0).toFixed(0)} MB${built.error ? `, FAILED ${built.error}` : ""}`);
+      tenant.setMaterializationPool(null);
+      await pool?.close();
+      log(`summary build${pool ? ` (${WORKERS} workers)` : ""}: ${s(built.ms)}, ${summary.getSize()} entries, heap +${(heapMb() - heap0).toFixed(0)} MB${built.error ? `, FAILED ${built.error}` : ""}`);
 
       // Query
       if (SUMMARY_SQL) setSummarySqlMinEntries(Number.POSITIVE_INFINITY);

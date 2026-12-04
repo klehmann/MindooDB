@@ -21,3 +21,4 @@ export { createNodeSqliteExecutor } from "./appendonlystores/sqlite/NodeSqliteSt
 
 // Guest tickets (docs/accesscontrol.md §6.14): the guest's sign-in and stores
 export { GuestTicketSession, GuestTicketSignInError } from "../appendonlystores/network/GuestTicketClient";
+export { NodeMaterializationPool, type NodeMaterializationPoolOptions } from "./materialize/NodeMaterializationPool";
