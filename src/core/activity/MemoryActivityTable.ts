@@ -162,4 +162,46 @@ export class MemoryActivityTable implements ActivityTable {
   async clear(feedKey: string): Promise<void> {
     this.feeds.delete(feedKey);
   }
+
+  /** Feeds held here. */
+  feedKeys(): string[] {
+    return [...this.feeds.keys()];
+  }
+
+  /**
+   * Everything of one feed as plain JSON, for hosts that persist the table
+   * themselves (e.g. encrypted in IndexedDB); `null` for an unknown feed.
+   */
+  exportFeed(feedKey: string): ActivityFeedSnapshot | null {
+    const data = this.feeds.get(feedKey);
+    if (!data) return null;
+    return clone({
+      state: data.state,
+      events: [...data.events.values()],
+      entries: [...data.entries].map(([entryId, entry]) => ({ entryId, ...entry })),
+      docMappings: [...data.docMappings].map(([docId, mapping]) => ({ docId, mapping })),
+      subjectFields: [...data.subjectFields].map(([subjectDocId, fields]) => ({ subjectDocId, fields })),
+    });
+  }
+
+  /** Replace one feed with a snapshot from {@link exportFeed}. */
+  importFeed(feedKey: string, snapshot: ActivityFeedSnapshot): void {
+    const copy = clone(snapshot);
+    this.feeds.set(feedKey, {
+      state: copy.state,
+      events: new Map(copy.events.map((event) => [event.id, event])),
+      entries: new Map(copy.entries.map(({ entryId, eventId, trusted }) => [entryId, { eventId, trusted }])),
+      docMappings: new Map(copy.docMappings.map(({ docId, mapping }) => [docId, mapping])),
+      subjectFields: new Map(copy.subjectFields.map(({ subjectDocId, fields }) => [subjectDocId, fields])),
+    });
+  }
+}
+
+/** One feed of a {@link MemoryActivityTable} as plain JSON. */
+export interface ActivityFeedSnapshot {
+  state: ActivityFeedState | null;
+  events: ActivityEvent[];
+  entries: Array<{ entryId: string; eventId: string; trusted: boolean }>;
+  docMappings: Array<{ docId: string; mapping: ActivityDocMapping }>;
+  subjectFields: Array<{ subjectDocId: string; fields: Record<string, unknown> }>;
 }

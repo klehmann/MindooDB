@@ -1,6 +1,6 @@
 // Activity feed: who changed what, from the app's point of view (docs/activity-feed.md).
 export * from "./types";
-export { MemoryActivityTable, activityEventMatches } from "./MemoryActivityTable";
+export { MemoryActivityTable, activityEventMatches, type ActivityFeedSnapshot } from "./MemoryActivityTable";
 export { SqliteActivityTable, type SqliteActivityTableOptions } from "./SqliteActivityTable";
 export {
   ActivityIndex,

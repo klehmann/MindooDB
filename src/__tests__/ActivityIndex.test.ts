@@ -13,6 +13,7 @@ import {
   createSummaryRuleClassifier,
   type ActivityRules,
   type ActivitySource,
+  type ActivityCursor,
   type ActivityTable,
 } from "../core/activity";
 import type { StoreEntryMetadata, StoreEntryType } from "../core/types";
@@ -329,7 +330,7 @@ describe.each(tableKinds)("ActivityIndex (%s table)", (_name, makeTable) => {
     await index(RULES, "t2/b").update();
 
     const seen: string[] = [];
-    let after = null;
+    let after: ActivityCursor | null = null;
     for (;;) {
       const page = await table.query({ feedKeys: ["t1/a", "t2/b"], after, limit: 3 });
       seen.push(...page.events.map((event) => `${event.feedKey}:${event.subjectDocId}`));
@@ -355,5 +356,21 @@ describe.each(tableKinds)("ActivityIndex (%s table)", (_name, makeTable) => {
     const withSettings = index({ ...RULES, subjects: [...RULES.subjects!, { id: "settings", match: { type: "settings" } }] });
     await withSettings.update();
     expect((await withSettings.query()).events.map((event) => event.kind)).toEqual(["settings"]);
+  });
+});
+
+describe("MemoryActivityTable snapshots", () => {
+  it("exports and imports one feed", async () => {
+    const source = new FakeSource();
+    source.fields.set("doc1", { type: "word", title: "Konzept X" });
+    source.add({ id: "e1", docId: "doc1", type: "doc_create", at: T0 });
+    const table = new MemoryActivityTable();
+    const feed = new ActivityIndex({ feedKey: "t/a", source, table, classifier: createSummaryRuleClassifier(RULES, source.readFields), now: () => T0 + MIN });
+    await feed.update();
+    const copy = new MemoryActivityTable();
+    copy.importFeed("t/a", table.exportFeed("t/a")!);
+    expect(await copy.query({})).toEqual(await table.query({}));
+    expect(await copy.readState("t/a")).toEqual(await table.readState("t/a"));
+    expect(copy.exportFeed("unknown")).toBeNull();
   });
 });
