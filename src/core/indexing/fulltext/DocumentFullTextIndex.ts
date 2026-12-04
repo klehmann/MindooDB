@@ -29,6 +29,12 @@ import { getFulltextTable, type FulltextTable } from "../../cache/FulltextTable"
  * Index builds read every document once: keep what they materialize out of
  * the persistent document cache (see IterateChangesOptions.persistLoadedDocuments).
  */
+/** Full-text fields of a document extracted in a materialization worker. */
+interface PreparedFulltext {
+  fields: Record<string, string>;
+  attachmentText: string | null;
+}
+
 const SCAN = { persistLoadedDocuments: false } as const;
 
 /**
@@ -396,8 +402,9 @@ export class DocumentFullTextIndex implements ICacheable {
     }
 
     // Pass 1: incremental changefeed consumption from the main cursor.
-    for await (const { doc, cursor } of this.db.iterateChangesSince(this.cursor, SCAN)) {
-      await this.applyDocument(doc.getId(), doc as MindooDoc);
+    for await (const { doc, cursor, prepared } of this.db.iterateChangesSince(this.cursor, this.scanOptions())) {
+      if (prepared) this.applyPrepared(doc.getId(), prepared as PreparedFulltext);
+      else await this.applyDocument(doc.getId(), doc as MindooDoc);
       this.cursor = cursor;
       processed++;
       processedInBatch++;
@@ -425,8 +432,9 @@ export class DocumentFullTextIndex implements ICacheable {
     while (this.needsBackfill) {
       const generation = this.backfillGeneration;
       let restarted = false;
-      for await (const { doc, cursor } of this.db.iterateChangesSince(this.backfillCursor, SCAN)) {
-        await this.applyDocument(doc.getId(), doc as MindooDoc);
+      for await (const { doc, cursor, prepared } of this.db.iterateChangesSince(this.backfillCursor, this.scanOptions())) {
+        if (prepared) this.applyPrepared(doc.getId(), prepared as PreparedFulltext);
+        else await this.applyDocument(doc.getId(), doc as MindooDoc);
         if (generation !== this.backfillGeneration) {
           restarted = true;
           break;
@@ -457,6 +465,34 @@ export class DocumentFullTextIndex implements ICacheable {
     if (onProgress) {
       onProgress({ processed, total, origin: "fulltext" });
     }
+  }
+
+  /** Scan options; with a materialization pool, documents are extracted in workers (bulkFulltext). */
+  private scanOptions() {
+    return {
+      ...SCAN,
+      bulkFulltext: {
+        config: this.config,
+        extractors: this.config.attachments && this.getAttachmentExtractors().length > 0,
+      },
+    };
+  }
+
+  /** A document extracted in a worker (see scanOptions); like the end of applyDocument. */
+  private applyPrepared(docId: string, prepared: PreparedFulltext): void {
+    const fields = { ...prepared.fields };
+    if (prepared.attachmentText !== null) {
+      fields[FULLTEXT_ATTACHMENT_FIELD] = prepared.attachmentText;
+    }
+    if (Object.keys(fields).length === 0) {
+      if (this.engine.has(docId)) {
+        this.engine.remove(docId);
+        this.markEngineDirty();
+      }
+      return;
+    }
+    this.engine.add(docId, fields);
+    this.markEngineDirty();
   }
 
   private async applyDocument(docId: string, doc: MindooDoc): Promise<void> {

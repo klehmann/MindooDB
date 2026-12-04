@@ -2565,6 +2565,13 @@ export interface IterateChangesOptions {
    * decryptionKeyId, changeSeq }`).
    */
   bulkSummary?: unknown;
+
+  /**
+   * @internal As {@link bulkSummary}, for a full-text build: `{ config,
+   * extractors }`. The prepared value is `{ fields, attachmentText }`;
+   * documents whose attachments an extractor would read are loaded as usual.
+   */
+  bulkFulltext?: unknown;
 }
 
 /**

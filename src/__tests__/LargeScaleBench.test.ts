@@ -435,9 +435,12 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
       const stopSummary = await startProfile("summary");
       const built = await timed(async () => summary.update());
       await stopSummary("summary");
-      tenant.setMaterializationPool(null);
-      await pool?.close();
       log(`summary build${pool ? ` (${WORKERS} workers)` : ""}: ${s(built.ms)}, ${summary.getSize()} entries, heap +${(heapMb() - heap0).toFixed(0)} MB${built.error ? `, FAILED ${built.error}` : ""}`);
+
+      if (!FULLTEXT) {
+        tenant.setMaterializationPool(null);
+        await pool?.close();
+      }
 
       // Query
       if (SUMMARY_SQL) setSummarySqlMinEntries(Number.POSITIVE_INFINITY);
@@ -462,7 +465,9 @@ const s = (ms: number) => `${(ms / 1000).toFixed(2)} s`;
         collectGarbage();
         heap0 = heapMb();
         const ftBuild = await timed(async () => fulltext.update());
-        log(`fulltext (${FULLTEXT}) build: ${s(ftBuild.ms)}, ${fulltext.getSize()} documents, heap +${(heapMb() - heap0).toFixed(0)} MB${ftBuild.error ? `, FAILED ${ftBuild.error}` : ""}`);
+        log(`fulltext (${FULLTEXT}) build${pool ? ` (${WORKERS} workers)` : ""}: ${s(ftBuild.ms)}, ${fulltext.getSize()} documents, heap +${(heapMb() - heap0).toFixed(0)} MB${ftBuild.error ? `, FAILED ${ftBuild.error}` : ""}`);
+        tenant.setMaterializationPool(null);
+        await pool?.close();
         const ftFlush = await timed(async () => tenant.getCacheManager()!.flush());
         log(`fulltext flush: ${s(ftFlush.ms)}${FULLTEXT === "sqlite" ? `, file ${(statSync(summaryDbPath).size / 1048576).toFixed(0)} MB` : ""}${ftFlush.error ? `, FAILED ${ftFlush.error}` : ""}`);
         for (const query of ["meeting project", "invoice", "lorem ipsum dolor"]) {
