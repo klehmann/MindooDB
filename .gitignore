@@ -23,6 +23,8 @@ out/
 docs-local/
 *.js
 !*.config.js
+# Build and CLI scripts of the package (npm run build, bin "mindoodb")
+!scripts/*.js
 
 # Testing
 coverage/
