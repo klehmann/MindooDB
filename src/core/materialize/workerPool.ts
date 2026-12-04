@@ -52,7 +52,14 @@ export function installMaterializeWorker(scope: MaterializeWorkerScope): void {
       scope.postMessage({ id: request.id, results } satisfies Reply),
     );
   });
+  // A module worker whose imports await (Automerge's wasm) attaches this
+  // listener late: messages posted before would be lost. The pool waits for this.
+  scope.postMessage({ ready: true });
 }
+
+/** How long the pool waits for a worker to start or to answer before loading in the main thread. */
+const WORKER_START_TIMEOUT_MS = 30_000;
+const WORKER_REPLY_TIMEOUT_MS = 120_000;
 
 export interface WorkerMaterializationPoolOptions {
   /** Number of workers (default: 2). */
@@ -63,7 +70,10 @@ export interface WorkerMaterializationPoolOptions {
 export class WorkerMaterializationPool implements MaterializationPool {
   readonly size: number;
   private readonly createWorker: () => MaterializeWorkerLike;
-  private workers: Array<{ worker: MaterializeWorkerLike; pending: Map<number, (results: MaterializeResult[]) => void> } | undefined> = [];
+  private workers: Array<
+    | { worker: MaterializeWorkerLike; pending: Map<number, (results: MaterializeResult[]) => void>; ready: Promise<boolean> }
+    | undefined
+  > = [];
   private nextId = 1;
 
   constructor(options: WorkerMaterializationPoolOptions) {
@@ -76,22 +86,36 @@ export class WorkerMaterializationPool implements MaterializationPool {
     if (!entry) {
       const worker = this.createWorker();
       const pending = new Map<number, (results: MaterializeResult[]) => void>();
+      let markReady: (ok: boolean) => void = () => {};
+      const ready = new Promise<boolean>((resolve) => {
+        markReady = resolve;
+        setTimeout(() => resolve(false), WORKER_START_TIMEOUT_MS);
+      });
+      const fail = () => {
+        // The tasks of a failed worker are loaded in the main thread.
+        markReady(false);
+        for (const [id, resolve] of pending) {
+          pending.delete(id);
+          resolve([]);
+        }
+        if (this.workers[index]?.worker === worker) this.workers[index] = undefined;
+        worker.terminate();
+      };
       worker.addEventListener("message", (event) => {
+        if ((event.data as { ready?: boolean }).ready) {
+          markReady(true);
+          return;
+        }
         const reply = event.data as Reply;
         const resolve = pending.get(reply.id);
         pending.delete(reply.id);
         resolve?.(reply.results);
       });
-      worker.addEventListener("error", () => {
-        // The tasks of a failed worker are loaded in the main thread.
-        for (const [id, resolve] of pending) {
-          pending.delete(id);
-          resolve([]);
-        }
-        this.workers[index] = undefined;
-        worker.terminate();
+      worker.addEventListener("error", fail);
+      void ready.then((ok) => {
+        if (!ok) fail();
       });
-      entry = { worker, pending };
+      entry = { worker, pending, ready };
       this.workers[index] = entry;
     }
     return entry;
@@ -102,12 +126,21 @@ export class WorkerMaterializationPool implements MaterializationPool {
     const slices = splitTasks(tasks, Math.min(this.size, tasks.length));
     const parts = await Promise.all(
       slices.map((slice, index) => {
-        const { worker, pending } = this.worker(index);
+        const { worker, pending, ready } = this.worker(index);
         const id = this.nextId++;
-        return new Promise<MaterializeResult[]>((resolve) => {
-          pending.set(id, resolve);
-          worker.postMessage({ id, tasks: slice } satisfies Request);
-        }).then((results) =>
+        return ready
+          .then(
+            (ok) =>
+              new Promise<MaterializeResult[]>((resolve) => {
+                if (!ok) return resolve([]);
+                pending.set(id, resolve);
+                setTimeout(() => {
+                  if (pending.delete(id)) resolve([]);
+                }, WORKER_REPLY_TIMEOUT_MS);
+                worker.postMessage({ id, tasks: slice } satisfies Request);
+              }),
+          )
+          .then((results) =>
           results.length === slice.length
             ? results
             : slice.map((task) => ({ docId: task.docId, ok: false as const, reason: "worker" })),

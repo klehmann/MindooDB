@@ -397,6 +397,9 @@ interface BulkExtraction {
  */
 const BULK_PREFETCH_WINDOW_DOCS = 256;
 
+/** Documents of a bulk window prepared at the same time (see materializeWindowInPool). */
+const BULK_PREPARE_CONCURRENCY = 16;
+
 /** Smallest prefetch window worth sending to the materialization pool. */
 const BULK_MATERIALIZE_MIN_DOCS = 8;
 
@@ -15472,15 +15475,26 @@ export class BaseMindooDB implements MindooDB {
     const trustedAuthors = new Map<string, boolean>();
     const built: Array<{ docId: string; task: MaterializeTask; entries: StoreEntry[]; snapshot: StoreEntry | null }> = [];
     const rest: string[] = [];
-    for (const docId of docIds) {
-      if (docId === DB_SETUP_DOC_ID) {
-        rest.push(docId);
-        continue;
-      }
-      const prepared = await this.buildMaterializeTask(docId, bulk, trustedAuthors).catch(() => null);
-      if (prepared) built.push({ docId, ...prepared });
+    // All documents of the window at once: with an asynchronous store
+    // (IndexedDB) the per-document reads would otherwise wait one after the
+    // other, and the workers with them.
+    const prepared: Array<Awaited<ReturnType<BaseMindooDB["buildMaterializeTask"]>>> = new Array(docIds.length).fill(null);
+    let next = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(BULK_PREPARE_CONCURRENCY, docIds.length) }, async () => {
+        while (next < docIds.length) {
+          const index = next++;
+          const docId = docIds[index];
+          if (docId === DB_SETUP_DOC_ID) continue;
+          prepared[index] = await this.buildMaterializeTask(docId, bulk, trustedAuthors).catch(() => null);
+        }
+      }),
+    );
+    docIds.forEach((docId, index) => {
+      const task = prepared[index];
+      if (task) built.push({ docId, ...task });
       else rest.push(docId);
-    }
+    });
     if (built.length === 0) return rest;
     // Not awaited: the iteration goes on with the documents before this
     // window while the workers run, and waits per document (bulk.pending).
