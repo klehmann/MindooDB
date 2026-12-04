@@ -787,6 +787,17 @@ export { DEFAULT_KNOCK_TICKET_MAX_USES } from "./guestTickets";
 
 // Guests in calls (docs/accesscontrol.md §6.15)
 export {
+  openLiveSubChannel,
+  isLiveSubChannelName,
+  LIVE_SUB_MAX_AGE_MS,
+  LIVE_SUB_MAX_PAYLOAD_BYTES,
+  type LiveSubChannel,
+  type LiveSubMessage,
+  type LiveSubSender,
+  type LiveSubChannelState,
+  type LiveSubTransport,
+} from "./live/LiveSubChannel";
+export {
   GUEST_ADMISSION_DOC_ID_PREFIX,
   GUEST_ADMISSION_REVOCATION_DOC_ID_PREFIX,
   GUEST_ADMISSION_FORM,

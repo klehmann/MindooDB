@@ -21,6 +21,13 @@ import type { CryptoAdapter } from "../core/crypto/CryptoAdapter";
 import { authChallengeSigningBytes } from "../core/crypto/AuthChallenge";
 import type { StoreLiveEvent } from "../core/appendonlystores/network/types";
 import { HttpTransport } from "../appendonlystores/network/HttpTransport";
+import {
+  decodeLiveSubEnvelope,
+  encodeLiveSubEnvelope,
+  liveSubSigningBytes,
+  LIVE_SUB_MAX_AGE_MS,
+  type LiveSubEnvelope,
+} from "../core/live/LiveSubChannel";
 import { StoreKind } from "../core/types";
 
 function toBase64(bytes: Uint8Array): string {
@@ -216,6 +223,8 @@ export class GuestLiveChannel {
       /** The current token (knock session or admitted guest). */
       token: () => string | Promise<string>;
       cryptoAdapter: CryptoAdapter;
+      /** The guest's own keys: every message is signed with them (members check it). */
+      keys?: GuestCallKeys;
     },
   ) {
     this.clientId = Array.from(options.cryptoAdapter.getRandomValues(new Uint8Array(12)), (byte) =>
@@ -245,8 +254,43 @@ export class GuestLiveChannel {
     });
   }
 
-  /** Publish bytes (already sealed by the caller) on `channel`, optionally to one stream. */
+  /**
+   * Publish the app's bytes (already sealed by the caller) on `channel`,
+   * optionally to one stream. With `keys` the bytes go in a signed envelope
+   * (what members' Haven checks, `openLiveSubChannel`); without, they go as
+   * they are (tests of the transport).
+   */
   async publish(payload: Uint8Array, options: { channel: string; to?: string }): Promise<void> {
-    await this.transport.publishLive(await this.options.token(), toBase64(payload), this.clientId, options);
+    let wire = payload;
+    if (this.options.keys) {
+      const at = Date.now();
+      const signature = await signAsGuest(
+        this.options.cryptoAdapter,
+        this.options.keys,
+        liveSubSigningBytes(this.options.dbId, options.channel, at, payload),
+      );
+      const envelope: LiveSubEnvelope = { v: 1, k: this.options.keys.signingPublicKey, s: toBase64(signature), at, p: toBase64(payload) };
+      wire = encodeLiveSubEnvelope(envelope);
+    }
+    await this.transport.publishLive(await this.options.token(), toBase64(wire), this.clientId, options);
+  }
+
+  /**
+   * Open a signed message received here: checks the signature over database,
+   * channel, time and payload and the age. Returns the signer's key (compare
+   * it with the keys the member who let you in named) or null.
+   */
+  async open(event: StoreLiveEvent): Promise<{ signingKey: string; payload: Uint8Array; sentAt: number } | null> {
+    if (event.dbId !== this.options.dbId || !event.channel) return null;
+    const envelope = decodeLiveSubEnvelope(event.payload);
+    if (!envelope || Math.abs(Date.now() - envelope.at) > LIVE_SUB_MAX_AGE_MS) return null;
+    const payload = fromBase64(envelope.p);
+    const ok = await verifyGuestSignature(
+      this.options.cryptoAdapter,
+      envelope.k,
+      liveSubSigningBytes(this.options.dbId, event.channel, envelope.at, payload),
+      fromBase64(envelope.s),
+    ).catch(() => false);
+    return ok ? { signingKey: envelope.k, payload, sentAt: envelope.at } : null;
   }
 }

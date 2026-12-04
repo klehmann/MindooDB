@@ -26,6 +26,7 @@ import {
   signInAdmittedGuest,
 } from "../guest";
 import type { StoreLiveEvent } from "../core/appendonlystores/network/types";
+import { openLiveSubChannel, type LiveSubMessage } from "../core/live/LiveSubChannel";
 import {
   StoreKind,
   USER_DIRECTORY_DB_ID,
@@ -344,5 +345,63 @@ describe("guests in calls on a real server (HTTP)", () => {
     await t.directory.setDefaultAccessPolicy!({ disableAllAccessChecksAndPolicies: true, guestMeetings: "off" }, t.adminKey, PASSWORD);
     await t.pushDirectory();
     await expect(signIn("4711abc")).rejects.toThrow(/switched off/);
+  });
+
+  test("signed sub-channel messages: members see who knocked and which guest speaks; forgeries are dropped", async () => {
+    const t = await setup();
+    const ticket = await knockTicket(t);
+    const karstenRemote = (await t.karsten.connectToServer(baseUrl, ROOM)) as ClientNetworkContentAddressedStore;
+    const lobby = openLiveSubChannel(t.karsten, karstenRemote, { dbId: ROOM, channel: "lobby" });
+    const call = openLiveSubChannel(t.karsten, karstenRemote, { dbId: ROOM, channel: "call:c2" });
+    const atLobby: LiveSubMessage[] = [];
+    const atCall: LiveSubMessage[] = [];
+    lobby.onMessage((m) => atLobby.push(m));
+    call.onMessage((m) => atCall.push(m));
+    await until(() => lobby.state === "connected" && call.state === "connected");
+
+    const keys = await createGuestCallKeys(crypto);
+    const knock = await GuestTicketSession.signIn({ serverUrl: baseUrl, tenantId: t.tenantId, privateKeyPkcs8: ticket.privateKeyPkcs8!, pin: "", cryptoAdapter: crypto });
+    const guestLobby = new GuestLiveChannel({ serverUrl: baseUrl, tenantId: t.tenantId, dbId: ROOM, token: () => knock.token, cryptoAdapter: crypto, keys });
+    const atGuest: StoreLiveEvent[] = [];
+    const abort = new AbortController();
+    let open = false;
+    void guestLobby.listen((e) => atGuest.push(e), { signal: abort.signal, onOpen: () => (open = true) }).catch(() => undefined);
+    await until(() => open);
+
+    await guestLobby.publish(bytes("knock knock"), { channel: "lobby" });
+    await until(() => atLobby.length === 1);
+    expect(atLobby[0]!.sender).toEqual({ kind: "knock", ticketId: ticket.ticketId });
+    expect(atLobby[0]!.signingKey).toBe(keys.signingPublicKey);
+    expect(Buffer.from(atLobby[0]!.payload).toString()).toBe("knock knock");
+    expect(atCall).toHaveLength(0);
+
+    // Karsten's answer is signed with his device key; the guest checks it.
+    await lobby.send(bytes("come in"), { to: atLobby[0]!.stream });
+    await until(() => atGuest.length === 1);
+    const answer = await guestLobby.open(atGuest[0]!);
+    expect(answer && Buffer.from(answer.payload).toString()).toBe("come in");
+    expect(answer!.signingKey).toBe((await t.karsten.getCurrentUserId()).userSigningPublicKey);
+    abort.abort();
+
+    const directory = (await t.karsten.openDirectory()) as MindooTenantDirectory;
+    const admission = await directory.createGuestAdmission!({ ticketId: ticket.ticketId, guestSigningKey: keys.signingPublicKey, guestEncryptionKey: keys.encryptionPublicKey });
+    await push(t.karsten, USER_DIRECTORY_DB_ID);
+    const admitted = await signInAdmittedGuest({ serverUrl: baseUrl, tenantId: t.tenantId, keys, cryptoAdapter: crypto });
+    const guestCall = new GuestLiveChannel({ serverUrl: baseUrl, tenantId: t.tenantId, dbId: ROOM, token: () => admitted.token, cryptoAdapter: crypto, keys });
+    await guestCall.publish(bytes("hello from the guest"), { channel: "call:c2" });
+    await until(() => atCall.length === 1);
+    expect(atCall[0]!.sender).toEqual({ kind: "guest", admissionId: admission.admissionId });
+
+    // Same token, another key: the envelope does not match the admission, the message is dropped.
+    const impostor = new GuestLiveChannel({ serverUrl: baseUrl, tenantId: t.tenantId, dbId: ROOM, token: () => admitted.token, cryptoAdapter: crypto, keys: await createGuestCallKeys(crypto) });
+    await impostor.publish(bytes("I am Karsten"), { channel: "call:c2" });
+    // Raw bytes without a signature are dropped too.
+    await new GuestLiveChannel({ serverUrl: baseUrl, tenantId: t.tenantId, dbId: ROOM, token: () => admitted.token, cryptoAdapter: crypto }).publish(bytes("raw"), { channel: "call:c2" });
+    await guestCall.publish(bytes("second"), { channel: "call:c2" });
+    await until(() => atCall.length === 2);
+    expect(Buffer.from(atCall[1]!.payload).toString()).toBe("second");
+
+    lobby.close();
+    call.close();
   });
 });
