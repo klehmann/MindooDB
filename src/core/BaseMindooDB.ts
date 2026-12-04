@@ -5,8 +5,11 @@ import { MindooFilingStore, type FilingStoreOptions } from "./filing/MindooFilin
 import type { FilingIndex } from "./filing/FilingIndex";
 import { Automerge } from "./automerge-adapter";
 import { applyChangesInSlices } from "./applyChangesInSlices";
+import type { MaterializeEntry, MaterializeResult, MaterializeTask } from "./materialize/materializeCore";
+import type { ResolvedSummaryConfig } from "./indexing/summary/types";
 import {
   assertDocumentLoadWithinBudget,
+  getDocumentLoadBudget,
   estimateDocumentLoad,
   isDocumentTooLargeError,
 } from "./documentLoadGuard";
@@ -375,6 +378,25 @@ const MATERIALIZATION_PREFETCH_MAX_IDS = 5_000;
  * costs one request per 1000 entries, so it repays itself after a handful of
  * per-document scans.
  */
+/** A bulk pass (summary build) whose windows may be materialized in workers. */
+interface BulkExtraction {
+  summary: ResolvedSummaryConfig;
+  /** Prepared summary entries per document, taken by the iteration. */
+  results: Map<string, { changeSeq: number; value: unknown }>;
+  /** Documents of windows still in the pool: the iteration waits for these. */
+  pending: Map<string, Promise<void>>;
+}
+
+/**
+ * Prefetch window of a bulk pass with a materialization pool. Larger than the
+ * regular window: its results are summary entries, not documents in L1, and
+ * the workers get enough per message.
+ */
+const BULK_PREFETCH_WINDOW_DOCS = 256;
+
+/** Smallest prefetch window worth sending to the materialization pool. */
+const BULK_MATERIALIZE_MIN_DOCS = 8;
+
 const METADATA_WARMUP_MIN_UNCOVERED_DOCS = 8;
 /**
  * Backoff before retrying a rate-limited prefetch request when the server
@@ -15345,14 +15367,178 @@ export class BaseMindooDB implements MindooDB {
    *
    * Returns the number of documents prefetched.
    */
+  /** Bulk passes may materialize in workers outside the builtin databases (their load rules need the directory). */
+  private bulkMaterializationAllowed(): boolean {
+    const dbId = this.store.getId();
+    return (
+      !this._isAdminOnlyDb &&
+      dbId !== DIRECTORY_DB_ID &&
+      dbId !== USER_DIRECTORY_DB_ID &&
+      dbId !== JOIN_REQUESTS_DB_ID
+    );
+  }
+
+  /**
+   * The worker task for one document of a bulk pass, or `null` when it has
+   * to be loaded the usual way: cached already, sealed without a key, an
+   * author the directory does not trust (yet), an entry the builtin rules
+   * would skip, missing entries. Decides in this thread everything that
+   * needs the store, the directory or the KeyBag, like the fast path of
+   * loadDocumentUncoalesced.
+   */
+  private async buildMaterializeTask(
+    docId: string,
+    summary: ResolvedSummaryConfig,
+    trustedAuthors: Map<string, boolean>,
+  ): Promise<{ task: MaterializeTask; entries: StoreEntry[]; snapshot: StoreEntry | null } | null> {
+    if (this.docCache.has(docId) || this.l2Prefetched.get(docId)) return null;
+    const allEntryMetadata = this.peekScannedEntryMetadata(docId) ?? (await this.scanAllMetadata(this.store, { docId }));
+    if (allEntryMetadata.length === 0) return null;
+    const loadKeyId =
+      allEntryMetadata.find((em) => em.entryType === "doc_create")?.decryptionKeyId ?? allEntryMetadata[0].decryptionKeyId;
+    await this.ingestSealed(loadKeyId, allEntryMetadata);
+    if (isSealedKeyId(loadKeyId) && !(await this.tenant.hasDecryptionKey(loadKeyId))) return null;
+
+    const plan = computeDocumentMaterializationPlan(docId, allEntryMetadata);
+    const ids = [...(plan.snapshotEntryId ? [plan.snapshotEntryId] : []), ...plan.entryIdsToApply];
+    const stored = await this.fetchEntries(ids);
+    const byId = new Map(stored.map((entry) => [entry.id, entry]));
+    const snapshot = plan.snapshotEntryId ? byId.get(plan.snapshotEntryId) ?? null : null;
+    if (plan.snapshotEntryId && !snapshot) return null;
+    const entries: StoreEntry[] = [];
+    for (const id of plan.entryIdsToApply) {
+      const entry = byId.get(id);
+      if (!entry) return null;
+      entries.push(entry);
+    }
+
+    const toInput = async (entry: StoreEntry): Promise<MaterializeEntry | null> => {
+      if (await this.shouldSkipLoadedEntryForBuiltin(entry)) return null;
+      let trusted = trustedAuthors.get(entry.createdByPublicKey);
+      if (trusted === undefined) {
+        trusted = (await this.getOrImportPublicKey(entry.createdByPublicKey)) !== null;
+        trustedAuthors.set(entry.createdByPublicKey, trusted);
+      }
+      if (!trusted) return null;
+      const { encryptedData, ...meta } = entry;
+      return { meta, data: encryptedData, requireMetadataSignature: await this.requiresMetadataSignature(entry) };
+    };
+    const snapshotInput = snapshot ? await toInput(snapshot) : undefined;
+    if (snapshot && !snapshotInput) return null;
+    const entryInputs: MaterializeEntry[] = [];
+    for (const entry of entries) {
+      const input = await toInput(entry);
+      if (!input) return null;
+      entryInputs.push(input);
+    }
+
+    const keys: Record<string, Uint8Array[]> = {};
+    for (const keyId of new Set([...(snapshot ? [snapshot] : []), ...entries].map((e) => e.decryptionKeyId))) {
+      const versions = await this.tenant.getDecryptionKeyVersions(keyId);
+      if (versions.length === 0) return null;
+      keys[keyId] = versions;
+    }
+    return {
+      task: {
+        docId,
+        ...(snapshotInput ? { snapshot: snapshotInput } : {}),
+        entries: entryInputs,
+        keys,
+        summary,
+        loadBudget: getDocumentLoadBudget(),
+      },
+      entries,
+      snapshot,
+    };
+  }
+
+  /**
+   * Materializes a prefetch window of a bulk pass in the tenant's
+   * materialization pool: the summary fields come back, the documents are
+   * not loaded in this thread (and not cached, like the scan loads of an index
+   * build). Returns the documents that still have to be loaded here.
+   */
+  private async materializeWindowInPool(
+    docIds: string[],
+    changeSeqs: Map<string, number>,
+    bulk: BulkExtraction,
+  ): Promise<string[]> {
+    const pool = this.tenant.getMaterializationPool();
+    if (!pool || docIds.length < BULK_MATERIALIZE_MIN_DOCS || (await this.isAclEnforced())) return docIds;
+    const trustedAuthors = new Map<string, boolean>();
+    const built: Array<{ docId: string; task: MaterializeTask; entries: StoreEntry[]; snapshot: StoreEntry | null }> = [];
+    const rest: string[] = [];
+    for (const docId of docIds) {
+      if (docId === DB_SETUP_DOC_ID) {
+        rest.push(docId);
+        continue;
+      }
+      const prepared = await this.buildMaterializeTask(docId, bulk.summary, trustedAuthors).catch(() => null);
+      if (prepared) built.push({ docId, ...prepared });
+      else rest.push(docId);
+    }
+    if (built.length === 0) return rest;
+    // Not awaited: the iteration goes on with the documents before this
+    // window while the workers run, and waits per document (bulk.pending).
+    // Documents the pool cannot do are loaded on demand when it gets there.
+    const running = pool
+      .run(built.map((item) => item.task))
+      .then((results) => this.applyPoolResults(built, results, changeSeqs, bulk))
+      .catch((err) => {
+        this.logger.warn(`Materialization pool failed for a window:`, err);
+      });
+    for (const item of built) bulk.pending.set(item.docId, running);
+    return rest;
+  }
+
+  private applyPoolResults(
+    built: Array<{ docId: string; entries: StoreEntry[]; snapshot: StoreEntry | null }>,
+    results: MaterializeResult[],
+    changeSeqs: Map<string, number>,
+    bulk: BulkExtraction,
+  ): void {
+    results.forEach((result, index) => {
+      const item = built[index];
+      if (!result || !result.ok) {
+        return;
+      }
+      for (const id of result.invalidEntryIds) {
+        this.logger.warn(`Invalid signature for entry ${id}, skipping`);
+      }
+      if (item.snapshot) this.registerSnapshotHeadHashMappings(item.snapshot);
+      for (const id of result.appliedEntryIds) {
+        const parsed = parseDocEntryId(id);
+        if (parsed) this.registerAutomergeHashMapping(item.docId, parsed.automergeHash, id);
+      }
+      this.takeScannedEntryMetadata(item.docId);
+      const lastEntry = item.entries.length > 0 ? item.entries[item.entries.length - 1] : null;
+      const allMeta = [...(item.snapshot ? [item.snapshot] : []), ...item.entries];
+      const createEntry = allMeta.find((entry) => entry.entryType === "doc_create");
+      const changeSeq = changeSeqs.get(item.docId) ?? 0;
+      bulk.results.set(item.docId, {
+        changeSeq,
+        value: {
+          changeSeq,
+          fields: result.summaryFields ?? {},
+          lastModified: result.payloadLastModified || (lastEntry ? lastEntry.createdAt : semanticNow()),
+          decryptionKeyId: createEntry ? createEntry.decryptionKeyId : this.index.get(item.docId)?.decryptionKeyId ?? "default",
+        },
+      });
+    });
+  }
+
   private async prefetchIterationWindow(
     iteration: ChangefeedReader<DocumentIndexEntry>,
     lookahead: { reader: ChangefeedReader<DocumentIndexEntry> | null },
     idPrefix?: readonly string[],
     persist: boolean = true,
     preparedDocument?: (docId: string, changeSeq: number) => unknown,
+    bulk?: BulkExtraction,
   ): Promise<number> {
-    const windowSize = this.iteratePrefetchWindowDocs;
+    const windowSize =
+      bulk && this.iteratePrefetchWindowDocs > 0
+        ? Math.max(this.iteratePrefetchWindowDocs, BULK_PREFETCH_WINDOW_DOCS)
+        : this.iteratePrefetchWindowDocs;
     if (windowSize <= 0) {
       return 0;
     }
@@ -15368,6 +15554,7 @@ export class BaseMindooDB implements MindooDB {
     }
 
     const docIds: string[] = [];
+    const changeSeqs = new Map<string, number>();
     const seen = new Set<string>();
     // Look ahead a bounded number of uncached docs so iteration does not
     // materialize the entire remaining changefeed tail up front.
@@ -15387,7 +15574,7 @@ export class BaseMindooDB implements MindooDB {
         continue;
       }
       const docId = entry.docId;
-      if (seen.has(docId) || this.docCache.has(docId)) {
+      if (seen.has(docId) || this.docCache.has(docId) || bulk?.pending.has(docId) || bulk?.results.has(docId)) {
         continue;
       }
       // The iteration will not load documents its caller already prepared.
@@ -15396,6 +15583,7 @@ export class BaseMindooDB implements MindooDB {
       }
       seen.add(docId);
       docIds.push(docId);
+      changeSeqs.set(docId, entry.changeSeq);
     }
 
     if (docIds.length === 0) {
@@ -15428,9 +15616,17 @@ export class BaseMindooDB implements MindooDB {
       this.materializationEntryBuffer = null;
     }
     const prefetchedL2 = await this.prefetchL2Records(docIds);
+    let toLoad = docIds;
+    if (bulk) {
+      try {
+        toLoad = await this.materializeWindowInPool(docIds, changeSeqs, bulk);
+      } catch (err) {
+        this.logger.warn(`Materializing a prefetch window in workers failed:`, err);
+      }
+    }
     try {
       await Promise.all(
-        docIds.map((docId) =>
+        toLoad.map((docId) =>
           this.loadDocumentInternal(docId, persist).catch((err) => {
             this.logger.warn(`Failed to prefetch document ${docId}:`, err);
             return null;
@@ -15978,6 +16174,11 @@ export class BaseMindooDB implements MindooDB {
     const idPrefix = this.normalizeIdPrefixFilter(options?.idPrefix);
     const persistLoaded = options?.persistLoadedDocuments !== false;
     const preparedDocument = options?.preparedDocument;
+    const pool = this.tenant.getMaterializationPool();
+    const bulk: BulkExtraction | undefined =
+      pool && options?.bulkSummary && this.bulkMaterializationAllowed()
+        ? { summary: options.bulkSummary as ResolvedSummaryConfig, results: new Map(), pending: new Map() }
+        : undefined;
     this.logger.debug(
       `Starting iteration from cursor ${JSON.stringify(actualCursor)}`,
     );
@@ -16001,6 +16202,7 @@ export class BaseMindooDB implements MindooDB {
         idPrefix,
         persistLoaded,
         preparedDocument,
+        bulk,
       );
     };
     await prefetchAhead();
@@ -16054,7 +16256,17 @@ export class BaseMindooDB implements MindooDB {
           continue;
         }
 
-        const prepared = preparedDocument?.(entry.docId, entry.changeSeq);
+        let prepared = preparedDocument?.(entry.docId, entry.changeSeq);
+        const waiting = bulk?.pending.get(entry.docId);
+        if (waiting) {
+          await waiting;
+          bulk!.pending.delete(entry.docId);
+        }
+        const extracted = bulk?.results.get(entry.docId);
+        if (extracted) {
+          bulk!.results.delete(entry.docId);
+          if (prepared === undefined && extracted.changeSeq === entry.changeSeq) prepared = extracted.value;
+        }
         if (prepared !== undefined) {
           // The caller extracted this state when it was written: no load.
           yieldedDocuments++;

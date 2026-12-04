@@ -1,0 +1,198 @@
+/**
+ * The CPU-heavy part of loading a document, without access to the store, the
+ * directory or the tenant: check each entry's content hash and signature,
+ * decrypt it, apply it to Automerge, and extract what an index needs (summary
+ * fields). Everything that needs the database (which entries, whether an
+ * author is trusted, which keys) is decided before, in the main thread, and
+ * passed in. Runs in a worker (see MaterializationPool) or inline.
+ *
+ * Mirrors the fast path of BaseMindooDB.loadDocumentUncoalesced. Whatever
+ * that path would handle specially (snapshot whose heads do not match, a key
+ * that does not decrypt, a document over the load budget) is reported as
+ * `ok: false`, and the caller loads the document the usual way.
+ */
+import { Automerge } from "../automerge-adapter";
+import { applyChangesInSlices } from "../applyChangesInSlices";
+import { assertDocumentLoadWithinBudget, getDocumentLoadBudget, setDocumentLoadBudget } from "../documentLoadGuard";
+import { verifyEntrySignatureWithImportedKey } from "../crypto/EntrySignature";
+import { computeContentHash } from "../utils/idGeneration";
+import { snapshotHeadsMatch } from "../accesscontrol/materializationGuard";
+import { extractSummaryFields } from "../indexing/summary/extractSummaryFields";
+import type { ResolvedSummaryConfig } from "../indexing/summary/types";
+import type { StoreEntryMetadata } from "../types";
+import { automergeDocToJs } from "./automergeToJs";
+
+/** One store entry to verify, decrypt and apply. */
+export interface MaterializeEntry {
+  meta: StoreEntryMetadata;
+  /** The encrypted payload as stored. */
+  data: Uint8Array;
+  /** The tenant's storage-format floor for this entry (BaseMindooDB.requiresMetadataSignature). */
+  requireMetadataSignature: boolean;
+}
+
+export interface MaterializeTask {
+  docId: string;
+  /** A snapshot the planner chose; its heads must match the declared ones. */
+  snapshot?: MaterializeEntry;
+  /** Entries to apply (after the snapshot), in plan order. */
+  entries: MaterializeEntry[];
+  /** Symmetric key versions per decryptionKeyId, newest first. */
+  keys: Record<string, Uint8Array[]>;
+  /** Extract the summary fields with this configuration. */
+  summary?: ResolvedSummaryConfig;
+  /** The process's document load budget (setDocumentLoadBudget), in bytes. */
+  loadBudget?: number | null;
+}
+
+export type MaterializeResult =
+  | {
+      docId: string;
+      ok: true;
+      /** Entry ids applied (snapshot first), for the automerge-hash mapping. */
+      appliedEntryIds: string[];
+      /** Entries skipped because the hash or signature did not verify. */
+      invalidEntryIds: string[];
+      /** `_lastModified` of the payload, if set. */
+      payloadLastModified?: number;
+      summaryFields?: Record<string, unknown>;
+    }
+  | { docId: string; ok: false; reason: string };
+
+export interface MaterializeDeps {
+  subtle: SubtleCrypto;
+  /** Imported Ed25519 verify keys per PEM (kept between tasks). */
+  verifyKeys?: Map<string, Promise<CryptoKey>>;
+  /** Imported AES keys per raw key (kept between tasks). */
+  aesKeys?: Map<string, Promise<CryptoKey>>;
+}
+
+function pemToBytes(pem: string): ArrayBuffer {
+  const base64 = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
+function bytesKey(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+function verifyKey(deps: MaterializeDeps, pem: string): Promise<CryptoKey> {
+  const cache = deps.verifyKeys;
+  let key = cache?.get(pem);
+  if (!key) {
+    key = deps.subtle.importKey("spki", pemToBytes(pem), { name: "Ed25519" }, false, ["verify"]);
+    cache?.set(pem, key);
+  }
+  return key;
+}
+
+function aesKey(deps: MaterializeDeps, raw: Uint8Array): Promise<CryptoKey> {
+  const cache = deps.aesKeys;
+  const id = cache ? bytesKey(raw) : "";
+  let key = cache?.get(id);
+  if (!key) {
+    key = deps.subtle.importKey("raw", raw.slice(), { name: "AES-GCM" }, false, ["decrypt"]);
+    cache?.set(id, key);
+  }
+  return key;
+}
+
+async function verifyEntry(deps: MaterializeDeps, entry: MaterializeEntry): Promise<boolean> {
+  if ((await computeContentHash(entry.data, deps.subtle)) !== entry.meta.contentHash) return false;
+  const key = await verifyKey(deps, entry.meta.createdByPublicKey);
+  return verifyEntrySignatureWithImportedKey(entry.meta, entry.data, key, deps.subtle, {
+    requireMetadataSignature: entry.requireMetadataSignature,
+  });
+}
+
+/** BaseMindooTenant.decryptPayload with the key versions passed in. */
+async function decryptEntry(
+  deps: MaterializeDeps,
+  entry: MaterializeEntry,
+  keys: Record<string, Uint8Array[]>,
+): Promise<Uint8Array | null> {
+  const payload = entry.data;
+  if (payload.length < 12) return null;
+  const iv = payload.slice(0, 12);
+  const encrypted = payload.slice(12);
+  for (const raw of keys[entry.meta.decryptionKeyId] ?? []) {
+    try {
+      const key = await aesKey(deps, raw);
+      const plain = await deps.subtle.decrypt({ name: "AES-GCM", iv, tagLength: 128 }, key, encrypted);
+      return new Uint8Array(plain);
+    } catch {
+      // another version of the key
+    }
+  }
+  return null;
+}
+
+export async function materializeDocument(task: MaterializeTask, deps: MaterializeDeps): Promise<MaterializeResult> {
+  const { docId } = task;
+  const fail = (reason: string): MaterializeResult => ({ docId, ok: false, reason });
+  const previousBudget = getDocumentLoadBudget();
+  if (task.loadBudget !== undefined) setDocumentLoadBudget(task.loadBudget);
+  try {
+    const appliedEntryIds: string[] = [];
+    let doc: unknown;
+    let snapshotBytes: Uint8Array | null = null;
+    if (task.snapshot) {
+      if (!(await verifyEntry(deps, task.snapshot))) return fail("snapshot-signature");
+      const plain = await decryptEntry(deps, task.snapshot, task.keys);
+      if (!plain) return fail("key");
+      assertDocumentLoadWithinBudget(docId, plain, []);
+      doc = Automerge.load(plain);
+      if (!snapshotHeadsMatch(Automerge.getHeads(doc as never), task.snapshot.meta.snapshotHeadHashes)) {
+        return fail("snapshot-heads");
+      }
+      snapshotBytes = plain;
+      appliedEntryIds.push(task.snapshot.meta.id);
+    } else {
+      doc = Automerge.init();
+    }
+
+    const verified = await Promise.all(task.entries.map((entry) => verifyEntry(deps, entry)));
+    const invalidEntryIds = task.entries.filter((_, i) => !verified[i]).map((entry) => entry.meta.id);
+    const toApply = task.entries.filter((_, i) => verified[i]);
+    // Concurrently: WebCrypto answers asynchronously (Node: on its thread pool),
+    // so awaiting one entry after the other would mostly wait.
+    const decrypted = await Promise.all(toApply.map((entry) => decryptEntry(deps, entry, task.keys)));
+    if (decrypted.some((plain) => !plain)) return fail("key");
+    const changes = decrypted as Uint8Array[];
+    appliedEntryIds.push(...toApply.map((entry) => entry.meta.id));
+    if (changes.length > 0) {
+      assertDocumentLoadWithinBudget(docId, snapshotBytes, changes);
+      doc = applyChangesInSlices(doc as never, changes);
+    }
+
+    // As BaseMindooDB: `_lastModified` from the Automerge document itself.
+    const lastModified = (doc as { _lastModified?: unknown })._lastModified;
+    const data = task.summary ? automergeDocToJs(doc) : {};
+    return {
+      docId,
+      ok: true,
+      appliedEntryIds,
+      invalidEntryIds,
+      ...(typeof lastModified === "number" ? { payloadLastModified: lastModified } : {}),
+      ...(task.summary ? { summaryFields: extractSummaryFields(data, task.summary) } : {}),
+    };
+  } catch (error) {
+    return fail(error instanceof Error ? `${error.name}: ${error.message}` : String(error));
+  } finally {
+    if (task.loadBudget !== undefined) setDocumentLoadBudget(previousBudget);
+  }
+}
+
+/**
+ * Materializes `tasks`, results in task order. The crypto of all tasks runs
+ * concurrently (WebCrypto is asynchronous); Automerge work is synchronous and
+ * runs one document at a time anyway.
+ */
+export function materializeDocuments(tasks: MaterializeTask[], deps: MaterializeDeps): Promise<MaterializeResult[]> {
+  return Promise.all(tasks.map((task) => materializeDocument(task, deps)));
+}

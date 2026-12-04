@@ -794,3 +794,15 @@ export {
 
 // Deposit keys of team mailboxes (docs/accesscontrol.md §6.11, "Team databases")
 export { TEAM_SHARES_DOC_ID_PREFIX, TEAM_SHARES_FORM, type TeamSharesRecord } from "./teamShares";
+
+// Materialization in worker threads for bulk passes (summary build), see
+// MindooTenant.setMaterializationPool.
+export { InlineMaterializationPool, type MaterializationPool } from "./materialize/pool";
+export {
+  WorkerMaterializationPool,
+  installMaterializeWorker,
+  type MaterializeWorkerLike,
+  type MaterializeWorkerScope,
+  type WorkerMaterializationPoolOptions,
+} from "./materialize/workerPool";
+export type { MaterializeTask, MaterializeResult } from "./materialize/materializeCore";

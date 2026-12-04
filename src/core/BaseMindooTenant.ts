@@ -1,4 +1,5 @@
 import type { SelfGrantKeyRecord } from "./userkeys/selfGrantKeyRecord";
+import type { MaterializationPool } from "./materialize/pool";
 import { fingerprintPublicKeyPem } from "./userkeys/fingerprint";
 import { INVITATION_DOC_ID_PREFIX, JOIN_REQUESTS_DB_ID } from "./joinrequests/types";
 import {
@@ -1602,6 +1603,31 @@ export class BaseMindooTenant implements MindooTenant {
    * As a side effect, refreshes {@link decryptedTenantKeyCache} to the newest
    * tenant-default version so encryption keeps using the latest key.
    */
+  /**
+   * Every stored version of a document key, newest first (see decryptPayload),
+   * for a materialization worker that decrypts on its own. Empty when the key
+   * is not here.
+   */
+  async getDecryptionKeyVersions(decryptionKeyId: string): Promise<Uint8Array[]> {
+    return this.getDecryptionKeyCandidates(decryptionKeyId);
+  }
+
+  private materializationPool: MaterializationPool | null = null;
+
+  /**
+   * Worker threads for bulk passes of this tenant's databases (the summary
+   * build after a sync or a cold start): documents of such a pass are
+   * verified, decrypted, loaded and extracted there. `null` (the default)
+   * keeps everything in this thread.
+   */
+  setMaterializationPool(pool: MaterializationPool | null): void {
+    this.materializationPool = pool;
+  }
+
+  getMaterializationPool(): MaterializationPool | null {
+    return this.materializationPool;
+  }
+
   private async getDecryptionKeyCandidates(decryptionKeyId: string): Promise<Uint8Array[]> {
     if (isSealedKeyId(decryptionKeyId)) {
       const generations = this.sealedGenerations.get(decryptionKeyId) ?? [];

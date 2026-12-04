@@ -548,7 +548,7 @@ export class DocumentSummaryStore implements ICacheable {
     // Pass 1: incremental changefeed consumption from the main cursor.
     // Documents written locally since the last run were extracted when they
     // were written: the feed hands back that result instead of loading them.
-    const pass1Options = { ...this.scanOptions(), preparedDocument: this.preparedLookup };
+    const pass1Options = { ...this.scanOptions(), preparedDocument: this.preparedLookup, bulkSummary: this.config };
     for await (const { doc, cursor, prepared } of this.db.iterateChangesSince(this.cursor, pass1Options)) {
       if (prepared) {
         this.applyPrepared(doc.getId(), prepared as PreparedSummaryEntry, cursor);
@@ -578,8 +578,15 @@ export class DocumentSummaryStore implements ICacheable {
     while (this.needsBackfill) {
       const generation = this.backfillGeneration;
       let restarted = false;
-      for await (const { doc, cursor } of this.db.iterateChangesSince(this.backfillCursor, this.scanOptions())) {
-        this.applyDocument(doc.getId(), doc, cursor);
+      for await (const { doc, cursor, prepared } of this.db.iterateChangesSince(this.backfillCursor, {
+        ...this.scanOptions(),
+        bulkSummary: this.config,
+      })) {
+        if (prepared) {
+          this.applyPrepared(doc.getId(), prepared as PreparedSummaryEntry, cursor);
+        } else {
+          this.applyDocument(doc.getId(), doc, cursor);
+        }
         if (generation !== this.backfillGeneration) {
           restarted = true;
           break;
