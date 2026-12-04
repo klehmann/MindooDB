@@ -57,6 +57,10 @@
       "default": "./dist/guest/guestLink.js"
     },
     "./reactnative": "./dist/reactnative/index.js",
+    "./materialize-worker": {
+      "import": "./dist/browser/materialize-worker.mjs",
+      "default": "./dist/browser/materialize-worker.mjs"
+    },
     "./sqlite": {
       "types": "./dist/sqlite/index.d.ts",
       "default": "./dist/sqlite/index.js"
@@ -82,7 +86,7 @@
     "mindoodb": "./scripts/cli.js"
   },
   "scripts": {
-    "build": "tsc && node scripts/generate-browser-esm-wrapper.js",
+    "build": "tsc && node scripts/generate-browser-esm-wrapper.js && node scripts/build-materialize-worker.mjs",
     "test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js",
     "test:watch": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --watch",
     "test:stress": "MINDOODB_STRESS_TESTS=1 node --experimental-vm-modules ./node_modules/jest/bin/jest.js --runInBand BasicOnDiskContentAddressedStore.stress",
