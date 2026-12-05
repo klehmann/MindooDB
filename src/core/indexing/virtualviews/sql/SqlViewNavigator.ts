@@ -15,7 +15,7 @@ import type { SqliteExecutor } from "../../../appendonlystores/sqlite/SqliteDriv
 import type { IViewEntryAccessCheck } from "../IViewEntryAccessCheck";
 import type { ViewEntry } from "../ViewEntry";
 import type { ViewNavigator } from "../ViewNavigator";
-import { createScopedDocId, ORIGIN_VIRTUALVIEW, scopedDocIdKey, SelectedOnly, TotalMode, type ScopedDocId } from "../types";
+import { compareValues, createScopedDocId, ORIGIN_VIRTUALVIEW, scopedDocIdKey, SelectedOnly, TotalMode, type ScopedDocId } from "../types";
 import type { ReadEntriesOptions } from "../VirtualViewNavigator";
 import { viewCategoryComponent } from "../viewSortKeys";
 import { decodeViewValues, encodeViewValues, SQL_VIEW_TABLES, SqlViewIndex } from "./SqlViewIndex";
@@ -199,6 +199,14 @@ export interface SqlViewNavigatorOptions {
   withDocuments?: boolean;
   accessCheck?: IViewEntryAccessCheck | null;
   dontShowEmptyCategories?: boolean;
+  /**
+   * Start below this category instead of the top (as `fromCategory` in the
+   * tree): the deepest category found along the path, the top if the first
+   * part is not found.
+   */
+  rootCategoryParts?: unknown[];
+  /** Start below this entry, an entry of this navigator's view (as `fromEntry`). */
+  rootEntry?: ViewEntry;
 }
 
 export class SqlViewNavigator implements ViewNavigator {
@@ -208,6 +216,8 @@ export class SqlViewNavigator implements ViewNavigator {
   private readonly withDocuments: boolean;
   private readonly accessCheck: IViewEntryAccessCheck | null;
   private readonly dontShowEmptyCategories: boolean;
+  private readonly rootCategoryParts: unknown[] | null;
+  private readonly rootEntry: ViewEntry | null;
   private stack: Level[] = [];
   private top: ParentNode | null = null;
   /** Documents selected with their parent categories, resolved before the next read (see select). */
@@ -236,6 +246,8 @@ export class SqlViewNavigator implements ViewNavigator {
     this.withDocuments = options.withDocuments ?? true;
     this.accessCheck = options.accessCheck ?? null;
     this.dontShowEmptyCategories = options.dontShowEmptyCategories ?? false;
+    this.rootCategoryParts = options.rootCategoryParts ?? null;
+    this.rootEntry = options.rootEntry ?? null;
     if (!this.withCategories && !this.withDocuments) {
       throw new Error("Navigator must include categories, documents, or both");
     }
@@ -320,9 +332,47 @@ export class SqlViewNavigator implements ViewNavigator {
   private async topNode(): Promise<ParentNode> {
     if (!this.top) {
       await this.index.init();
-      this.top = await this.parentNode("", null);
+      const root = await this.parentNode("", null);
+      if (this.rootEntry) {
+        const entry =
+          this.rootEntry instanceof SqlViewEntry ? this.rootEntry : await this.entryAtPosition(root, this.rootEntry.getPosition());
+        if (!entry) throw new Error(`View entry ${this.rootEntry.getPositionStr()} is not in this view`);
+        this.top = await this.asParent(entry);
+      } else if (this.rootCategoryParts) {
+        this.top = await this.categoryAlong(root, this.rootCategoryParts);
+      } else {
+        this.top = root;
+      }
     }
     return this.top;
+  }
+
+  /** The entry at a position counted from the view's top. */
+  private async entryAtPosition(root: ParentNode, position: number[]): Promise<SqlViewEntry | null> {
+    let parent = root;
+    let entry: SqlViewEntry | null = null;
+    for (const index of position) {
+      entry = await this.childAt(parent, index);
+      if (!entry) return null;
+      parent = await this.asParent(entry);
+    }
+    return entry;
+  }
+
+  /** The deepest category along `parts` (as the tree's fromCategory compares: String(part) to the value). */
+  private async categoryAlong(root: ParentNode, parts: unknown[]): Promise<ParentNode> {
+    let parent = root;
+    for (const part of parts) {
+      if (!parent.childrenAreCategories) break;
+      const text = String(part);
+      const match = (await this.allChildren(parent)).find((child) => {
+        const value = child.getCategoryValue();
+        return value !== null && value !== undefined && String(value) === text;
+      });
+      if (!match) break;
+      parent = await this.asParent(match);
+    }
+    return parent;
   }
 
   // ===== Child queries (keyset) =====
@@ -871,6 +921,34 @@ export class SqlViewNavigator implements ViewNavigator {
 
   async childCategories(entry: ViewEntry | null, descending = false): Promise<ViewEntry[]> {
     return (await this.childEntries(entry, descending)).filter((child) => child.isCategory());
+  }
+
+  /** Child documents whose first sort column value is in [startKey, endKey] (as the tree compares). */
+  async childDocumentsBetween(entry: ViewEntry | null, startKey: unknown, endKey: unknown, descending = false): Promise<ViewEntry[]> {
+    const column = this.index.layout.sortColumns[0]?.name;
+    return (await this.childDocuments(entry, descending)).filter((child) => {
+      const raw = column === undefined ? null : child.getColumnValue(column);
+      const value = Array.isArray(raw) ? (raw.length > 0 ? raw[0] : null) : (raw ?? null);
+      return compareValues(value, startKey, false) >= 0 && compareValues(value, endKey, false) <= 0;
+    });
+  }
+
+  /** Child documents whose first sort column value is `key` (exact) or starts with it. */
+  async childDocumentsByKey(entry: ViewEntry | null, key: string, isExact: boolean, descending = false): Promise<ViewEntry[]> {
+    return this.childDocumentsBetween(entry, key, isExact ? key : key + String.fromCharCode(0xffff), descending);
+  }
+
+  /** Child categories whose value is in [startKey, endKey]. */
+  async childCategoriesBetween(entry: ViewEntry | null, startKey: unknown, endKey: unknown, descending = false): Promise<ViewEntry[]> {
+    return (await this.childCategories(entry, descending)).filter((child) => {
+      const value = child.getCategoryValue();
+      return compareValues(value, startKey, false) >= 0 && compareValues(value, endKey, false) <= 0;
+    });
+  }
+
+  /** Child categories whose value is `key` (exact) or starts with it. */
+  async childCategoriesByKey(entry: ViewEntry | null, key: string, isExact: boolean, descending = false): Promise<ViewEntry[]> {
+    return this.childCategoriesBetween(entry, key, isExact ? key : key + String.fromCharCode(0xffff), descending);
   }
 
   /** Rows of documents sorted by view position (category path, then sort key). */

@@ -33,6 +33,10 @@ export interface ViewNavigator {
   childEntries(entry: ViewEntry | null, descending?: boolean): Promise<ViewEntry[]>;
   childDocuments(entry: ViewEntry | null, descending?: boolean): Promise<ViewEntry[]>;
   childCategories(entry: ViewEntry | null, descending?: boolean): Promise<ViewEntry[]>;
+  childDocumentsBetween(entry: ViewEntry | null, startKey: unknown, endKey: unknown, descending?: boolean): Promise<ViewEntry[]>;
+  childDocumentsByKey(entry: ViewEntry | null, key: string, isExact: boolean, descending?: boolean): Promise<ViewEntry[]>;
+  childCategoriesBetween(entry: ViewEntry | null, startKey: unknown, endKey: unknown, descending?: boolean): Promise<ViewEntry[]>;
+  childCategoriesByKey(entry: ViewEntry | null, key: string, isExact: boolean, descending?: boolean): Promise<ViewEntry[]>;
   getSortedDocIds(origin: string, docIds: Set<string>): Promise<string[]>;
   getSortedDocIdsScoped(scopedDocIds: Set<ScopedDocId>): Promise<ScopedDocId[]>;
 
