@@ -73,6 +73,11 @@ export interface ActivityClassification {
   subjectFields?: Record<string, unknown>;
   /** Business events derived from field changes of the subject. */
   fieldEvents?: ActivityFieldEventRule[];
+  /**
+   * Fields of the changed part itself kept with the event (e.g. the title of
+   * a mind-map node), so a feed line can name what changed inside the subject.
+   */
+  partFieldNames?: string[];
 }
 
 /**
@@ -87,6 +92,8 @@ export interface ActivityClassifier {
   readonly fingerprint: string;
   /** Called once per update run before any {@link classify} (e.g. to bring the summary up to date). */
   prepare?(): Promise<void>;
+  /** Current fields of documents, for {@link ActivityClassification.partFieldNames}. */
+  readFields?(docIds: readonly string[]): Promise<Map<string, Record<string, unknown>>>;
   classify(docIds: readonly string[]): Promise<Map<string, ActivityClassification | null>>;
 }
 
@@ -102,6 +109,8 @@ export interface ActivityEventDoc {
   /** Store entry ids of the document's state after the event (its heads within the event). */
   after: string[];
   entryCount: number;
+  /** The part's fields ({@link ActivityClassification.partFieldNames}) as of the event's last change. */
+  fields?: Record<string, unknown>;
 }
 
 /**

@@ -34,6 +34,7 @@ const rules: ActivityRules = {
 
 - A document that matches a **subject** rule is its own subject. One that matches a **part** rule belongs to the document its `subject` field names. Part chains are followed for up to three steps.
 - `fields` are kept with every event as a snapshot, so a deleted document keeps its title.
+- A part rule's `fields` are kept per changed part (`event.docs[].fields`), so a line can name what changed inside the subject: the nodes of a mind map, for example. A part deleted later keeps the values it had.
 - `report` limits the verbs. The built-in verbs are `create`, `edit`, `delete` and `restore`; part rules add their own (`as`).
 - `events` turn field changes into business events: `to`, `from` or `changed`. `highlight` marks the important ones. Such events are never merged into a session.
 - When several rules match, the first one wins. `mergeActivityRules(owner, ...components)` puts the rules of the app that owns the database first.

@@ -33,6 +33,8 @@ export interface ActivityPartRule {
   subject: string;
   /** Verb every change of the part counts as for the subject (default `edit`). */
   as?: string;
+  /** Fields of the part kept with each event (e.g. a node's `subject`), so a line can name it. */
+  fields?: string[];
 }
 
 /** Declarative feed rules of an app (the `activity` block of haven-app.json, minus rendering). */
@@ -107,6 +109,7 @@ export function activityRuleFields(rules: ActivityRules): string[] {
   for (const rule of rules.parts ?? []) {
     for (const field of Object.keys(rule.match)) fields.add(field);
     fields.add(rule.subject);
+    for (const field of rule.fields ?? []) fields.add(field);
   }
   return [...fields];
 }
@@ -131,6 +134,7 @@ export function createSummaryRuleClassifier(
   return {
     fingerprint: fnv1a(stableJson(rules)),
     prepare: options.prepare,
+    readFields,
     async classify(docIds) {
       const result = new Map<string, ActivityClassification | null>();
       const fieldCache = await readFields(docIds);
@@ -139,8 +143,14 @@ export function createSummaryRuleClassifier(
       const pending = docIds.filter((docId) => fieldCache.has(docId));
 
       // Follow part chains to their subjects.
-      const subjectOf = new Map<string, { subjectDocId: string; partVerb?: string } | null>();
-      let frontier = pending.map((docId) => ({ origin: docId, current: docId, depth: 0, partVerb: undefined as string | undefined }));
+      const subjectOf = new Map<string, { subjectDocId: string; partVerb?: string; partFieldNames?: string[] } | null>();
+      let frontier = pending.map((docId) => ({
+        origin: docId,
+        current: docId,
+        depth: 0,
+        partVerb: undefined as string | undefined,
+        partFieldNames: undefined as string[] | undefined,
+      }));
       while (frontier.length) {
         const missing = frontier.map((step) => step.current).filter((id) => !fieldCache.has(id));
         if (missing.length) for (const [id, fields] of await readFields([...new Set(missing)])) fieldCache.set(id, fields);
@@ -152,7 +162,7 @@ export function createSummaryRuleClassifier(
             continue;
           }
           if (subjects.some((rule) => ruleMatches(rule, step.current, fields))) {
-            subjectOf.set(step.origin, { subjectDocId: step.current, partVerb: step.partVerb });
+            subjectOf.set(step.origin, { subjectDocId: step.current, partVerb: step.partVerb, partFieldNames: step.partFieldNames });
             continue;
           }
           const part = parts.find((rule) => ruleMatches(rule, step.current, fields));
@@ -165,8 +175,9 @@ export function createSummaryRuleClassifier(
             origin: step.origin,
             current: parentId,
             depth: step.depth + 1,
-            // The verb of the part next to the changed document counts.
+            // The verb and fields of the part next to the changed document count.
             partVerb: step.partVerb ?? part.as ?? "edit",
+            partFieldNames: step.depth === 0 ? part.fields : step.partFieldNames,
           });
         }
         frontier = nextFrontier;
@@ -186,6 +197,7 @@ export function createSummaryRuleClassifier(
           subjectFields: pickFields(fields, rule.fields),
         };
         if (target.partVerb) classification.partVerb = target.partVerb;
+        if (target.partFieldNames?.length) classification.partFieldNames = [...target.partFieldNames];
         if (rule.report) classification.report = [...rule.report];
         if (rule.events?.length) classification.fieldEvents = rule.events.map((event) => ({ ...event, when: { ...event.when } }));
         result.set(docId, classification);
