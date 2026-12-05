@@ -128,13 +128,20 @@ interface DeferredOp {
  * (and the caller's ROLLBACK undoes the transaction). Outside transactions
  * every call is one request.
  *
- * Use one executor per caller that runs transactions: statements of two
- * callers on one connection would mix into each other's transactions.
+ * Executors of one transport, scope and connection share the server's
+ * connection: one executor's transaction holds it from BEGIN to
+ * COMMIT/ROLLBACK, and the others wait (as a second SQLite connection waits
+ * for the lock). Without that, two cache stores of one scope (Haven opens
+ * one per tenant session) mixed their statements into each other's
+ * transactions ("cannot start a transaction within a transaction").
  */
 export class RpcSqliteExecutor implements SqliteExecutor {
+  private static readonly locks = new WeakMap<SqlRpcClientTransport, Map<string, ConnectionLock>>();
+
   private readonly scope: string;
   private readonly connection: string;
   private readonly key?: string;
+  private readonly lock: ConnectionLock;
   private inTransaction = false;
   private deferred: DeferredOp[] = [];
 
@@ -145,6 +152,18 @@ export class RpcSqliteExecutor implements SqliteExecutor {
     this.scope = options.scope;
     this.connection = options.connection ?? "main";
     this.key = options.key;
+    let locks = RpcSqliteExecutor.locks.get(transport);
+    if (!locks) {
+      locks = new Map();
+      RpcSqliteExecutor.locks.set(transport, locks);
+    }
+    const id = `${this.scope}\u0000${this.connection}`;
+    let lock = locks.get(id);
+    if (!lock) {
+      lock = new ConnectionLock();
+      locks.set(id, lock);
+    }
+    this.lock = lock;
   }
 
   private static classify(sql: string): "begin" | "end" | null {
@@ -208,32 +227,38 @@ export class RpcSqliteExecutor implements SqliteExecutor {
     const kind = RpcSqliteExecutor.classify(sql);
     if (kind === "begin") {
       // BEGIN goes out with the first statement that needs a round trip.
+      await this.lock.acquire(this);
       this.inTransaction = true;
       this.deferred.push(this.op("exec", sql));
       return;
     }
     if (kind === "end") {
       this.inTransaction = false;
-      if (/^\s*ROLLBACK/i.test(sql)) {
-        // Statements not sent yet need not run; a BEGIN among them means
-        // the server never started the transaction.
-        const begun = !this.deferred.some(({ op }) => RpcSqliteExecutor.classify(op.sql) === "begin");
-        this.deferred = [];
-        if (!begun) return;
-        try {
-          await this.flushWith(this.op("exec", sql));
-        } catch {
-          // A failed statement may have ended the transaction already.
+      try {
+        if (/^\s*ROLLBACK/i.test(sql)) {
+          // Statements not sent yet need not run; a BEGIN among them means
+          // the server never started the transaction.
+          const begun = !this.deferred.some(({ op }) => RpcSqliteExecutor.classify(op.sql) === "begin");
+          this.deferred = [];
+          if (!begun) return;
+          try {
+            await this.flushWith(this.op("exec", sql));
+          } catch {
+            // A failed statement may have ended the transaction already.
+          }
+          return;
         }
-        return;
+        await this.flushWith(this.op("exec", sql));
+      } finally {
+        this.lock.release(this);
       }
-      await this.flushWith(this.op("exec", sql));
       return;
     }
     if (this.inTransaction) {
       this.deferred.push(this.op("exec", sql));
       return;
     }
+    await this.lock.wait(this);
     await this.flushWith(this.op("exec", sql));
   }
 
@@ -243,16 +268,48 @@ export class RpcSqliteExecutor implements SqliteExecutor {
       this.deferred.push(this.op("run", sql, params));
       return { changes: -1 };
     }
+    await this.lock.wait(this);
     return (await this.flushWith(this.op("run", sql, params))) as { changes: number };
   }
 
   async get(sql: string, params?: SqliteValue[]): Promise<Record<string, unknown> | undefined> {
+    if (!this.inTransaction) await this.lock.wait(this);
     const row = await this.flushWith(this.op("get", sql, params));
     return (row ?? undefined) as Record<string, unknown> | undefined;
   }
 
   async all(sql: string, params?: SqliteValue[]): Promise<Record<string, unknown>[]> {
+    if (!this.inTransaction) await this.lock.wait(this);
     return (await this.flushWith(this.op("all", sql, params))) as Record<string, unknown>[];
+  }
+}
+
+/** The server connection of one scope and connection name, as executors share it (see RpcSqliteExecutor). */
+class ConnectionLock {
+  private owner: object | null = null;
+  private waiters: Array<() => void> = [];
+
+  /** Waits until no other executor's transaction holds the connection. */
+  async wait(executor: object): Promise<void> {
+    while (this.owner !== null && this.owner !== executor) {
+      await new Promise<void>((resolve) => this.waiters.push(resolve));
+    }
+  }
+
+  async acquire(executor: object): Promise<void> {
+    // Checked and taken in one step: another woken waiter must not slip in between.
+    while (this.owner !== null && this.owner !== executor) {
+      await new Promise<void>((resolve) => this.waiters.push(resolve));
+    }
+    this.owner = executor;
+  }
+
+  release(executor: object): void {
+    if (this.owner !== executor) return;
+    this.owner = null;
+    const waiting = this.waiters;
+    this.waiters = [];
+    for (const wake of waiting) wake();
   }
 }
 

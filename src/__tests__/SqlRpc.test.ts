@@ -111,6 +111,31 @@ describe("SQL over RPC", () => {
     expect(openedWith).toEqual([{ scope: "tenant-a", connection: "main", key: "00ff" }]);
   });
 
+  it("lets executors of one connection take turns with their transactions", async () => {
+    const { transport } = inProcess();
+    const first = new RpcSqliteExecutor(transport, { scope: "s", connection: "cache" });
+    const second = new RpcSqliteExecutor(transport, { scope: "s", connection: "cache" });
+    await first.exec("CREATE TABLE t (who TEXT, n INTEGER)");
+    // Two cache stores of one scope writing at the same time, each in its own
+    // transaction with a read in the middle (one round trip per step).
+    const writer = async (sql: RpcSqliteExecutor, who: string) => {
+      for (let round = 0; round < 5; round++) {
+        await sql.exec("BEGIN IMMEDIATE");
+        try {
+          await sql.run("INSERT INTO t VALUES (?, ?)", [who, round]);
+          await sql.get("SELECT count(*) AS n FROM t");
+          await sql.run("INSERT INTO t VALUES (?, ?)", [who, round + 100]);
+          await sql.exec("COMMIT");
+        } catch (error) {
+          await sql.exec("ROLLBACK");
+          throw error;
+        }
+      }
+    };
+    await Promise.all([writer(first, "a"), writer(second, "b"), first.get("SELECT 1 AS one")]);
+    expect((await second.get("SELECT count(*) AS n FROM t"))!.n).toBe(20);
+  });
+
   it("sends a transaction's statements together and reports a failing one at COMMIT", async () => {
     const { transport, calls } = inProcess();
     const sql = new RpcSqliteExecutor(transport, { scope: "s" });
