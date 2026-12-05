@@ -1042,6 +1042,10 @@ export class VirtualView {
     if (parent) {
       if (parent.removeChildEntry(entry.getSortKey())) {
         this.markEntryForSiblingIndexFlush(parent);
+        // The category no longer counts below any of its ancestors.
+        for (let ancestor: VirtualViewEntryData | null = parent; ancestor !== null; ancestor = ancestor.getParent()) {
+          ancestor.decrementDescendantCount(true);
+        }
 
         // Remove from lookup
         const scopedKey = scopedDocIdKey(createScopedDocId(entry.origin, entry.docId));
