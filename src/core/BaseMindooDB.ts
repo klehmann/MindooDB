@@ -919,11 +919,20 @@ export class BaseMindooDB implements MindooDB {
   /** Retained entry count across {@link scannedEntryMetadata}. */
   private scannedEntryMetadataSize = 0;
   /**
-   * One bulk metadata scan per instance
+   * One bulk metadata scan per pass over the changefeed
    * ({@link warmScannedEntryMetadataFromStore}); set before the scan runs so
-   * a failed or oversized attempt is not repeated on every window.
+   * a failed or oversized attempt is not repeated on every window. A pass
+   * from the start re-arms it ({@link iterateChangesSince}): the first pass
+   * consumes the retained metadata, and without a new scan every later pass
+   * (a summary or full-text rebuild) would read the store once per document.
    */
   private scannedEntryMetadataWarmed = false;
+  /**
+   * The store held more entries than a warm-up may retain: passes do not
+   * re-arm it, since stores only grow and each attempt would scan up to the
+   * cap for nothing.
+   */
+  private scannedEntryMetadataOversized = false;
 
   /**
    * Entries fetched ahead for a batch of documents about to be materialized
@@ -6150,6 +6159,7 @@ export class BaseMindooDB implements MindooDB {
       }
       scannedEntries += page.entries.length;
       if (scannedEntries > MAX_SCANNED_ENTRY_METADATA_ENTRIES) {
+        this.scannedEntryMetadataOversized = true;
         this.logger.debug(
           `Metadata warm-up skipped: store holds more than ${MAX_SCANNED_ENTRY_METADATA_ENTRIES} entries`,
         );
@@ -16220,6 +16230,12 @@ export class BaseMindooDB implements MindooDB {
     // Starts right after the cursor position.
     const startPosition = this.changefeedPositionForCursor(actualCursor);
     const reader = this.index.reader(startPosition);
+    if (startPosition === null && !this.scannedEntryMetadataOversized) {
+      // A pass over the whole changefeed: allow one store-wide metadata scan
+      // again (see scannedEntryMetadataWarmed). It only runs if a prefetch
+      // window finds documents without retained metadata.
+      this.scannedEntryMetadataWarmed = false;
+    }
 
     let prefetchedDocuments = 0;
     // The prefetch windows walk ahead with their own reader. Kept per
