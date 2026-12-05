@@ -395,9 +395,11 @@ export class ActivityIndex {
 
   private fieldRuleFires(rule: { when: { to?: unknown; from?: unknown; changed?: boolean } }, before: unknown, after: unknown): boolean {
     if (sameValue(before, after)) return false;
-    if (rule.when.to !== undefined) return sameValue(after, rule.when.to);
-    if (rule.when.from !== undefined) return sameValue(before, rule.when.from);
-    return rule.when.changed === true;
+    // `from` and `to` together describe one transition (a lead qualified: lead → open).
+    if (rule.when.to !== undefined && !sameValue(after, rule.when.to)) return false;
+    if (rule.when.from !== undefined && !sameValue(before, rule.when.from)) return false;
+    if (rule.when.to === undefined && rule.when.from === undefined) return rule.when.changed === true;
+    return true;
   }
 
   /**

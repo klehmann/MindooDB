@@ -36,9 +36,9 @@ const rules: ActivityRules = {
 - `fields` are kept with every event as a snapshot, so a deleted document keeps its title.
 - A part rule's `fields` are kept per changed part (`event.docs[].fields`), so a line can name what changed inside the subject: the nodes of a mind map, for example. A part deleted later keeps the values it had.
 - `report` limits the verbs. The built-in verbs are `create`, `edit`, `delete` and `restore`; part rules add their own (`as`).
-- `events` turn field changes into business events: `to`, `from` or `changed`. `highlight` marks the important ones. Such events are never merged into a session.
+- `events` turn field changes into business events: `to`, `from` (both together: one transition, such as `lead` → `open`) or `changed`. `highlight` marks the important ones. Such events are never merged into a session; they come on top of the edit session they happened in.
 - When several rules match, the first one wins. `mergeActivityRules(owner, ...components)` puts the rules of the app that owns the database first.
-- The summary must contain the fields the rules use (`activityRuleFields(rules)`).
+- The summary must contain the fields the rules use (`activityRuleFields(rules)`). Top-level scalars are in it by default. A nested path such as `deal.status` is only there when the database's summary setup includes it (`setSummarySetup({ include: ["deal.status"] })`), and the rules use the same dotted name.
 
 ## Storage
 
