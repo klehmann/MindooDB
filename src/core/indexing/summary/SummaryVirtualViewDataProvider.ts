@@ -21,6 +21,14 @@ import {
 import type { DocumentSummaryEntry, SummaryStorePosition } from "./types";
 import { matchesAnyDocIdPrefix, normalizeDocIdPrefixes, sameIdPrefixes } from "../../utils/idGeneration";
 
+
+/**
+ * Summary entries per batch when the caller sets no `applyBatchSize`: rows
+ * are cheap to compute, and each batch is one transaction of a view kept
+ * in SQLite.
+ */
+const DEFAULT_ROW_BATCH = 2000;
+
 export interface SummaryVirtualViewDataProviderOptions {
   /** Unique origin identifier for this data provider */
   origin: string;
@@ -246,10 +254,23 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
 
     // Keep the underlying summary current first; the expensive part
     // (changefeed consumption) honors the caller's progress/cancel options.
-    await this.summary.update(options);
+    let stopped = false;
+    const onProgress = options?.onProgress;
+    await this.summary.update(
+      onProgress
+        ? {
+            ...options,
+            onProgress: (progress) => {
+              const result = onProgress(progress);
+              if (result === false) stopped = true;
+              return result;
+            },
+          }
+        : options,
+    );
     // Views look at every entry (at least on their first run).
     await this.summary.ensureAllEntries?.();
-    if (options?.signal?.aborted) {
+    if (stopped || options?.signal?.aborted) {
       return;
     }
 
@@ -311,7 +332,6 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     }
 
     const columns = view.getColumns();
-    const change = new VirtualViewDataChange(this.origin);
 
     // Filing changes consumed by this run (re-checked even when their
     // summary entry is unchanged; see onFilingChanges).
@@ -334,64 +354,15 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
       forced.add(docId);
     }
 
+    let change = new VirtualViewDataChange(this.origin);
     if (!this.trackKnownDocIds && !delta) {
       change.resetOrigin = true;
     }
-    for (const entry of this.candidateEntries(forced, delta)) {
-      if (!this.inIdScope(entry.docId)) {
-        // Only reachable for rows restored from a cache built with a
-        // different prefix filter (see importCacheState).
-        if (!this.trackKnownDocIds || this.knownDocIds.has(entry.docId)) {
-          change.removeEntry(entry.docId);
-          this.knownDocIds.delete(entry.docId);
-        }
-        continue;
-      }
-      let evaluationDoc = buildSummaryEvaluationDoc(entry.fields, entry.lastModified);
-      // Mirror the full-text relevance as managed pseudo-fields (like
-      // `_lastModified`), so column/category formulas can grade match
-      // quality: `_textScore` is normalized 0..1 relative to the best hit
-      // of this search run, `_textScoreRaw` is the engine's raw score.
-      // Copy before extending — buildSummaryEvaluationDoc may return the
-      // stored field map itself.
-      if (textScores !== null && textScores.has(entry.docId)) {
-        evaluationDoc = {
-          ...evaluationDoc,
-          _textScore: textScores.get(entry.docId),
-          _textScoreRaw: textScoresRaw!.get(entry.docId),
-        };
-      }
-      const context: ExpressionEvaluationContext = {
-        doc: evaluationDoc,
-        values: {},
-        origin: this.origin,
-        docId: entry.docId,
-        lastModifiedAt: new Date(entry.lastModified).toISOString(),
-        decryptionKeyId: entry.decryptionKeyId,
-        variables: {},
-        folders: this.foldersLookup(entry.docId),
-      };
-
-      const passesFilter =
-        (textScores === null || textScores.has(entry.docId)) &&
-        (!this.filter || expressionToBoolean(evaluateExpression(this.filter, context)));
-
-      if (passesFilter) {
-        change.addEntry(
-          entry.docId,
-          this.computeColumnValues(columns, context),
-          entry.decryptionKeyId ?? undefined
-        );
-        if (this.trackKnownDocIds) this.knownDocIds.add(entry.docId);
-      } else if (!this.trackKnownDocIds || this.knownDocIds.has(entry.docId)) {
-        change.removeEntry(entry.docId);
-        this.knownDocIds.delete(entry.docId);
-      }
-    }
 
     // Entries that vanished from the summary map entirely (tombstones/
-    // purges). Documents that merely stopped matching the filter were
-    // re-evaluated above (their entry changed, or they were forced).
+    // purges), sent with the first batch. Documents that merely stopped
+    // matching the filter are re-evaluated below (their entry changed, or
+    // they were forced).
     const removalCandidates: Iterable<string> = storeDelta
       ? [...storeDelta.removedDocIds, ...forced]
       : Array.from(this.knownDocIds);
@@ -402,11 +373,129 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
       }
     }
 
+    // Entries in write order can be applied in batches with a checkpoint:
+    // after each batch the applied position is the last entry's sequence,
+    // so an interrupted run (or a restart) continues with the entries
+    // written after it, as an incremental run. Runs driven by a folder or
+    // with forced documents stay one batch.
+    const ordered = forced.size === 0 && !this.drivingFolderJoin() ? this.entriesInWriteOrder(delta) : null;
+    const candidates: Iterable<DocumentSummaryEntry> = ordered ?? this.candidateEntries(forced, delta);
+    const batchSize = ordered ? Math.max(1, options?.applyBatchSize ?? DEFAULT_ROW_BATCH) : Infinity;
+    const total = ordered ? ordered.length : 0;
+    let processed = 0;
+    let inBatch = 0;
+
+    for (const entry of candidates) {
+      this.evaluateEntry(entry, change, columns, textScores, textScoresRaw);
+      processed++;
+      if (++inBatch < batchSize || processed === total) continue;
+      // Batch boundary: apply, checkpoint, report, maybe stop.
+      inBatch = 0;
+      this.appliedPosition = { generation: position.generation, seq: entry.updateSeq! };
+      if (change.hasChanges()) view.applyChanges(change);
+      change = new VirtualViewDataChange(this.origin);
+      // Let SQLite writes keep pace (and the caller's events run).
+      try {
+        await view.sqlSettled();
+      } catch (error) {
+        // A batch was not written: start over on the next run.
+        this.appliedPosition = null;
+        throw error;
+      }
+      if (options?.signal) await new Promise((resolve) => setTimeout(resolve, 0));
+      if (onProgress?.({ processed, total, origin: this.origin }) === false || options?.signal?.aborted) {
+        return;
+      }
+    }
+
+    this.appliedPosition = position;
+    this.lastTextScores = textScores;
     if (change.hasChanges()) {
       view.applyChanges(change);
     }
-    this.appliedPosition = position;
-    this.lastTextScores = textScores;
+    if (ordered && onProgress) onProgress({ processed, total, origin: this.origin });
+  }
+
+  /** The folder join when a folder drives the candidates (see candidateEntries), else `null`. */
+  private drivingFolderJoin(): unknown {
+    const join = this.view?.getFilingJoin();
+    const driving = findDrivingFolder(this.filter);
+    return driving && join && join.has(driving.store) && this.dbKey ? join : null;
+  }
+
+  /**
+   * The entries to evaluate in write order (ascending `updateSeq`): the
+   * delta's entries (already in that order), or every entry. `null` when an
+   * entry has no sequence (restored from an old cache): no checkpoints then.
+   */
+  private entriesInWriteOrder(
+    delta: { entries: DocumentSummaryEntry[] } | null,
+  ): DocumentSummaryEntry[] | null {
+    const entries = delta ? delta.entries : Array.from(this.summary.getAllEntries());
+    for (const entry of entries) {
+      if (typeof entry.updateSeq !== "number") return null;
+    }
+    if (!delta) entries.sort((a, b) => a.updateSeq! - b.updateSeq!);
+    return entries;
+  }
+
+  /** Adds (or removes) one summary entry's row to `change`. */
+  private evaluateEntry(
+    entry: DocumentSummaryEntry,
+    change: VirtualViewDataChange,
+    columns: VirtualViewColumn[],
+    textScores: Map<string, number> | null,
+    textScoresRaw: Map<string, number> | null,
+  ): void {
+    if (!this.inIdScope(entry.docId)) {
+      // Only reachable for rows restored from a cache built with a
+      // different prefix filter (see importCacheState).
+      if (!this.trackKnownDocIds || this.knownDocIds.has(entry.docId)) {
+        change.removeEntry(entry.docId);
+        this.knownDocIds.delete(entry.docId);
+      }
+      return;
+    }
+    let evaluationDoc = buildSummaryEvaluationDoc(entry.fields, entry.lastModified);
+    // Mirror the full-text relevance as managed pseudo-fields (like
+    // `_lastModified`), so column/category formulas can grade match
+    // quality: `_textScore` is normalized 0..1 relative to the best hit
+    // of this search run, `_textScoreRaw` is the engine's raw score.
+    // Copy before extending — buildSummaryEvaluationDoc may return the
+    // stored field map itself.
+    if (textScores !== null && textScores.has(entry.docId)) {
+      evaluationDoc = {
+        ...evaluationDoc,
+        _textScore: textScores.get(entry.docId),
+        _textScoreRaw: textScoresRaw!.get(entry.docId),
+      };
+    }
+    const context: ExpressionEvaluationContext = {
+      doc: evaluationDoc,
+      values: {},
+      origin: this.origin,
+      docId: entry.docId,
+      lastModifiedAt: new Date(entry.lastModified).toISOString(),
+      decryptionKeyId: entry.decryptionKeyId,
+      variables: {},
+      folders: this.foldersLookup(entry.docId),
+    };
+
+    const passesFilter =
+      (textScores === null || textScores.has(entry.docId)) &&
+      (!this.filter || expressionToBoolean(evaluateExpression(this.filter, context)));
+
+    if (passesFilter) {
+      change.addEntry(
+        entry.docId,
+        this.computeColumnValues(columns, context),
+        entry.decryptionKeyId ?? undefined
+      );
+      if (this.trackKnownDocIds) this.knownDocIds.add(entry.docId);
+    } else if (!this.trackKnownDocIds || this.knownDocIds.has(entry.docId)) {
+      change.removeEntry(entry.docId);
+      this.knownDocIds.delete(entry.docId);
+    }
   }
 
   private computeColumnValues(

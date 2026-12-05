@@ -656,6 +656,11 @@ Key behaviors:
 
 `countChangesSince(cursor)` is also available directly on the database for building "N documents pending" indicators before starting an update.
 
+Views on the summary buffer (the default for `withDB`) run in two phases, and both report progress and can be stopped:
+
+1. The summary buffer reads the changefeed: progress comes with `origin: "summary"`.
+2. The view turns summary entries into rows: progress comes with the provider's origin, `total` being the entries to evaluate. Entries are evaluated in write order, and after each batch the provider's position moves to the last entry, so a stopped run (or a restart, when the view is cached or kept in SQLite) continues with the entries not evaluated yet. Without `applyBatchSize`, this phase uses batches of 2,000 entries. Runs driven by a folder filter or by changed full-text matches stay one batch.
+
 ### Live Views (`bindTo` / `onDidUpdate`)
 
 Instead of polling, a view can bind to the database's change feed and update itself:
@@ -679,6 +684,29 @@ underlying change-listener contract and live queries (`db.queryLive()`).
 ### View Cache Flush Behavior
 
 When a `CacheManager` is attached via `view.setCacheManager()`, the view periodically serializes its full tree to the local cache store. Because full-tree serialization is expensive, flushes are throttled: a minimum interval (default **15 seconds**, configurable via `setCacheManager(..., { minCacheFlushIntervalMs })`) must elapse between two serializations. A flush attempt inside that window is deferred — the view stays dirty and the flush lands on a later cycle. Shutdown paths (`CacheManager.dispose()` / `deregister()`) always flush immediately, so no state is lost on close.
+
+### Views Kept in SQLite
+
+When the tenant's cache is a SQLite database (Haven on iOS, Android, desktop and the PWA on OPFS), a stored view can live in SQLite instead of an in-memory tree. Call `useSqlStorage` instead of `setCacheManager`, after adding the data sources and before the first update:
+
+```typescript
+const view = await VirtualViewFactory.createView()
+  .addCategoryColumn("dept")
+  .addSortedColumn("name")
+  .withDB("main", db)
+  .build();                           // not updated yet
+await view.useSqlStorage(executor, "people-by-dept", definitionHash);
+await view.update();                  // first time: builds the rows; later: only changes
+const nav = VirtualViewFactory.createNavigator(view).buildNavigator();
+```
+
+- The heap holds no entries (250,000 documents: about 1 MB instead of about 210 MB). Building the rows the first time takes about 3x longer than the tree.
+- A restart reads only the changes since the stored cursors. When `version` differs from the stored one, the stored view is dropped and built again.
+- `readEntries` reads a page in a few queries (one window of siblings per level), so a page of 200 entries over a bridge costs 3 round trips, not 200.
+- Use `buildNavigator()`, which returns a `SqlViewNavigator` for these views (`build()` throws). `SqlViewIndex.listViewIds(executor)` and `view.getSqlIndex().drop()` remove views no longer in use.
+- Give the index an executor of its own connection: it writes in transactions.
+
+Ephemeral views (`db.queryView()`) and environments without SQLite keep the in-memory tree.
 
 ## API Reference
 
@@ -860,8 +888,8 @@ enum SelectedOnly { YES = "yes", NO = "no" }
 
 ### Memory Usage
 
-VirtualView maintains an in-memory tree structure (on-disk storage is planned).
-For large document sets:
+VirtualView maintains an in-memory tree structure, unless it is kept in SQLite
+(see [Views Kept in SQLite](#views-kept-in-sqlite)). For large in-memory views:
 - Each entry consumes memory for column values and tree pointers
 - Category entries are shared across documents with the same category value
 - Consider limiting the number of columns to reduce per-entry memory

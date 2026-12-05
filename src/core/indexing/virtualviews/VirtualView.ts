@@ -19,7 +19,10 @@ import type { CacheManager } from "../../cache/CacheManager";
 import type { MindooDB } from "../../types";
 import { generateRandomUuid } from "../../utils/idGeneration";
 import { VirtualViewFilingJoin, isFilingAwareDataProvider, type FilingJoinState } from "./VirtualViewFilingJoin";
-import type { SqlViewIndex } from "./sql/SqlViewIndex";
+import { SqlViewIndex } from "./sql/SqlViewIndex";
+import { viewRowLayout } from "./viewRows";
+import type { SqliteExecutor } from "../../appendonlystores/sqlite/SqliteDriver";
+import type { CollationName } from "../../collation/collationKey";
 
 /** Statistics passed to {@link VirtualView.onDidUpdate} listeners. */
 export interface VirtualViewUpdateStats {
@@ -231,6 +234,8 @@ export class VirtualView {
 
   // Views kept in SQLite (see useSqlIndex): changes go to the index, in order.
   private sqlIndex: SqlViewIndex | null = null;
+  /** Version of the view definition stored with the SQLite index (see useSqlStorage). */
+  private sqlVersion: string | undefined;
   private sqlChain: Promise<void> = Promise.resolve();
   private sqlError: unknown = null;
 
@@ -373,7 +378,34 @@ export class VirtualView {
     for (const provider of this.dataProviderByOrigin.values()) {
       await provider.update(options);
     }
+    if (this.sqlIndex) {
+      // Providers move their cursors after handing out a change: store the
+      // final cursors, so a restart does not read the last batch again.
+      const index = this.sqlIndex;
+      const state = this.sqlState();
+      this.sqlChain = this.sqlChain.then(async () => {
+        if (this.sqlError) return;
+        try {
+          await index.writeState(state);
+        } catch (error) {
+          this.sqlError = error;
+        }
+      });
+    }
     await this.sqlSettled();
+  }
+
+  /** What is stored with the SQLite index: the providers' cursors and the definition version. */
+  private sqlState(): { version?: string; providers: Record<string, unknown> } {
+    const providers: Record<string, unknown> = {};
+    for (const [origin, provider] of this.dataProviderByOrigin) {
+      if ("exportCacheState" in provider) {
+        const state = (provider as { exportCacheState(): unknown }).exportCacheState() as Record<string, unknown>;
+        const { knownDocIds: _knownDocIds, ...rest } = state ?? {};
+        providers[origin] = rest;
+      }
+    }
+    return this.sqlVersion === undefined ? { providers } : { version: this.sqlVersion, providers };
   }
 
   // ---------------------------------------------------------------------------
@@ -404,6 +436,29 @@ export class VirtualView {
     return this;
   }
 
+  /**
+   * Keep this view in SQLite, in the tables of `executor` under `viewId`:
+   * the way to store a view that is kept across restarts when the tenant's
+   * cache is a SQLite database (instead of `setCacheManager`, which writes
+   * the tree as a snapshot). The heap holds no entries; a restart reads only
+   * the changes since the stored cursors. When `version` (e.g. a hash of
+   * the definition) differs from the stored one, the stored view is
+   * dropped and built again. Give each connection to the database its own
+   * executor: the index writes in transactions of its own.
+   */
+  async useSqlStorage(
+    executor: SqliteExecutor,
+    viewId: string,
+    version: string,
+    options: { collation?: CollationName } = {},
+  ): Promise<this> {
+    const index = new SqlViewIndex(executor, viewId, viewRowLayout(this.columns, options.collation ?? "root"));
+    const state = (await index.readState()) as { version?: string } | null;
+    if (state && state.version !== version) await index.clear();
+    this.sqlVersion = version;
+    return this.useSqlIndex(index);
+  }
+
   /** The SQLite index when the view is kept in SQLite, else `null`. */
   getSqlIndex(): SqlViewIndex | null {
     return this.sqlIndex;
@@ -432,20 +487,13 @@ export class VirtualView {
       additions: [...change.getAdditions().values()],
     };
     // The providers' cursors as of this change: written with it.
-    const providers: Record<string, unknown> = {};
-    for (const [origin, provider] of this.dataProviderByOrigin) {
-      if ("exportCacheState" in provider) {
-        const state = (provider as { exportCacheState(): unknown }).exportCacheState() as Record<string, unknown>;
-        const { knownDocIds: _knownDocIds, ...rest } = state ?? {};
-        providers[origin] = rest;
-      }
-    }
+    const state = this.sqlState();
     const stats: VirtualViewUpdateStats = { addedCount: batch.additions.length, removedCount: batch.removals.length };
     this.sqlChain = this.sqlChain.then(async () => {
       if (this.sqlError) return;
       try {
         await index.applyChanges(batch);
-        await index.writeState({ providers });
+        await index.writeState(state);
         this.lastIndexUpdateTime = Date.now();
         for (const listener of this.updateListeners) {
           try {
