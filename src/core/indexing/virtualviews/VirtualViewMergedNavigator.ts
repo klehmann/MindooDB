@@ -4,6 +4,7 @@ import { ViewEntrySortKey } from "./ViewEntrySortKey";
 import type { ViewEntrySortKeyComparator } from "./ViewEntrySortKeyComparator";
 import { VirtualViewTreeCursor } from "./VirtualViewTreeCursor";
 import type { ViewEntry } from "./ViewEntry";
+import type { MergedViewNavigator } from "./ViewNavigator";
 import { WithCategories, WithDocuments } from "./types";
 
 /**
@@ -127,7 +128,7 @@ class CategoryDocumentStream {
  * to find the start (a category with sub-categories is collected and sorted
  * first, O(n log n) in its size).
  */
-export class VirtualViewMergedNavigator {
+export class VirtualViewMergedNavigator implements MergedViewNavigator {
   private readonly view: VirtualView;
   private readonly paths: unknown[][];
   private readonly accessCheck: ((entry: VirtualViewEntryData) => boolean) | null;

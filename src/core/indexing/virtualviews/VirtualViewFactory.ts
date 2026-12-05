@@ -2,11 +2,12 @@ import type { MindooDB, MindooDoc } from "../../types";
 import type { MindooDBAppBooleanExpression } from "../../expressions/types";
 import { VirtualView, type ViewDataSourceInfo } from "./VirtualView";
 import { VirtualViewColumn, VirtualViewColumnOptions } from "./VirtualViewColumn";
-import type { VirtualViewEntryData } from "./VirtualViewEntryData";
+import { VirtualViewEntryData } from "./VirtualViewEntryData";
 import { VirtualViewNavigator } from "./VirtualViewNavigator";
 import type { ViewEntry } from "./ViewEntry";
-import type { ViewNavigator } from "./ViewNavigator";
+import type { MergedViewNavigator, ViewNavigator } from "./ViewNavigator";
 import { SqlViewNavigator } from "./sql/SqlViewNavigator";
+import { SqlViewMergedNavigator } from "./sql/SqlViewMergedNavigator";
 import { VirtualViewMergedNavigator, type MergedNavigatorOptions } from "./VirtualViewMergedNavigator";
 import type { IVirtualViewDataProvider } from "./IVirtualViewDataProvider";
 import { MindooDBVirtualViewDataProvider, MindooDBVirtualViewDataProviderOptions } from "./MindooDBVirtualViewDataProvider";
@@ -305,6 +306,8 @@ export class VirtualViewNavigatorBuilder {
   private accessCheck: IViewEntryAccessCheck | null = null;
   private dontShowEmptyCategories: boolean = false;
   private rootEntry: VirtualViewEntryData | null = null;
+  /** For a view kept in SQLite: where to start (resolved by the navigator). */
+  private sqlRoot: { categoryParts?: unknown[]; entry?: ViewEntry } | null = null;
 
   constructor(view: VirtualView) {
     this.view = view;
@@ -356,6 +359,10 @@ export class VirtualViewNavigatorBuilder {
    * Start navigation from a specific category
    */
   fromCategory(categoryPath: string): this {
+    if (this.view.isSqlBacked()) {
+      this.sqlRoot = { categoryParts: categoryPath.split("\\") };
+      return this;
+    }
     // Navigate to category by path (e.g., "Sales\\2024")
     const root = this.view.getRoot();
     const parts = categoryPath.split("\\");
@@ -382,7 +389,14 @@ export class VirtualViewNavigatorBuilder {
   /**
    * Start navigation from a specific entry
    */
-  fromEntry(entry: VirtualViewEntryData): this {
+  fromEntry(entry: ViewEntry): this {
+    if (this.view.isSqlBacked()) {
+      this.sqlRoot = { entry };
+      return this;
+    }
+    if (!(entry instanceof VirtualViewEntryData)) {
+      throw new Error("fromEntry: the entry is not a node of this view's tree");
+    }
     this.rootEntry = entry;
     return this;
   }
@@ -417,14 +431,13 @@ export class VirtualViewNavigatorBuilder {
     if (!sqlIndex) {
       return this.build();
     }
-    if (this.rootEntry) {
-      throw new Error("Starting from a category is not supported for views kept in SQLite yet");
-    }
     return new SqlViewNavigator(sqlIndex, sqlIndex.getExecutor(), {
       withCategories: this.withCategories === WithCategories.YES,
       withDocuments: this.withDocuments === WithDocuments.YES,
       accessCheck: this.accessCheck,
       dontShowEmptyCategories: this.dontShowEmptyCategories,
+      rootCategoryParts: this.sqlRoot?.categoryParts,
+      rootEntry: this.sqlRoot?.entry,
     });
   }
 }
@@ -466,7 +479,31 @@ export class VirtualViewFactory {
     rootCategoryPaths: unknown[][],
     options?: MergedNavigatorOptions
   ): VirtualViewMergedNavigator {
+    if (view.isSqlBacked()) {
+      throw new Error("This view is kept in SQLite: use createMergedViewNavigator()");
+    }
     return new VirtualViewMergedNavigator(view, rootCategoryPaths, options);
+  }
+
+  /**
+   * Like {@link createMergedNavigator}, for a view in memory or kept in
+   * SQLite: the cursor methods both merged navigators have
+   * ({@link MergedViewNavigator}).
+   */
+  static createMergedViewNavigator(
+    view: VirtualView,
+    rootCategoryPaths: unknown[][],
+    options?: { accessCheck?: (entry: ViewEntry) => boolean },
+  ): MergedViewNavigator {
+    const sqlIndex = view.getSqlIndex();
+    if (sqlIndex) {
+      return new SqlViewMergedNavigator(sqlIndex, sqlIndex.getExecutor(), rootCategoryPaths, options);
+    }
+    return new VirtualViewMergedNavigator(
+      view,
+      rootCategoryPaths,
+      options?.accessCheck ? { accessCheck: options.accessCheck as (entry: VirtualViewEntryData) => boolean } : undefined,
+    );
   }
 
   /**

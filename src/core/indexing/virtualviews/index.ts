@@ -79,10 +79,11 @@ export { ViewEntrySortKeyComparator } from "./ViewEntrySortKeyComparator";
 export { VirtualViewNavigator } from "./VirtualViewNavigator";
 export type { ReadEntriesOptions } from "./VirtualViewNavigator";
 export type { ViewEntry } from "./ViewEntry";
-export type { ViewNavigator } from "./ViewNavigator";
+export type { MergedViewNavigator, ViewNavigator } from "./ViewNavigator";
 // Views kept in SQLite (B6).
 export { SqlViewIndex, type ViewChangeBatch, type SqlViewCategory, type SqlViewRow } from "./sql/SqlViewIndex";
 export { SqlViewNavigator, SqlViewEntry, type SqlViewNavigatorOptions } from "./sql/SqlViewNavigator";
+export { SqlViewMergedNavigator, type SqlViewMergedNavigatorOptions } from "./sql/SqlViewMergedNavigator";
 export { viewRowLayout, computeViewRows, type ViewRowLayout, type ViewRow } from "./viewRows";
 export {
   VirtualViewMergedNavigator,

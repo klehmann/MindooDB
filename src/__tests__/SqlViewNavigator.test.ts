@@ -10,7 +10,11 @@ import { SqlViewNavigator } from "../core/indexing/virtualviews/sql/SqlViewNavig
 import { createNodeSqliteExecutor } from "../node/appendonlystores/sqlite/NodeSqliteStore";
 import type { SqliteExecutor } from "../core/appendonlystores/sqlite/SqliteDriver";
 import { RpcSqliteExecutor, SqlRpcServer, type SqlRpcClientTransport, type SqlRpcRequest } from "../core/appendonlystores/rpc/SqlRpc";
+import { VirtualViewFactory } from "../core/indexing/virtualviews/VirtualViewFactory";
+import { SqlViewMergedNavigator } from "../core/indexing/virtualviews/sql/SqlViewMergedNavigator";
+import type { ViewEntry } from "../core/indexing/virtualviews/ViewEntry";
 import {
+  buildConformanceView,
   CONFORMANCE_ORIGIN,
   conformanceColumns,
   conformanceDocs,
@@ -200,4 +204,112 @@ describe("SqlViewNavigator over SQL RPC", () => {
     expect(await walk(await prepare(executor, layout))).toEqual(expected);
     expect(calls.filter((call) => call.ops.some((op) => op.op === "call"))).toHaveLength(1);
   });
+});
+
+describe("SqlViewNavigator from a category, and key ranges", () => {
+  const docs = conformanceDocs(400, 9);
+  async function both() {
+    const view = buildConformanceView(docs);
+    const sql = createNodeSqliteExecutor(new DatabaseSync(":memory:"));
+    const index = new SqlViewIndex(sql, "scoped", viewRowLayout(conformanceColumns(), "root"));
+    await index.applyChanges({ origin: CONFORMANCE_ORIGIN, removals: [], additions: docs });
+    return { view, index, sql };
+  }
+  const snap = (entries: ViewEntry[]) => entries.map((e) => JSON.stringify(snapshotViewEntry(e)));
+  async function walkAll(nav: { expandAll(): unknown; gotoFirst(): Promise<boolean>; readEntries(o: { count: number; includeCurrent?: boolean }): Promise<ViewEntry[]> }) {
+    nav.expandAll();
+    return (await nav.gotoFirst()) ? snap(await nav.readEntries({ count: 100000, includeCurrent: true })) : [];
+  }
+
+  it("walks below a category like fromCategory / fromEntry in the tree", async () => {
+    const { view, index, sql } = await both();
+    for (const path of ["Inbox", "Ärger\\2022", "Zebra\\2099", "nope"]) {
+      const tree = VirtualViewFactory.createNavigator(view).fromCategory(path).build();
+      const own = new SqlViewNavigator(index, sql, { rootCategoryParts: path.split("\\") });
+      const expected = await walkAll(tree);
+      expect(expected.length).toBeGreaterThan(0);
+      expect(await walkAll(own)).toEqual(expected);
+    }
+    // fromEntry with an entry of the SQL navigator, and with a position-equal entry of another navigator.
+    const top = new SqlViewNavigator(index, sql);
+    const archiv = (await top.findCategoryEntryByParts(["Archiv"]))!;
+    const treeArchiv = VirtualViewFactory.createSimpleNavigator(view);
+    const treeEntry = (await treeArchiv.findCategoryEntryByParts(["Archiv"]))!;
+    const expected = await walkAll(VirtualViewFactory.createNavigator(view).fromEntry(treeEntry).build());
+    expect(await walkAll(new SqlViewNavigator(index, sql, { rootEntry: archiv }))).toEqual(expected);
+    expect(await walkAll(new SqlViewNavigator(index, sql, { rootEntry: treeEntry }))).toEqual(expected);
+  });
+
+  it("filters children by key like the tree", async () => {
+    const { view, index, sql } = await both();
+    const tree = VirtualViewFactory.createSimpleNavigator(view);
+    const own = new SqlViewNavigator(index, sql);
+    const treeTop = null;
+    for (const [start, end] of [["A", "M"], ["Archiv", "Archiv"], ["", "z"]] as const) {
+      expect(snap(await own.childCategoriesBetween(treeTop, start, end))).toEqual(snap(await tree.childCategoriesBetween(treeTop, start, end)));
+    }
+    for (const [key, exact] of [["Ar", false], ["Archiv", true], ["Zebra", false]] as const) {
+      expect(snap(await own.childCategoriesByKey(null, key, exact, true))).toEqual(snap(await tree.childCategoriesByKey(null, key, exact, true)));
+    }
+    // Documents below a year category: by the first sort column (subject).
+    const treeYear = (await tree.childCategories((await tree.findCategoryEntryByParts(["Inbox"]))!))[0];
+    const ownYear = (await own.childCategories((await own.findCategoryEntryByParts(["Inbox"]))!))[0];
+    expect(ownYear.getChildDocumentCount()).toBeGreaterThan(5);
+    let matched = 0;
+    for (const [start, end] of [["A", "M"], ["Arzt", "Masse 9"], ["zeta", "zeta 9"], ["A", "\uffff"]] as const) {
+      const expected = snap(await tree.childDocumentsBetween(treeYear, start, end));
+      matched += expected.length;
+      expect(snap(await own.childDocumentsBetween(ownYear, start, end))).toEqual(expected);
+    }
+    expect(matched).toBeGreaterThan(5);
+    for (const [key, exact] of [["Ar", false], ["Müller 1", true], ["Ä", false]] as const) {
+      expect(snap(await own.childDocumentsByKey(ownYear, key, exact))).toEqual(snap(await tree.childDocumentsByKey(treeYear, key, exact)));
+    }
+  });
+});
+
+describe("SqlViewMergedNavigator", () => {
+  const docs = conformanceDocs(500, 13);
+  async function both(paths: unknown[][]) {
+    const view = buildConformanceView(docs);
+    const sql = createNodeSqliteExecutor(new DatabaseSync(":memory:"));
+    const index = new SqlViewIndex(sql, "merged", viewRowLayout(conformanceColumns(), "root"));
+    await index.applyChanges({ origin: CONFORMANCE_ORIGIN, removals: [], additions: docs });
+    return { tree: VirtualViewFactory.createMergedNavigator(view, paths), own: new SqlViewMergedNavigator(index, sql, paths) };
+  }
+  type Merged = Awaited<ReturnType<typeof both>>["tree"] | Awaited<ReturnType<typeof both>>["own"];
+  const one = (entry: ViewEntry | null) => (entry ? JSON.stringify(snapshotViewEntry(entry)) : "null");
+  async function walk(nav: Merged, forward: boolean): Promise<string[]> {
+    const out: string[] = [];
+    if (await (forward ? nav.gotoFirst() : nav.gotoLast())) {
+      do out.push(one(await nav.getCurrentEntry()));
+      while (await (forward ? nav.gotoNext() : nav.gotoPrev()));
+    }
+    return out;
+  }
+
+  for (const paths of [[["Inbox"], ["Archiv"]], [["Zebra"]], [["Ärger"], ["nope"], ["Inbox"], ["alpha"]]]) {
+    it(`merges like the in-memory merged navigator (${paths.map((p) => p.join("/")).join(", ")})`, async () => {
+      const { tree, own } = await both(paths);
+      const forward = await walk(tree, true);
+      expect(forward.length).toBeGreaterThan(40);
+      expect(await walk(own, true)).toEqual(forward);
+      expect(await walk(own, false)).toEqual(await walk(tree, false));
+      expect(await own.countDocuments()).toBe(await tree.countDocuments());
+      expect(await own.getDocumentCountUpperBound()).toBe(await tree.getDocumentCountUpperBound());
+
+      // Positions as paging tokens: jump into the middle, then both ways.
+      const middle = JSON.parse(forward[Math.floor(forward.length / 2)]).position as string;
+      for (const nav of [tree, own]) expect(await nav.gotoPos(middle)).toBe(true);
+      const moves: string[][] = [[], []];
+      for (const [i, nav] of [tree, own].entries()) {
+        for (const step of ["next", "next", "prev", "prev", "prev", "next"]) {
+          await (step === "next" ? nav.gotoNext() : nav.gotoPrev());
+          moves[i].push(one(await nav.getCurrentEntry()));
+        }
+      }
+      expect(moves[1]).toEqual(moves[0]);
+      expect(one(await own.getPos("1"))).toBe(one(await tree.getPos("1")));
+    });
+  }
 });

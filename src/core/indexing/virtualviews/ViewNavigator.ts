@@ -33,6 +33,10 @@ export interface ViewNavigator {
   childEntries(entry: ViewEntry | null, descending?: boolean): Promise<ViewEntry[]>;
   childDocuments(entry: ViewEntry | null, descending?: boolean): Promise<ViewEntry[]>;
   childCategories(entry: ViewEntry | null, descending?: boolean): Promise<ViewEntry[]>;
+  childDocumentsBetween(entry: ViewEntry | null, startKey: unknown, endKey: unknown, descending?: boolean): Promise<ViewEntry[]>;
+  childDocumentsByKey(entry: ViewEntry | null, key: string, isExact: boolean, descending?: boolean): Promise<ViewEntry[]>;
+  childCategoriesBetween(entry: ViewEntry | null, startKey: unknown, endKey: unknown, descending?: boolean): Promise<ViewEntry[]>;
+  childCategoriesByKey(entry: ViewEntry | null, key: string, isExact: boolean, descending?: boolean): Promise<ViewEntry[]>;
   getSortedDocIds(origin: string, docIds: Set<string>): Promise<string[]>;
   getSortedDocIdsScoped(scopedDocIds: Set<ScopedDocId>): Promise<ScopedDocId[]>;
 
@@ -58,4 +62,24 @@ export interface ViewNavigator {
   getExpandLevel(): number;
   getExpandedOrCollapsedEntries(): Set<string>;
   setExpandedOrCollapsedEntries(entries: Set<string>): this;
+}
+
+/**
+ * The documents of several categories as one list (see
+ * `VirtualViewFactory.createMergedViewNavigator`): what the in-memory
+ * VirtualViewMergedNavigator and SqlViewMergedNavigator both offer.
+ */
+export interface MergedViewNavigator {
+  getRootEntries(): Promise<ViewEntry[]>;
+  getDocumentCountUpperBound(): Promise<number>;
+  countDocuments(): Promise<number>;
+  entriesForward(): AsyncGenerator<ViewEntry>;
+  entriesBackward(): AsyncGenerator<ViewEntry>;
+  getCurrentEntry(): Promise<ViewEntry | null>;
+  gotoFirst(): Promise<boolean>;
+  gotoLast(): Promise<boolean>;
+  gotoNext(): Promise<boolean>;
+  gotoPrev(): Promise<boolean>;
+  getPos(position: string): Promise<ViewEntry | null>;
+  gotoPos(position: string): Promise<boolean>;
 }
