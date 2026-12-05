@@ -26,12 +26,31 @@ import { buildEntrySigningBytes, entrySignatureFieldsFromEntry } from "../core/c
 import { CURRENT_STORE_ENTRY_VERSION, StoreKind, type StoreEntry, type StoreEntryMetadata } from "../core/types";
 import { openBundleRange } from "../core/userkeys/sealedCrypto";
 import { sealedKeyId, type EntryRecipients } from "../core/userkeys/sealedTypes";
-import { computeContentHash, generateDocEntryId } from "../core/utils/idGeneration";
+import { computeContentHash, generateAttachmentChunkId, generateAttachmentId, generateDocEntryId } from "../core/utils/idGeneration";
 import { HttpTransport } from "../appendonlystores/network/HttpTransport";
 import { ClientNetworkContentAddressedStore } from "../appendonlystores/network/ClientNetworkContentAddressedStore";
 import { signAsGuest, type GuestCallKeys } from "./guestCall";
 
 /** A document of the chat as the guest reads it. */
+/** A file on a chat document (`_attachments`, as BaseMindooDB keeps them). */
+export interface GuestChatAttachment {
+  attachmentId: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  lastChunkId: string;
+}
+
+/** A file to put on a document the guest writes. */
+export interface GuestChatFile {
+  fileName: string;
+  mimeType: string;
+  data: Uint8Array;
+}
+
+/** Attachment chunk size, as BaseMindooDB's default. */
+const CHUNK_SIZE_BYTES = 256 * 1024;
+
 export interface GuestChatDocument {
   docId: string;
   /** Fields, atomic strings as plain strings. */
@@ -82,6 +101,7 @@ function sameKey(a: string, b: string): boolean {
 
 export class GuestChat {
   private readonly docsStore: ClientNetworkContentAddressedStore;
+  private readonly attachmentsStore: ClientNetworkContentAddressedStore;
   private readonly known = new Set<string>();
   private readonly docs = new Map<string, DocState>();
   /** Generations of the group's key series this guest holds, by epoch. */
@@ -123,6 +143,85 @@ export class GuestChat {
       options.keys.signingPublicKey,
     );
     this.docsStore.setExternalTokenProvider(async () => options.token());
+    this.attachmentsStore = new ClientNetworkContentAddressedStore(
+      options.dbId,
+      StoreKind.attachments,
+      new HttpTransport({
+        baseUrl: `${options.serverUrl.replace(/\/+$/, "")}/${options.tenantId}`,
+        tenantId: options.tenantId,
+        dbId: options.dbId,
+        storeKind: StoreKind.attachments,
+      }),
+      options.cryptoAdapter,
+      "$guest",
+      options.keys.signingKey,
+      options.keys.decryptionKey,
+      undefined,
+      options.keys.signingPublicKey,
+    );
+    this.attachmentsStore.setExternalTokenProvider(async () => options.token());
+  }
+
+  /** The files on a document the guest can read (`_attachments`). */
+  attachmentsOf(docId: string): GuestChatAttachment[] {
+    const refs = (this.docs.get(docId)?.doc as { _attachments?: unknown } | undefined)?._attachments;
+    if (!Array.isArray(refs)) return [];
+    const out: GuestChatAttachment[] = [];
+    for (const raw of refs) {
+      const ref = plain(raw) as Record<string, unknown>;
+      if (typeof ref?.attachmentId !== "string" || typeof ref.lastChunkId !== "string") continue;
+      out.push({
+        attachmentId: ref.attachmentId,
+        fileName: typeof ref.fileName === "string" ? ref.fileName : "",
+        mimeType: typeof ref.mimeType === "string" ? ref.mimeType : "application/octet-stream",
+        size: Number(ref.size) || 0,
+        lastChunkId: ref.lastChunkId,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * The bytes of a file on a document: its chunks from the attachment store,
+   * walked back from the last one, decrypted with the chat's generations.
+   */
+  async readAttachment(docId: string, attachmentId: string): Promise<Uint8Array> {
+    const ref = this.attachmentsOf(docId).find((entry) => entry.attachmentId === attachmentId);
+    if (!ref) throw new Error("guest chat: no such file");
+    // The chunk id names its file (`<docId>_a_<attachmentId>_…`); not every server sends `attachmentId`.
+    const prefix = `${docId}_a_${attachmentId}_`;
+    const metas = (await this.attachmentsStore.findNewEntriesForDoc([], docId)).filter(
+      (meta) => meta.entryType === "attachment_chunk" && (meta.attachmentId === attachmentId || meta.id.startsWith(prefix)),
+    );
+    const byId = new Map(metas.map((meta) => [meta.id, meta]));
+    const order: string[] = [];
+    for (let id: string | undefined = ref.lastChunkId; id; ) {
+      if (order.includes(id) || !byId.has(id)) break;
+      order.unshift(id);
+      id = byId.get(id)!.dependencyIds?.[0];
+    }
+    if (!order.length) throw new Error("guest chat: the file is not here (yet)");
+    const entries = new Map((await this.attachmentsStore.getEntries(order)).map((entry) => [entry.id, entry]));
+    const parts: Uint8Array[] = [];
+    for (const id of order) {
+      const entry = entries.get(id);
+      const plainBytes = entry ? await this.decryptChunk(entry.encryptedData) : null;
+      if (!plainBytes) throw new Error("guest chat: a part of the file cannot be read");
+      parts.push(plainBytes);
+    }
+    const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  }
+
+  /** Mode byte + IV (12) + ciphertext (BaseMindooTenant.decryptAttachmentPayload). */
+  private async decryptChunk(payload: Uint8Array): Promise<Uint8Array | null> {
+    if (payload.length < 13 || (payload[0] !== 0 && payload[0] !== 1)) return null;
+    return this.decrypt(payload.slice(1));
   }
 
   /** Whether the guest holds a key of the chat yet (a member added it as a reader). */
@@ -288,14 +387,19 @@ export class GuestChat {
 
   /**
    * Write a new document under the guest's prefix (`<writePrefix><suffix>`),
-   * strings as atomic values. Needs `chatWrite` and a key of the chat.
+   * strings as atomic values. Needs `chatWrite` and a key of the chat; files
+   * need `attachments` too. The files go first (chunks in the attachment
+   * store), then the document that names them, so a member never sees a
+   * document whose files are missing for good.
    */
-  async create(suffix: string, fields: Record<string, unknown>): Promise<string> {
+  async create(suffix: string, fields: Record<string, unknown>, files: GuestChatFile[] = []): Promise<string> {
     if (!this.options.writePrefix) throw new Error("guest chat: this guest may not write");
     if (!this.canRead) throw new Error("guest chat: no key of the chat yet");
     if (!/^[a-z0-9_]{1,80}$/.test(suffix)) throw new Error("guest chat: invalid document id");
     const docId = `${this.options.writePrefix}${suffix}`;
+    const refs = files.length ? await this.pushFiles(docId, files) : [];
     const doc = Automerge.change(Automerge.init<Record<string, unknown>>(), (draft: Record<string, unknown>) => {
+      if (refs.length) draft._attachments = refs.map((ref) => ({ ...ref }));
       for (const [key, value] of Object.entries(fields)) draft[key] = hydrate(value);
     });
     const change = Automerge.getLastLocalChange(doc);
@@ -310,10 +414,77 @@ export class GuestChat {
       hasBase: true,
     };
     const entry = await this.entryFor(docId, state, change, "doc_create");
+    if (refs.length) {
+      entry.attachmentRefs = refs
+        .map((ref) => ({ attachmentId: ref.attachmentId, lastChunkId: ref.lastChunkId, size: ref.size }))
+        .sort((a, b) => (a.attachmentId < b.attachmentId ? -1 : a.attachmentId > b.attachmentId ? 1 : 0));
+      entry.metadataSignature = await this.sign(buildEntrySigningBytes(entrySignatureFieldsFromEntry(entry)));
+    }
     await this.push(entry);
     state.applied.add(entry.id);
     this.docs.set(docId, state);
     return docId;
+  }
+
+  /** Encrypts and pushes the files' chunks; returns their `_attachments` references. */
+  private async pushFiles(
+    docId: string,
+    files: GuestChatFile[],
+  ): Promise<Array<{ attachmentId: string; lastChunkId: string; size: number } & Record<string, unknown>>> {
+    const crypto = this.options.cryptoAdapter;
+    const subtle = crypto.getSubtle();
+    const keyId = sealedKeyId(this.options.groupDocId);
+    const key = await this.aesKey(Math.max(...this.generations.keys()));
+    const refs: Array<{ attachmentId: string; lastChunkId: string; size: number } & Record<string, unknown>> = [];
+    const now = Date.now();
+    for (const file of files) {
+      const attachmentId = generateAttachmentId();
+      let previous: string | null = null;
+      const chunks: StoreEntry[] = [];
+      for (let offset = 0; offset < Math.max(file.data.length, 1); offset += CHUNK_SIZE_BYTES) {
+        const chunk = file.data.slice(offset, Math.min(offset + CHUNK_SIZE_BYTES, file.data.length));
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const ct = new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv: iv as BufferSource, tagLength: 128 }, key, chunk as BufferSource));
+        const encryptedData = new Uint8Array(13 + ct.length);
+        encryptedData[0] = 0; // random IV (BaseMindooTenant.ENCRYPTION_MODE_RANDOM)
+        encryptedData.set(iv, 1);
+        encryptedData.set(ct, 13);
+        const chunkId = generateAttachmentChunkId(docId, attachmentId);
+        const entry: StoreEntry = {
+          entryType: "attachment_chunk",
+          id: chunkId,
+          contentHash: await computeContentHash(encryptedData, subtle),
+          docId,
+          dependencyIds: previous ? [previous] : [],
+          createdAt: now,
+          attachmentId,
+          createdByPublicKey: this.options.keys.signingPublicKey,
+          decryptionKeyId: keyId,
+          signature: await this.sign(encryptedData),
+          originalSize: chunk.length,
+          encryptedSize: encryptedData.length,
+          encryptedData,
+        };
+        entry.metadataSignature = await this.sign(buildEntrySigningBytes(entrySignatureFieldsFromEntry(entry)));
+        chunks.push(entry);
+        previous = chunkId;
+      }
+      for (let i = 0; i < chunks.length; i += 8) {
+        const ack = await this.attachmentsStore.putEntries(chunks.slice(i, i + 8));
+        if (ack.rejected.length > 0) throw new Error(`guest chat: ${ack.rejected.map((item) => item.reason).join("; ")}`);
+      }
+      refs.push({
+        attachmentId,
+        fileName: file.fileName,
+        mimeType: file.mimeType || "application/octet-stream",
+        size: file.data.length,
+        lastChunkId: previous!,
+        decryptionKeyId: keyId,
+        createdAt: now,
+        createdBy: this.options.keys.signingPublicKey,
+      });
+    }
+    return refs;
   }
 
   /** Change fields of one of the guest's own documents. */

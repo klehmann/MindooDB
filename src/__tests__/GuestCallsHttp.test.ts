@@ -425,7 +425,7 @@ describe("guests in calls on a real server (HTTP)", () => {
       ticketId: ticket.ticketId,
       guestSigningKey: keys.signingPublicKey,
       guestEncryptionKey: keys.encryptionPublicKey,
-      rights: ["call", "chatRead", "chatWrite"],
+      rights: ["call", "chatRead", "chatWrite", "attachments"],
       readFrom: Date.now(),
       chat: { groupDocId: "group", readPrefixes: ["m_", "mg_"], writePrefix: "mg_" },
       expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
@@ -435,9 +435,13 @@ describe("guests in calls on a real server (HTTP)", () => {
     await push(t.karsten, USER_DIRECTORY_DB_ID);
     // The guest becomes a reader of the group, without the earlier history.
     await room.addRecipients(group, [{ devicePem: keys.encryptionPublicKey, label: "guest" }], { history: "none" });
-    await room.createDocument({ id: "m_202612_after", assumeUniqueId: true, groupKeyDocId: "group", initialValues: { text: "welcome" } } as never);
+    const after = await room.createDocument({ id: "m_202612_after", assumeUniqueId: true, groupKeyDocId: "group", initialValues: { text: "welcome" } } as never);
+    await room.changeDoc(after, async (d) => {
+      await d.addAttachment(new Uint8Array(Buffer.from("agenda from karsten")), "agenda.txt", "text/plain");
+    });
     await room.createDocument({ id: "gl_secretlobbykey1", assumeUniqueId: true, groupKeyDocId: "group", initialValues: { key: "lobby" } } as never);
     await push(t.karsten, ROOM);
+    await room.pushChangesTo(await t.karsten.connectToServer(baseUrl, ROOM, StoreKind.attachments), { storeKind: StoreKind.attachments } as never);
 
     // An edit of the earlier message after the admission stays out too (judged by the document's creation).
     const before = await room.getDocument("m_202612_before");
@@ -463,6 +467,22 @@ describe("guests in calls on a real server (HTTP)", () => {
     expect(await guestStore.getEntryMetadata(lobbyEntry.id)).toBeNull();
     expect(await guestStore.hasEntries([lobbyEntry.id])).toEqual([]);
 
+    // The guest reads Karsten's file.
+    const [agenda] = chat.attachmentsOf("m_202612_after");
+    expect(agenda?.fileName).toBe("agenda.txt");
+    expect(Buffer.from(await chat.readAttachment("m_202612_after", agenda!.attachmentId)).toString()).toBe("agenda from karsten");
+
+    // A file on the guest's own message, larger than one chunk: Karsten reads it.
+    const big = new Uint8Array(300 * 1024).map((_, i) => i % 251);
+    const withFile = await chat.create("202612_g0", { form: "message", text: "my slides" }, [{ fileName: "slides.bin", mimeType: "application/octet-stream", data: big }]);
+    {
+      const karstenView = await pull(t.karsten, ROOM, true);
+      const doc = await karstenView.getDocument(withFile);
+      const [ref] = doc.getAttachments();
+      expect(ref?.fileName).toBe("slides.bin");
+      expect(Buffer.compare(Buffer.from(await doc.getAttachment(ref!.attachmentId)), Buffer.from(big))).toBe(0);
+    }
+
     // The guest writes and edits its own message; Karsten reads both.
     const mine = await chat.create("202612_g1", { form: "message", text: "hello from the guest" });
     expect(mine).toBe(`${writePrefix}202612_g1`);
@@ -475,7 +495,7 @@ describe("guests in calls on a real server (HTTP)", () => {
     await expect(impostor.create("202612_fake", { text: "I am Karsten" })).rejects.toThrow(/own documents/);
 
     docs = await chat.refresh();
-    expect(docs.map((doc) => doc.docId)).toEqual(["m_202612_after", mine]);
+    expect(docs.map((doc) => doc.docId)).toEqual(["m_202612_after", withFile, mine]);
     expect(docs.find((doc) => doc.docId === mine)?.mine).toBe(true);
 
     // Put out: the token stops working for the documents too.

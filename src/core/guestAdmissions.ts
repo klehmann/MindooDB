@@ -34,6 +34,12 @@ export const MAX_GUEST_ADMISSION_LIFETIME_MS = 24 * 60 * 60 * 1000;
 /** Longest an admission with chat rights may last: a meeting's chat stays readable a while after it. */
 export const MAX_GUEST_CHAT_ADMISSION_LIFETIME_MS = 31 * 24 * 60 * 60 * 1000;
 
+/**
+ * What one admitted guest may write into a chat in all (documents and bytes,
+ * attachments included), counted by the server like a deposit ticket's quota.
+ */
+export const GUEST_CHAT_WRITE_LIMITS = { maxDocs: 2000, maxBytes: 200 * 1024 * 1024 } as const;
+
 /** Document id prefixes: a lowercase letter, then letters, digits and `_`. */
 const DOC_PREFIX_REGEX = /^[a-z][a-z0-9_]{0,63}$/;
 
@@ -250,8 +256,10 @@ export function isGuestChatEntryShape(
   // No key material from a guest: a recipient block on its entry would be read
   // as the group's key series (the group document alone carries those).
   if (entry.recipients !== undefined && entry.recipients !== null) return false;
-  // Only what a trusted server witnessed while the admission lasted.
-  if (entry.receivedAt === undefined) return false;
+  // Only what a trusted server witnessed while the admission lasted. Attachment
+  // chunks carry no witness receipt: they count only through the guest's
+  // witnessed document whose signed `attachmentRefs` name them.
+  if (entry.receivedAt === undefined) return entry.entryType === "attachment_chunk";
   const end = Math.min(record.expiresAt, admission.createdAtTrusted + guestAdmissionMaxLifetime(record.rights));
   if (entry.receivedAt < admission.createdAtTrusted - 5 * 60_000 || entry.receivedAt > end) return false;
   return true;
