@@ -17,6 +17,12 @@ export {
   createExpoSqliteExecutor,
   type ExpoSqliteLike,
 } from "../core/appendonlystores/sqlite/expoSqliteDriver";
+// SQLite-WASM (e.g. in a browser worker on OPFS).
+export {
+  createWasmSqliteBackend,
+  createWasmSqliteExecutor,
+  type WasmSqliteDbLike,
+} from "../core/appendonlystores/sqlite/wasmSqliteDriver";
 // Store RPC, so a host app can serve SQLite stores to a WebView client
 // without importing the whole library (see RpcContentAddressedStore).
 export {
