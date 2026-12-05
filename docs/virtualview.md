@@ -702,7 +702,7 @@ const nav = VirtualViewFactory.createNavigator(view).buildNavigator();
 
 - The heap holds no entries (250,000 documents: about 1 MB instead of about 210 MB). Building the rows the first time takes about 3x longer than the tree.
 - A restart reads only the changes since the stored cursors. When `version` differs from the stored one, the stored view is dropped and built again.
-- `readEntries` reads a page in a few queries (one window of siblings per level), so a page of 200 entries over a bridge costs 3 round trips, not 200.
+- `readEntries` reads a page in a few queries (one window of siblings per category the page runs through). Over a bridge (`RpcSqliteExecutor`), the whole page is read where SQLite runs, by the `view.readEntries` procedure built into `SqlRpcServer`: one round trip per page, whatever the expansion. Navigators with an access check, and servers without the procedure (older versions), read the page on the client side.
 - Use `buildNavigator()`, which returns a `SqlViewNavigator` for these views (`build()` throws). `SqlViewIndex.listViewIds(executor)` and `view.getSqlIndex().drop()` remove views no longer in use.
 - Give the index an executor of its own connection: it writes in transactions.
 

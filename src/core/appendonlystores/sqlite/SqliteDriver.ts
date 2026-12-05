@@ -13,6 +13,12 @@ export interface SqliteExecutor {
   run(sql: string, params?: SqliteValue[]): Promise<{ changes: number }>;
   get(sql: string, params?: SqliteValue[]): Promise<Record<string, unknown> | undefined>;
   all(sql: string, params?: SqliteValue[]): Promise<Record<string, unknown>[]>;
+  /**
+   * Runs a named routine where the database is (see `SqlRpcServer`), so
+   * work of many queries costs one round trip over a bridge. Only remote
+   * executors have it; callers run the work themselves otherwise.
+   */
+  callProcedure?(name: string, args: string): Promise<string>;
 }
 
 export interface SqliteStoreBackend {

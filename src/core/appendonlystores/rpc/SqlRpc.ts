@@ -14,11 +14,21 @@
 import type { SqliteExecutor, SqliteValue } from "../sqlite/SqliteDriver";
 import { concatBytes, splitBytes } from "./storeRpcCodec";
 import { generateRandomUuid } from "../../utils/idGeneration";
+import { SQL_VIEW_READ_ENTRIES, sqlViewReadEntriesProcedure } from "../../indexing/virtualviews/sql/SqlViewNavigator";
 
-export type SqlRpcOpKind = "exec" | "run" | "get" | "all";
+export type SqlRpcOpKind = "exec" | "run" | "get" | "all" | "call";
+
+/** A routine the server runs on a connection: arguments and result are strings (JSON). */
+export type SqlRpcProcedure = (executor: SqliteExecutor, args: string) => Promise<string>;
+
+/** Procedures every server offers (see SqliteExecutor.callProcedure). */
+const BUILTIN_PROCEDURES: Record<string, SqlRpcProcedure> = {
+  [SQL_VIEW_READ_ENTRIES]: sqlViewReadEntriesProcedure,
+};
 
 export interface SqlRpcOp {
   op: SqlRpcOpKind;
+  /** The statement, or the procedure's name for `call`. */
   sql: string;
   /** Parameters; blobs as `{ $blob: n }` (n-th part of the request's bytes). */
   params?: unknown[];
@@ -282,6 +292,11 @@ export class RpcSqliteExecutor implements SqliteExecutor {
     if (!this.inTransaction) await this.lock.wait(this);
     return (await this.flushWith(this.op("all", sql, params))) as Record<string, unknown>[];
   }
+
+  async callProcedure(name: string, args: string): Promise<string> {
+    if (!this.inTransaction) await this.lock.wait(this);
+    return (await this.flushWith(this.op("call", name, [args]))) as string;
+  }
 }
 
 /** The server connection of one scope and connection name, as executors share it (see RpcSqliteExecutor). */
@@ -326,6 +341,8 @@ export interface SqlRpcServerOptions {
    */
   openDatabase(scope: string, connection: string, key: string | undefined): Promise<SqliteExecutor>;
   bytes: SqlRpcServerBytes;
+  /** Procedures in addition to the built-in ones (e.g. reading a page of a view). */
+  procedures?: Record<string, SqlRpcProcedure>;
 }
 
 function isValidKey(value: unknown): value is string {
@@ -340,8 +357,11 @@ export function isSqlRpcRequest(request: unknown): request is SqlRpcRequest {
 /** Runs {@link SqlRpcRequest}s on databases the host opens. */
 export class SqlRpcServer {
   private readonly connections = new Map<string, Promise<SqliteExecutor>>();
+  private readonly procedures: Record<string, SqlRpcProcedure>;
 
-  constructor(private readonly options: SqlRpcServerOptions) {}
+  constructor(private readonly options: SqlRpcServerOptions) {
+    this.procedures = { ...BUILTIN_PROCEDURES, ...options.procedures };
+  }
 
   private executor(request: SqlRpcRequest): Promise<SqliteExecutor> {
     if (!isValidKey(request.scope) || !isValidKey(request.connection)) {
@@ -390,6 +410,10 @@ export class SqlRpcServer {
           results.push(row ? packRow(row, resultBlobs) : null);
         } else if (op === "all") {
           results.push((await executor.all(sql, values)).map((row) => packRow(row, resultBlobs)));
+        } else if (op === "call") {
+          const procedure = Object.prototype.hasOwnProperty.call(this.procedures, sql) ? this.procedures[sql] : undefined;
+          if (!procedure) throw new Error(`SQL RPC: unknown procedure ${sql}`);
+          results.push(await procedure(executor, String(values[0] ?? "")));
         } else {
           throw new Error(`SQL RPC: unknown op ${String(op)}`);
         }
