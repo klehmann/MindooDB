@@ -227,6 +227,37 @@ describe.each(tableKinds)("ActivityIndex (%s table)", (_name, makeTable) => {
     expect((await noComments.query()).events).toHaveLength(0);
   });
 
+  it("keeps the fields of changed parts, so a line can name the nodes", async () => {
+    source.fields.set("map1", { form: "veganode", nodeparentid: "", subject: "Projekt X" });
+    source.fields.set("n1", { form: "veganode", nodeparentid: "map1", noderootid: "map1", subject: "Budget" });
+    source.fields.set("n2", { form: "veganode", nodeparentid: "n1", noderootid: "map1", subject: "Termine" });
+    source.add({ id: "e1", docId: "n1", at: T0 });
+    source.add({ id: "e2", docId: "n2", at: T0 + MIN });
+    const rules: ActivityRules = {
+      subjects: [{ id: "map", match: { form: "veganode", nodeparentid: ["", null] }, fields: ["subject"] }],
+      parts: [{ match: { form: "veganode" }, subject: "noderootid", fields: ["subject"] }],
+    };
+    const feed = index(rules);
+    await feed.update();
+    const [event] = (await feed.query()).events;
+    expect(event).toMatchObject({ subjectDocId: "map1", fields: { subject: "Projekt X" } });
+    expect(event.docs.map((doc) => [doc.docId, doc.fields])).toEqual([
+      ["n1", { subject: "Budget" }],
+      ["n2", { subject: "Termine" }],
+    ]);
+    // A node renamed later carries its new name; a deleted one keeps its old one.
+    source.fields.set("n1", { ...source.fields.get("n1"), subject: "Budget 2027" });
+    source.fields.delete("n2");
+    source.add({ id: "e3", docId: "n1", at: T0 + 2 * MIN, deps: ["e1"] });
+    source.add({ id: "e4", docId: "n2", type: "doc_delete", at: T0 + 3 * MIN, deps: ["e2"] });
+    await feed.update();
+    const [later] = (await feed.query()).events;
+    expect(later.docs.map((doc) => [doc.docId, doc.fields])).toEqual([
+      ["n1", { subject: "Budget 2027" }],
+      ["n2", { subject: "Termine" }],
+    ]);
+  });
+
   it("leaves out what the reader cannot decrypt, technical documents and documents without a rule", async () => {
     wordDoc();
     source.fields.set("set1", { type: "settings" });

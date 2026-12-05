@@ -341,6 +341,28 @@ export class ActivityIndex {
       added++;
     }
 
+    // Fields of changed parts (a node's title), as they are now.
+    const partFieldNames = new Map<string, string[]>();
+    for (const docId of docIds) {
+      const classification = mappings.get(docId)?.classification;
+      if (classification?.partFieldNames?.length && classification.subjectDocId !== docId) {
+        partFieldNames.set(docId, classification.partFieldNames);
+      }
+    }
+    if (partFieldNames.size && this.classifier.readFields) {
+      const current = await this.classifier.readFields([...partFieldNames.keys()]);
+      for (const id of touched) {
+        for (const doc of events.get(id)?.docs ?? []) {
+          const names = partFieldNames.get(doc.docId);
+          const fields = current.get(doc.docId);
+          if (!names || !fields) continue; // deleted since: keep what the event had
+          const picked: Record<string, unknown> = {};
+          for (const name of names) if (fields[name] !== undefined) picked[name] = fields[name];
+          doc.fields = picked;
+        }
+      }
+    }
+
     // 5. Business events from field changes of the subjects.
     if (fresherFields.size) {
       const previous = previousFields;
