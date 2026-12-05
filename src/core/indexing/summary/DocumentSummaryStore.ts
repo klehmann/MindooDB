@@ -1405,7 +1405,12 @@ export class DocumentSummaryStore implements ICacheable {
     this.tableInSync = true;
     this.tableSortFields = sortFields ? JSON.stringify(sortFields) : null;
     this.legacyRecordsMayExist = false;
-    this.lazy = true;
+    // Rows to read later only if there are any. A table with nothing but an
+    // early meta (the tab closed before the flush after the first build)
+    // starts empty and in memory: in lazy mode the rebuild would fill the
+    // entries while the size (the row count) stayed 0, and the full write
+    // that keeps the rebuild would be refused.
+    this.lazy = this.lazyCount > 0;
     this.applyRestoredMeta(meta);
     return true;
   }

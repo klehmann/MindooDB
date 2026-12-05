@@ -202,6 +202,59 @@ class PersistentInMemoryStoreFactory implements ContentAddressedStoreFactory {
 describe("a tenant's cache in SQLite over RPC", () => {
   afterEach(() => setSummarySqlMinEntries(2000));
 
+  it("rebuilds a summary whose table holds only an empty start", async () => {
+    // An early flush wrote the summary's meta (no cursor, no rows); the
+    // tab closed before the flush after the build. The next start finds a
+    // table with nothing in it and builds the summary again. (Seen in Haven
+    // in the browser with 20,000 documents: the size stayed 0.)
+    const { transport } = inProcess();
+    const cacheStore = createSqliteCacheStore(
+      (connection) => new RpcSqliteExecutor(transport, { scope: "tenant-y", connection, key: "abcd" }),
+      { encryptedAtRest: true },
+    );
+    const factory = new BaseMindooTenantFactory(new PersistentInMemoryStoreFactory(), new NodeCryptoAdapter(), undefined, cacheStore);
+    const tenant = (
+      await factory.createTenant({
+        tenantId: "rpc-tenant-y",
+        adminName: "CN=admin/O=test",
+        adminPassword: "adminpw",
+        userName: "CN=user/O=test",
+        userPassword: "userpw",
+      })
+    ).tenant as any;
+    const replaceCacheManager = () => {
+      const old = tenant.cacheManager;
+      if (old.timer) clearTimeout(old.timer);
+      old.disposed = true;
+      tenant.cacheManager = new CacheManager(old.getStore(), { flushIntervalMs: 60000 });
+    };
+    replaceCacheManager();
+    const db = await tenant.openDB("mail", { autoIndexing: false });
+    const summary = db.getSummaryStore({ include: ["folder"] });
+    await (summary as any).ensureRestored();
+    await (summary as any).writeTable((summary as any).getTable(), false);
+    await db.createDocuments(Array.from({ length: 30 }, (_, i) => ({ id: `n_${i}`, initialValues: { folder: "Inbox" } })));
+    await summary.update();
+    const built = summary.getSize();
+    expect(built).toBeGreaterThanOrEqual(30);
+
+    // Closed without the flush after the build.
+    replaceCacheManager();
+    tenant.databaseCache.clear();
+    const reopened = await tenant.openDB("mail", { autoIndexing: false });
+    const again = reopened.getSummaryStore({ include: ["folder"] });
+    await again.update();
+    expect(again.getSize()).toBe(built);
+    // And it is kept this time.
+    await tenant.cacheManager.flush();
+    replaceCacheManager();
+    tenant.databaseCache.clear();
+    const third = (await tenant.openDB("mail", { autoIndexing: false })).getSummaryStore({ include: ["folder"] });
+    await third.update();
+    expect(third.getSize()).toBe(built);
+    await tenant.disposeCacheManager?.();
+  }, 60000);
+
   it("keeps index, summary, full text and documents across a restart", async () => {
     const { transport, calls } = inProcess();
     const cacheStore = createSqliteCacheStore(
