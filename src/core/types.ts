@@ -4480,6 +4480,8 @@ export interface MindooTenantDirectory {
     validFrom?: number;
     /** Knock: the inviter's longest call. */
     maxCallMs?: number;
+    /** Knock: `"chat"` invites an external person into one chat (§6.16, PIN required). */
+    purpose?: "chat";
     maxDocs?: number;
     maxUses?: number;
     maxBytes?: number;
@@ -4524,6 +4526,8 @@ export interface MindooTenantDirectory {
   }): Promise<{ admissionId: string; docId: string; record: import("./guestAdmissions").GuestAdmissionRecord }>;
   /** Put an admitted guest out (any member who can read the call's database). Push `userdirectory` afterwards. */
   revokeGuestAdmission?(admissionId: string): Promise<void>;
+  /** Move an admission's end, e.g. renew a chat invitation (§6.16). Push `userdirectory` afterwards. Returns the end that counts. */
+  extendGuestAdmission?(admissionId: string, expiresAt: number): Promise<number>;
   /** Admissions for a call's database (also ended ones). */
   listGuestAdmissions?(dbId: string): Promise<import("./guestAdmissions").GuestAdmissionInfo[]>;
   /** An admission by id, or null. */
