@@ -23,7 +23,8 @@ export function snapshotViewEntry(entry: ViewEntry) {
   return {
     kind: entry.isCategory() ? "category" : "document",
     origin: entry.origin,
-    docId: entry.docId,
+    // Category ids are generated (tree: a counter, SQL: a hash of the path).
+    docId: entry.isCategory() ? "(category)" : entry.docId,
     level: entry.getLevel(),
     position: entry.getPositionStr(),
     parentPosition: entry.getParentPositionStr(),
@@ -54,7 +55,34 @@ export interface NavigatorOptions {
 }
 
 /** Builds the navigator under test for `docs` (same columns as {@link conformanceColumns}). */
-export type AsyncNavigatorFactory = (docs: ConformanceDoc[], options: NavigatorOptions) => Promise<VirtualViewNavigator>;
+/** What the checks use of a navigator (VirtualViewNavigator, SqlViewNavigator). */
+export type NavigatorUnderTest = Pick<
+  VirtualViewNavigator,
+  | "getCurrentEntry"
+  | "gotoFirst"
+  | "gotoLast"
+  | "gotoNext"
+  | "gotoPrev"
+  | "gotoNextSibling"
+  | "gotoPrevSibling"
+  | "gotoParent"
+  | "gotoFirstChild"
+  | "gotoLastChild"
+  | "gotoNextSelected"
+  | "gotoPrevSelected"
+  | "gotoPos"
+  | "getPos"
+  | "findCategoryEntryByParts"
+  | "readEntries"
+  | "childEntries"
+  | "getSortedDocIdsScoped"
+  | "select"
+  | "collapse"
+  | "expandAll"
+  | "expandToLevel"
+>;
+
+export type AsyncNavigatorFactory = (docs: ConformanceDoc[], options: NavigatorOptions) => Promise<NavigatorUnderTest>;
 
 export const CONFORMANCE_ORIGIN = "conformance";
 
@@ -114,7 +142,7 @@ export function buildOracle(docs: ConformanceDoc[], options: NavigatorOptions): 
   );
 }
 
-type Step = { name: string; sync: (nav: VirtualViewTreeCursor) => boolean; run: (nav: VirtualViewNavigator) => Promise<boolean> };
+type Step = { name: string; sync: (nav: VirtualViewTreeCursor) => boolean; run: (nav: NavigatorUnderTest) => Promise<boolean> };
 
 const STEPS: Step[] = [
   { name: "next", sync: (n) => n.gotoNext(), run: (n) => n.gotoNext() },
@@ -172,10 +200,10 @@ export function describeAsyncNavigatorConformance(factory: AsyncNavigatorFactory
       nav.expandToLevel(1);
       for (const folder of ["Ärger", "alpha"]) {
         const category = oracle.findCategoryEntryByParts([folder]);
-        if (category) {
-          oracle.collapse(category.origin, category.docId);
-          nav.collapse(category.origin, category.docId);
-        }
+        if (category) oracle.collapse(category.origin, category.docId);
+        // Each navigator collapses its own category entry (the ids differ).
+        const own = await nav.findCategoryEntryByParts([folder]);
+        if (own) nav.collapse(own.origin, own.docId);
       }
       for (const doc of docs.filter((_, i) => i % 7 === 0)) {
         oracle.select(CONFORMANCE_ORIGIN, doc.docId, true);

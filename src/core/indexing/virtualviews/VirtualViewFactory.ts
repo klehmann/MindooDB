@@ -5,6 +5,8 @@ import { VirtualViewColumn, VirtualViewColumnOptions } from "./VirtualViewColumn
 import type { VirtualViewEntryData } from "./VirtualViewEntryData";
 import { VirtualViewNavigator } from "./VirtualViewNavigator";
 import type { ViewEntry } from "./ViewEntry";
+import type { ViewNavigator } from "./ViewNavigator";
+import { SqlViewNavigator } from "./sql/SqlViewNavigator";
 import { VirtualViewMergedNavigator, type MergedNavigatorOptions } from "./VirtualViewMergedNavigator";
 import type { IVirtualViewDataProvider } from "./IVirtualViewDataProvider";
 import { MindooDBVirtualViewDataProvider, MindooDBVirtualViewDataProviderOptions } from "./MindooDBVirtualViewDataProvider";
@@ -389,6 +391,10 @@ export class VirtualViewNavigatorBuilder {
    * Build the navigator
    */
   build(): VirtualViewNavigator {
+    const sqlIndex = this.view.getSqlIndex();
+    if (sqlIndex) {
+      throw new Error("This view is kept in SQLite: use buildNavigator()");
+    }
     const topEntry = this.rootEntry ?? this.view.getRoot();
     
     return new VirtualViewNavigator(
@@ -399,6 +405,27 @@ export class VirtualViewNavigatorBuilder {
       this.accessCheck,
       this.dontShowEmptyCategories
     );
+  }
+
+  /**
+   * The navigator for the view: in memory (VirtualViewNavigator) or, for a
+   * view kept in SQLite, a SqlViewNavigator. Both have the methods of
+   * {@link ViewNavigator}.
+   */
+  buildNavigator(): ViewNavigator {
+    const sqlIndex = this.view.getSqlIndex();
+    if (!sqlIndex) {
+      return this.build();
+    }
+    if (this.rootEntry) {
+      throw new Error("Starting from a category is not supported for views kept in SQLite yet");
+    }
+    return new SqlViewNavigator(sqlIndex, sqlIndex.getExecutor(), {
+      withCategories: this.withCategories === WithCategories.YES,
+      withDocuments: this.withDocuments === WithDocuments.YES,
+      accessCheck: this.accessCheck,
+      dontShowEmptyCategories: this.dontShowEmptyCategories,
+    });
   }
 }
 

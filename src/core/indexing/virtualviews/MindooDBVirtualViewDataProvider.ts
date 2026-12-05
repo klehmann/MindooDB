@@ -94,6 +94,7 @@ export class MindooDBVirtualViewDataProvider implements IVirtualViewDataProvider
   
   /** Track documents currently in the view from this provider */
   private knownDocIds: Set<string> = new Set();
+  private trackKnownDocIds = true;
 
   private readonly dbKey: string | null;
   /** Normalized id-prefix filter, `undefined` for all documents. */
@@ -198,6 +199,18 @@ export class MindooDBVirtualViewDataProvider implements IVirtualViewDataProvider
     this.view = view;
   }
 
+  /**
+   * Whether this provider remembers which documents it delivered (default).
+   * Views kept in SQLite turn it off: the view knows its documents, and a
+   * million ids would sit in memory for nothing. Removals are then always
+   * sent (unknown ones are ignored), and a rescan from the start resets the
+   * origin (VirtualViewDataChange.resetOrigin).
+   */
+  setTrackKnownDocIds(track: boolean): void {
+    this.trackKnownDocIds = track;
+    if (!track) this.knownDocIds.clear();
+  }
+
   async update(options?: VirtualViewUpdateOptions): Promise<void> {
     if (!this.view) {
       throw new Error("Data provider not initialized - call init() first");
@@ -255,6 +268,9 @@ export class MindooDBVirtualViewDataProvider implements IVirtualViewDataProvider
         }
       }
     }
+    if (!this.trackKnownDocIds && this.cursor === null) {
+      change.resetOrigin = true;
+    }
     const filingDocIds = this.pendingFilingDocIds;
     const processedDocIds = filingDocIds.size > 0 ? new Set<string>() : null;
 
@@ -267,7 +283,7 @@ export class MindooDBVirtualViewDataProvider implements IVirtualViewDataProvider
       processedDocIds?.add(docId);
 
       if (doc.isDeleted()) {
-        if (this.knownDocIds.has(docId)) {
+        if (!this.trackKnownDocIds || this.knownDocIds.has(docId)) {
           change.removeEntry(docId);
           this.knownDocIds.delete(docId);
         }
@@ -281,8 +297,8 @@ export class MindooDBVirtualViewDataProvider implements IVirtualViewDataProvider
           // `VirtualView.purgeEntriesByDecryptionKeyId` to drop entries in
           // bulk when a key is revoked, without re-reading the database.
           change.addEntry(docId, columnValues, doc.getDecryptionKeyId());
-          this.knownDocIds.add(docId);
-        } else if (this.knownDocIds.has(docId)) {
+          if (this.trackKnownDocIds) this.knownDocIds.add(docId);
+        } else if (!this.trackKnownDocIds || this.knownDocIds.has(docId)) {
           change.removeEntry(docId);
           this.knownDocIds.delete(docId);
         }
