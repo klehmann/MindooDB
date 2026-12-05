@@ -651,8 +651,10 @@ export {
   type ReadEntriesOptions,
   type ViewEntry,
   type ViewNavigator,
+  type MergedViewNavigator,
   SqlViewIndex,
   SqlViewNavigator,
+  SqlViewMergedNavigator,
   viewRowLayout,
   type ViewChangeBatch,
 } from "./indexing/virtualviews";

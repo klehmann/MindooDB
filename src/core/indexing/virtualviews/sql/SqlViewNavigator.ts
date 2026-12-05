@@ -409,21 +409,36 @@ export class SqlViewNavigator implements ViewNavigator {
 
   /** Up to `limit` children of `parent` after (or before) `from`, in that direction. */
   private async fetchSiblings(parent: ParentNode, from: SqlViewEntry | null, forward: boolean, limit: number): Promise<SqlViewEntry[]> {
+    return this.fetchSiblingsAfter(parent, from ? { key: this.siblingKey(parent, from), index: from.getSiblingIndex() } : null, forward, limit);
+  }
+
+  /**
+   * Up to `limit` children of `parent` after (or before) the child with
+   * sibling key `from.key` and sibling index `from.index` (it need not
+   * exist: a key between two children works with the index it would have);
+   * `from` null = from the edge.
+   */
+  private async fetchSiblingsAfter(
+    parent: ParentNode,
+    from: { key: string; index: number } | null,
+    forward: boolean,
+    limit: number,
+  ): Promise<SqlViewEntry[]> {
     const t = SQL_VIEW_TABLES;
-    const first = from ? from.getSiblingIndex() + (forward ? 1 : -1) : forward ? 1 : parent.childCount;
+    const first = from ? from.index + (forward ? 1 : -1) : forward ? 1 : parent.childCount;
     const direction = forward ? 1 : -1;
     const cmp = forward ? ">" : "<";
     const order = forward ? "ASC" : "DESC";
     if (parent.childrenAreCategories) {
       const rows = (await this.sql.all(
         `SELECT * FROM ${t.cat} WHERE view_id = ? AND parent_key = ? AND cat_key <> ''${from ? ` AND cat_key ${cmp} ?` : ""} ORDER BY cat_key ${order} LIMIT ?`,
-        from ? [this.viewId, parent.key, from.catKey, limit] : [this.viewId, parent.key, limit],
+        from ? [this.viewId, parent.key, from.key, limit] : [this.viewId, parent.key, limit],
       )) as unknown as RawCat[];
       return rows.map((raw, i) => this.categoryEntry(raw, parent, first + i * direction));
     }
     const rows = (await this.sql.all(
       `SELECT cat_key, sort_key, origin, doc_id, cols, key_id FROM ${t.row} WHERE view_id = ? AND cat_key = ?${from ? ` AND sort_key ${cmp} ?` : ""} ORDER BY sort_key ${order} LIMIT ?`,
-      from ? [this.viewId, parent.key, from.sortKey, limit] : [this.viewId, parent.key, limit],
+      from ? [this.viewId, parent.key, from.key, limit] : [this.viewId, parent.key, limit],
     )) as unknown as RawDoc[];
     return rows.map((raw, i) => this.documentEntry(raw, parent, first + i * direction));
   }
@@ -826,6 +841,36 @@ export class SqlViewNavigator implements ViewNavigator {
       const entry = this.currentFiltered();
       if (entry && (selectedOnly === SelectedOnly.NO || this.isSelected(entry.origin, entry.docId))) yield entry;
     } while (selectedOnly === SelectedOnly.YES ? await this.gotoPrevSelected() : await this.gotoPrev());
+  }
+
+  // ===== For SqlViewMergedNavigator =====
+
+  /** @internal The categories below (and including) `entry` whose children are documents, in view order. */
+  async leafCategoriesBelow(entry: SqlViewEntry): Promise<SqlViewEntry[]> {
+    const parent = await this.asParent(entry);
+    if (!parent.childrenAreCategories) return parent.childCount > 0 ? [entry] : [];
+    const out: SqlViewEntry[] = [];
+    for (const child of await this.allChildren(parent)) out.push(...(await this.leafCategoriesBelow(child)));
+    return out;
+  }
+
+  /**
+   * @internal Up to `limit` documents of a leaf category after (or before)
+   * the sort key `from` (exclusive), with their sibling indexes.
+   */
+  async documentsOf(category: SqlViewEntry, from: string | null, forward: boolean, limit: number, fromIndex?: number): Promise<SqlViewEntry[]> {
+    const parent = await this.asParent(category);
+    if (from === null) return this.fetchSiblingsAfter(parent, null, forward, limit);
+    // The sibling index the key would have: documents up to it (forward) or before it.
+    let index = fromIndex;
+    if (index === undefined) {
+      const row = (await this.sql.get(
+        `SELECT COUNT(*) AS n FROM ${SQL_VIEW_TABLES.row} WHERE view_id = ? AND cat_key = ? AND sort_key ${forward ? "<=" : "<"} ?`,
+        [this.viewId, category.catKey, from],
+      )) as { n: number } | undefined;
+      index = Number(row?.n ?? 0) + (forward ? 0 : 1);
+    }
+    return this.fetchSiblingsAfter(parent, { key: from, index }, forward, limit);
   }
 
   // ===== Reading where SQLite runs =====

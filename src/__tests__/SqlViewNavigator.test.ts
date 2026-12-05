@@ -11,6 +11,7 @@ import { createNodeSqliteExecutor } from "../node/appendonlystores/sqlite/NodeSq
 import type { SqliteExecutor } from "../core/appendonlystores/sqlite/SqliteDriver";
 import { RpcSqliteExecutor, SqlRpcServer, type SqlRpcClientTransport, type SqlRpcRequest } from "../core/appendonlystores/rpc/SqlRpc";
 import { VirtualViewFactory } from "../core/indexing/virtualviews/VirtualViewFactory";
+import { SqlViewMergedNavigator } from "../core/indexing/virtualviews/sql/SqlViewMergedNavigator";
 import type { ViewEntry } from "../core/indexing/virtualviews/ViewEntry";
 import {
   buildConformanceView,
@@ -265,4 +266,50 @@ describe("SqlViewNavigator from a category, and key ranges", () => {
       expect(snap(await own.childDocumentsByKey(ownYear, key, exact))).toEqual(snap(await tree.childDocumentsByKey(treeYear, key, exact)));
     }
   });
+});
+
+describe("SqlViewMergedNavigator", () => {
+  const docs = conformanceDocs(500, 13);
+  async function both(paths: unknown[][]) {
+    const view = buildConformanceView(docs);
+    const sql = createNodeSqliteExecutor(new DatabaseSync(":memory:"));
+    const index = new SqlViewIndex(sql, "merged", viewRowLayout(conformanceColumns(), "root"));
+    await index.applyChanges({ origin: CONFORMANCE_ORIGIN, removals: [], additions: docs });
+    return { tree: VirtualViewFactory.createMergedNavigator(view, paths), own: new SqlViewMergedNavigator(index, sql, paths) };
+  }
+  type Merged = Awaited<ReturnType<typeof both>>["tree"] | Awaited<ReturnType<typeof both>>["own"];
+  const one = (entry: ViewEntry | null) => (entry ? JSON.stringify(snapshotViewEntry(entry)) : "null");
+  async function walk(nav: Merged, forward: boolean): Promise<string[]> {
+    const out: string[] = [];
+    if (await (forward ? nav.gotoFirst() : nav.gotoLast())) {
+      do out.push(one(await nav.getCurrentEntry()));
+      while (await (forward ? nav.gotoNext() : nav.gotoPrev()));
+    }
+    return out;
+  }
+
+  for (const paths of [[["Inbox"], ["Archiv"]], [["Zebra"]], [["Ärger"], ["nope"], ["Inbox"], ["alpha"]]]) {
+    it(`merges like the in-memory merged navigator (${paths.map((p) => p.join("/")).join(", ")})`, async () => {
+      const { tree, own } = await both(paths);
+      const forward = await walk(tree, true);
+      expect(forward.length).toBeGreaterThan(40);
+      expect(await walk(own, true)).toEqual(forward);
+      expect(await walk(own, false)).toEqual(await walk(tree, false));
+      expect(await own.countDocuments()).toBe(await tree.countDocuments());
+      expect(await own.getDocumentCountUpperBound()).toBe(await tree.getDocumentCountUpperBound());
+
+      // Positions as paging tokens: jump into the middle, then both ways.
+      const middle = JSON.parse(forward[Math.floor(forward.length / 2)]).position as string;
+      for (const nav of [tree, own]) expect(await nav.gotoPos(middle)).toBe(true);
+      const moves: string[][] = [[], []];
+      for (const [i, nav] of [tree, own].entries()) {
+        for (const step of ["next", "next", "prev", "prev", "prev", "next"]) {
+          await (step === "next" ? nav.gotoNext() : nav.gotoPrev());
+          moves[i].push(one(await nav.getCurrentEntry()));
+        }
+      }
+      expect(moves[1]).toEqual(moves[0]);
+      expect(one(await own.getPos("1"))).toBe(one(await tree.getPos("1")));
+    });
+  }
 });

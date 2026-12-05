@@ -5,8 +5,9 @@ import { VirtualViewColumn, VirtualViewColumnOptions } from "./VirtualViewColumn
 import { VirtualViewEntryData } from "./VirtualViewEntryData";
 import { VirtualViewNavigator } from "./VirtualViewNavigator";
 import type { ViewEntry } from "./ViewEntry";
-import type { ViewNavigator } from "./ViewNavigator";
+import type { MergedViewNavigator, ViewNavigator } from "./ViewNavigator";
 import { SqlViewNavigator } from "./sql/SqlViewNavigator";
+import { SqlViewMergedNavigator } from "./sql/SqlViewMergedNavigator";
 import { VirtualViewMergedNavigator, type MergedNavigatorOptions } from "./VirtualViewMergedNavigator";
 import type { IVirtualViewDataProvider } from "./IVirtualViewDataProvider";
 import { MindooDBVirtualViewDataProvider, MindooDBVirtualViewDataProviderOptions } from "./MindooDBVirtualViewDataProvider";
@@ -478,7 +479,31 @@ export class VirtualViewFactory {
     rootCategoryPaths: unknown[][],
     options?: MergedNavigatorOptions
   ): VirtualViewMergedNavigator {
+    if (view.isSqlBacked()) {
+      throw new Error("This view is kept in SQLite: use createMergedViewNavigator()");
+    }
     return new VirtualViewMergedNavigator(view, rootCategoryPaths, options);
+  }
+
+  /**
+   * Like {@link createMergedNavigator}, for a view in memory or kept in
+   * SQLite: the cursor methods both merged navigators have
+   * ({@link MergedViewNavigator}).
+   */
+  static createMergedViewNavigator(
+    view: VirtualView,
+    rootCategoryPaths: unknown[][],
+    options?: { accessCheck?: (entry: ViewEntry) => boolean },
+  ): MergedViewNavigator {
+    const sqlIndex = view.getSqlIndex();
+    if (sqlIndex) {
+      return new SqlViewMergedNavigator(sqlIndex, sqlIndex.getExecutor(), rootCategoryPaths, options);
+    }
+    return new VirtualViewMergedNavigator(
+      view,
+      rootCategoryPaths,
+      options?.accessCheck ? { accessCheck: options.accessCheck as (entry: VirtualViewEntryData) => boolean } : undefined,
+    );
   }
 
   /**
