@@ -167,6 +167,16 @@ interface RawDoc {
   key_id: string | null;
 }
 
+interface SiblingWindow {
+  /** Key of the sibling the window starts after; null = from the edge. */
+  after: string | null;
+  entries: SqlViewEntry[];
+  /** Index in `entries` by sibling key. */
+  positions: Map<string, number>;
+  /** Fewer rows than asked for: nothing beyond the last entry. */
+  exhausted: boolean;
+}
+
 export interface SqlViewNavigatorOptions {
   withCategories?: boolean;
   withDocuments?: boolean;
@@ -191,6 +201,10 @@ export class SqlViewNavigator implements ViewNavigator {
   private expandedOrCollapsedEntries = new Set<string>();
   private expandAllByDefault = false;
   private expandLevel = 0;
+  /** Sibling windows of the bulk read in progress (see withWindows), by direction and parent key. */
+  private windows: Map<string, SiblingWindow> | null = null;
+  private windowSize = 1;
+  private static readonly MAX_WINDOW = 500;
 
   constructor(
     private readonly index: SqlViewIndex,
@@ -296,24 +310,70 @@ export class SqlViewNavigator implements ViewNavigator {
 
   /** First (or last) child of `parent` after (or before) `from`, by key; `from` null = from the edge. */
   private async step(parent: ParentNode, from: SqlViewEntry | null, forward: boolean): Promise<SqlViewEntry | null> {
-    const t = SQL_VIEW_TABLES;
-    const siblingIndex = from ? from.getSiblingIndex() + (forward ? 1 : -1) : forward ? 1 : parent.childCount;
-    if (parent.childrenAreCategories) {
-      const cmp = forward ? ">" : "<";
-      const order = forward ? "ASC" : "DESC";
-      const raw = (await this.sql.get(
-        `SELECT * FROM ${t.cat} WHERE view_id = ? AND parent_key = ? AND cat_key <> ''${from ? ` AND cat_key ${cmp} ?` : ""} ORDER BY cat_key ${order} LIMIT 1`,
-        from ? [this.viewId, parent.key, from.catKey] : [this.viewId, parent.key],
-      )) as RawCat | undefined;
-      return raw ? this.categoryEntry(raw, parent, siblingIndex) : null;
+    if (!this.windows) return (await this.fetchSiblings(parent, from, forward, 1))[0] ?? null;
+    // Inside a bulk read: serve steps from a window of siblings read in one query.
+    const windowKey = `${forward ? ">" : "<"}${parent.key}`;
+    const window = this.windows.get(windowKey);
+    if (window) {
+      const at = from ? window.positions.get(this.siblingKey(parent, from)) : window.after === null ? -1 : undefined;
+      if (at !== undefined) {
+        if (at + 1 < window.entries.length) return window.entries[at + 1];
+        if (window.exhausted) return null;
+      }
     }
+    const entries = await this.fetchSiblings(parent, from, forward, this.windowSize);
+    const positions = new Map<string, number>();
+    entries.forEach((entry, i) => positions.set(this.siblingKey(parent, entry), i));
+    this.windows.set(windowKey, {
+      after: from ? this.siblingKey(parent, from) : null,
+      entries,
+      positions,
+      exhausted: entries.length < this.windowSize,
+    });
+    return entries[0] ?? null;
+  }
+
+  /** The key `step` moves by among the children of `parent`. */
+  private siblingKey(parent: ParentNode, entry: SqlViewEntry): string {
+    return parent.childrenAreCategories ? entry.catKey : entry.sortKey;
+  }
+
+  /** Up to `limit` children of `parent` after (or before) `from`, in that direction. */
+  private async fetchSiblings(parent: ParentNode, from: SqlViewEntry | null, forward: boolean, limit: number): Promise<SqlViewEntry[]> {
+    const t = SQL_VIEW_TABLES;
+    const first = from ? from.getSiblingIndex() + (forward ? 1 : -1) : forward ? 1 : parent.childCount;
+    const direction = forward ? 1 : -1;
     const cmp = forward ? ">" : "<";
     const order = forward ? "ASC" : "DESC";
-    const raw = (await this.sql.get(
-      `SELECT cat_key, sort_key, origin, doc_id, cols, key_id FROM ${t.row} WHERE view_id = ? AND cat_key = ?${from ? ` AND sort_key ${cmp} ?` : ""} ORDER BY sort_key ${order} LIMIT 1`,
-      from ? [this.viewId, parent.key, from.sortKey] : [this.viewId, parent.key],
-    )) as RawDoc | undefined;
-    return raw ? this.documentEntry(raw, parent, siblingIndex) : null;
+    if (parent.childrenAreCategories) {
+      const rows = (await this.sql.all(
+        `SELECT * FROM ${t.cat} WHERE view_id = ? AND parent_key = ? AND cat_key <> ''${from ? ` AND cat_key ${cmp} ?` : ""} ORDER BY cat_key ${order} LIMIT ?`,
+        from ? [this.viewId, parent.key, from.catKey, limit] : [this.viewId, parent.key, limit],
+      )) as unknown as RawCat[];
+      return rows.map((raw, i) => this.categoryEntry(raw, parent, first + i * direction));
+    }
+    const rows = (await this.sql.all(
+      `SELECT cat_key, sort_key, origin, doc_id, cols, key_id FROM ${t.row} WHERE view_id = ? AND cat_key = ?${from ? ` AND sort_key ${cmp} ?` : ""} ORDER BY sort_key ${order} LIMIT ?`,
+      from ? [this.viewId, parent.key, from.sortKey, limit] : [this.viewId, parent.key, limit],
+    )) as unknown as RawDoc[];
+    return rows.map((raw, i) => this.documentEntry(raw, parent, first + i * direction));
+  }
+
+  /**
+   * Runs `work` with sibling windows: each `step` reads up to `size`
+   * siblings at once and serves the following steps from them, so a page
+   * of N entries costs a few queries instead of N. The windows live only
+   * for this call, so later reads see later changes.
+   */
+  private async withWindows<T>(size: number, work: () => Promise<T>): Promise<T> {
+    if (this.windows) return work();
+    this.windows = new Map();
+    this.windowSize = Math.min(Math.max(size, 2), SqlViewNavigator.MAX_WINDOW);
+    try {
+      return await work();
+    } finally {
+      this.windows = null;
+    }
   }
 
   /** The child at a 1-based sibling index. */
@@ -665,9 +725,11 @@ export class SqlViewNavigator implements ViewNavigator {
       if (entry && (!options.selectedOnly || this.isSelected(entry.origin, entry.docId))) out.push(entry);
     };
     await this.ensureStack();
-    if (options.includeCurrent) take();
-    while (out.length < options.count && (await step())) take();
-    return out;
+    return this.withWindows(options.count + 1, async () => {
+      if (options.includeCurrent) take();
+      while (out.length < options.count && (await step())) take();
+      return out;
+    });
   }
 
   async *entriesForward(selectedOnly: SelectedOnly = SelectedOnly.NO): AsyncGenerator<ViewEntry> {
