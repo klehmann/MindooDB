@@ -21,7 +21,7 @@
  * (SQLite) order agree.
  */
 import type { CollationName } from "../../collation/collationKey";
-import { summarySortKey } from "../summary/summarySortKey";
+import { EMPTY_SORT_KEY, summarySortKey } from "../summary/summarySortKey";
 
 /** Content code units move up by this much, so 0x01 and 0x02 stay free. */
 const SHIFT = 2;
@@ -53,11 +53,24 @@ export function viewKeyComponent(value: unknown, descending: boolean, collation:
   return descending ? invert(component) : component;
 }
 
+/**
+ * The key component of a category value. Unlike sort columns, the tree keeps
+ * "not categorized" (`null`) apart from an empty string: values, then "",
+ * then `null` (ascending).
+ */
+export function viewCategoryComponent(value: unknown, descending: boolean, collation: CollationName): string | null {
+  if (value === null || value === undefined) {
+    const component = shift(EMPTY_SORT_KEY + "1") + TERMINATOR;
+    return descending ? invert(component) : component;
+  }
+  return viewKeyComponent(value, descending, collation);
+}
+
 /** Key of a category path (one value per level, a document's whole category path for its row). */
 export function viewCategoryKey(values: readonly unknown[], descending: readonly boolean[], collation: CollationName): string | null {
   let key = "";
   for (let i = 0; i < values.length; i++) {
-    const component = viewKeyComponent(values[i], descending[i] ?? false, collation);
+    const component = viewCategoryComponent(values[i], descending[i] ?? false, collation);
     if (component === null) return null;
     key += component;
   }
@@ -72,8 +85,12 @@ export function viewDocumentSortKey(
   docId: string,
   collation: CollationName,
 ): string | null {
-  const columns = viewCategoryKey(values, descending, collation);
-  if (columns === null) return null;
+  let columns = "";
+  for (let i = 0; i < values.length; i++) {
+    const component = viewKeyComponent(values[i], descending[i] ?? false, collation);
+    if (component === null) return null;
+    columns += component;
+  }
   return columns + tieBreakComponent(origin) + tieBreakComponent(docId);
 }
 
