@@ -115,4 +115,51 @@ describe("ActivityIndex on a MindooDB", () => {
     const { events } = await index.query();
     expect(events.map((event) => event.fields?.title)).toEqual(["Alle"]);
   });
+
+  it("matches and fires field events on nested fields the summary includes", async () => {
+    // A CRM-like deal: the status lives in a nested object, which the summary
+    // only carries when the database's summary setup includes the path.
+    const deals = await env.openDB("deals");
+    await deals.setSummarySetup!({ include: ["deal.status"] });
+    const rules: ActivityRules = {
+      subjects: [
+        {
+          id: "deal",
+          match: { form: "deal" },
+          fields: ["subject", "deal.status"],
+          events: [
+            { id: "won", when: { field: "deal.status", to: "won" }, highlight: true },
+            { id: "qualified", when: { field: "deal.status", from: "lead", to: "open" } },
+            { id: "reopened", when: { field: "deal.status", from: "won", to: "open" } },
+          ],
+        },
+      ],
+    };
+    const index = new ActivityIndex({
+      feedKey: "activity-tenant/deals",
+      source: createMindooDBActivitySource(deals),
+      table: new MemoryActivityTable(),
+      classifier: createSummaryRuleClassifier(rules, createSummaryFieldReader(deals), { prepare: summaryPrepare(deals) }),
+      sessionGapMs: 0,
+    });
+    const deal = await deals.createDocument({ initialValues: { form: "deal", subject: "Rollout", deal: { status: "open" } } } as never);
+    await index.update();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await deals.changeDoc(await deals.getDocument(deal.getId()), (d) => {
+      (d.getData().deal as { status: string }).status = "won";
+    });
+    await index.update();
+    // Reopening fires only the rule whose `from` matches, not "qualified".
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await deals.changeDoc(await deals.getDocument(deal.getId()), (d) => {
+      (d.getData().deal as { status: string }).status = "open";
+    });
+    await index.update();
+    const { events } = await index.query();
+    // Field events come on top of the edit sessions they happened in.
+    expect(events.map((event) => event.verb).sort()).toEqual(["create", "edit", "edit", "reopened", "won"]);
+    const won = events.find((event) => event.verb === "won")!;
+    expect(won).toMatchObject({ subjectDocId: deal.getId(), highlight: true, fields: { subject: "Rollout", "deal.status": "won" } });
+  });
 });
+
