@@ -459,15 +459,18 @@ nav.expandToLevel(2);               // Expand to level 2
 nav.expand("virtualview", "cat_8"); // Expand specific category
 nav.collapse("virtualview", "cat_8");
 
-// Position-based navigation
-nav.gotoFirst();                    // Go to first entry
-nav.gotoLast();                     // Go to last entry
-nav.gotoNext();                     // Go to next entry
-nav.gotoPrev();                     // Go to previous entry
-nav.gotoPos("1.2.3");               // Go to position "1.2.3"
+// Position-based navigation (asynchronous: a view may live in SQLite)
+await nav.gotoFirst();              // Go to first entry
+await nav.gotoLast();               // Go to last entry
+await nav.gotoNext();               // Go to next entry
+await nav.gotoPrev();               // Go to previous entry
+await nav.gotoPos("1.2.3");         // Go to position "1.2.3"
 
 // Get current entry
-const entry = nav.getCurrentEntry();
+const entry = await nav.getCurrentEntry();
+
+// A page of entries in one call
+const page = await nav.readEntries({ count: 50 });
 console.log(entry?.getPositionStr());  // "1.2.3"
 console.log(entry?.getLevel());        // 2
 console.log(entry?.isCategory());      // true/false
@@ -479,13 +482,13 @@ console.log(entry?.isCategory());      // true/false
 
 ```typescript
 const nav = VirtualViewFactory.createMergedNavigator(view, [["acc1/inbox"], ["acc2/INBOX"]]);
-let page = nav.readForward({ limit: 50 });          // { entries, nextKey }
+let page = await nav.readForward({ limit: 50 });    // { entries, nextKey }
 while (page.nextKey) {
-  page = nav.readForward({ after: page.nextKey, limit: 50 });
+  page = await nav.readForward({ after: page.nextKey, limit: 50 });
 }
-nav.readBackward({ limit: 50 });                    // newest-last order reversed
-nav.gotoFirst(); nav.gotoNext(); nav.getCurrentEntry();
-nav.gotoPos(entry.getPositionStr());                // tree positions work as tokens too
+await nav.readBackward({ limit: 50 });              // newest-last order reversed
+await nav.gotoFirst(); await nav.gotoNext(); await nav.getCurrentEntry();
+await nav.gotoPos(entry.getPositionStr());          // tree positions work as tokens too
 ```
 
 Paging is key-based, so a page stays correct when the view changes between two reads. Categories are resolved on every read, so a live view's new categories are picked up.
@@ -540,7 +543,7 @@ import { VirtualViewFactory, CallbackAccessCheck } from "./indexing/virtualviews
 
 // Simple callback-based access check
 const nav = VirtualViewFactory.createNavigator(view)
-  .withAccessCallback((nav, entry) => {
+  .withAccessCallback((entry) => {
     // Only show entries the current user has access to
     if (entry.isCategory()) {
       return true; // Always show categories (will be hidden if empty)
@@ -557,7 +560,7 @@ const nav = VirtualViewFactory.createNavigator(view)
 class RoleBasedAccessCheck implements IViewEntryAccessCheck {
   constructor(private userRoles: string[]) {}
   
-  isVisible(nav: VirtualViewNavigator, entry: VirtualViewEntryData): boolean {
+  isVisible(entry: ViewEntry): boolean {
     if (entry.isCategory()) {
       return true;
     }
@@ -737,7 +740,7 @@ navBuilder
   .documentsOnly()            // Include only documents
   .hideEmptyCategories()      // Hide categories with no documents
   .withAccessCheck(check)     // Set access control check
-  .withAccessCallback(fn)     // Set callback-based access check
+  .withAccessCallback(fn)     // Set callback-based access check: (entry: ViewEntry) => boolean
   .fromCategory(path)         // Start from category (e.g., "Sales\\2024")
   .fromEntry(entry)           // Start from specific entry
   .build(): VirtualViewNavigator
@@ -745,24 +748,27 @@ navBuilder
 
 ### VirtualViewNavigator
 
+Navigation is asynchronous, so a view kept in SQLite can answer every step with a query. Entries come as `ViewEntry` (data, position and counts, no tree links); expansion and selection state stay synchronous.
+
 ```typescript
 // Navigation
-nav.gotoFirst(): boolean
-nav.gotoLast(): boolean
-nav.gotoNext(): boolean
-nav.gotoPrev(): boolean
-nav.gotoNextSibling(): boolean
-nav.gotoPrevSibling(): boolean
-nav.gotoParent(): boolean
-nav.gotoFirstChild(): boolean
-nav.gotoPos(posStr): boolean      // e.g., "1.2.3"
+await nav.gotoFirst(): Promise<boolean>
+await nav.gotoLast(): Promise<boolean>
+await nav.gotoNext(): Promise<boolean>
+await nav.gotoPrev(): Promise<boolean>
+await nav.gotoNextSibling(): Promise<boolean>
+await nav.gotoPrevSibling(): Promise<boolean>
+await nav.gotoParent(): Promise<boolean>
+await nav.gotoFirstChild(): Promise<boolean>
+await nav.gotoPos(posStr): Promise<boolean>   // e.g., "1.2.3"
 
-// Current entry
-nav.getCurrentEntry(): VirtualViewEntryData | null
+// Current entry and pages
+await nav.getCurrentEntry(): Promise<ViewEntry | null>
+await nav.readEntries({ count, backwards?, selectedOnly?, includeCurrent? }): Promise<ViewEntry[]>
 
 // Iteration
-nav.entriesForward(selectedOnly?): AsyncGenerator<VirtualViewEntryData>
-nav.entriesBackward(selectedOnly?): AsyncGenerator<VirtualViewEntryData>
+nav.entriesForward(selectedOnly?): AsyncGenerator<ViewEntry>
+nav.entriesBackward(selectedOnly?): AsyncGenerator<ViewEntry>
 
 // Expand/collapse
 nav.expandAll(): this
@@ -779,10 +785,10 @@ nav.selectAllEntries(): this
 nav.deselectAllEntries(): this
 nav.isSelected(origin, docId): boolean
 
-// Child access
-nav.childDocuments(entry, descending?): VirtualViewEntryData[]
-nav.childCategories(entry, descending?): VirtualViewEntryData[]
-nav.childEntries(entry, descending?): VirtualViewEntryData[]
+// Child access (entry null = top level)
+await nav.childDocuments(entry, descending?): Promise<ViewEntry[]>
+await nav.childCategories(entry, descending?): Promise<ViewEntry[]>
+await nav.childEntries(entry, descending?): Promise<ViewEntry[]>
 ```
 
 ### VirtualViewEntryData

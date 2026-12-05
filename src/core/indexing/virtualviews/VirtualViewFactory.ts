@@ -4,6 +4,7 @@ import { VirtualView, type ViewDataSourceInfo } from "./VirtualView";
 import { VirtualViewColumn, VirtualViewColumnOptions } from "./VirtualViewColumn";
 import type { VirtualViewEntryData } from "./VirtualViewEntryData";
 import { VirtualViewNavigator } from "./VirtualViewNavigator";
+import type { ViewEntry } from "./ViewEntry";
 import { VirtualViewMergedNavigator, type MergedNavigatorOptions } from "./VirtualViewMergedNavigator";
 import type { IVirtualViewDataProvider } from "./IVirtualViewDataProvider";
 import { MindooDBVirtualViewDataProvider, MindooDBVirtualViewDataProviderOptions } from "./MindooDBVirtualViewDataProvider";
@@ -344,9 +345,7 @@ export class VirtualViewNavigatorBuilder {
   /**
    * Set a callback-based access check
    */
-  withAccessCallback(
-    callback: (nav: VirtualViewNavigator, entry: VirtualViewEntryData) => boolean
-  ): this {
+  withAccessCallback(callback: (entry: ViewEntry) => boolean): this {
     this.accessCheck = new CallbackAccessCheck(callback);
     return this;
   }

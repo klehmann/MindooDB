@@ -199,7 +199,7 @@ class PermissionBasedView {
     const allowedOrigins = this.userPermissions.get(userId) || [];
     
     const nav = VirtualViewFactory.createNavigator(view)
-      .withAccessCallback((nav, entry) => {
+      .withAccessCallback((entry) => {
         if (entry.isCategory()) {
           return true; // Always show categories
         }
@@ -244,7 +244,7 @@ class RoleBasedViewAccess {
     const userRoles = this.userRoles.get(userId) || [];
     
     const nav = VirtualViewFactory.createNavigator(view)
-      .withAccessCallback((nav, entry) => {
+      .withAccessCallback((entry) => {
         if (entry.isCategory()) {
           return true;
         }
