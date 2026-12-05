@@ -90,9 +90,108 @@ describe("views of a database kept in SQLite", () => {
       });
       await restarted.update();
       await memory.update();
-      // A few re-evaluated documents, not a rescan of all 40.
-      expect(added).toBeLessThan(10);
+      // Only the changed document is read again.
+      expect(added).toBe(1);
       expect(await listing(VirtualViewFactory.createNavigator(restarted).buildNavigator())).toEqual(await listing(memNav()));
     }, 120000);
+  }
+
+  it("are stored under an id and version, rebuilt when the version changes, and dropped", async () => {
+    const ctx = await createWitnessingTenant("tenant-sqlview-storage");
+    const db = await ctx.tenant.openDB("people");
+    for (let i = 0; i < 12; i++) {
+      const doc = await db.createDocument();
+      await db.changeDoc(doc, (d) => {
+        Object.assign(d.getData(), { name: `Person ${i}`, dept: ["Sales", "Support"][i % 2], salary: i });
+      });
+    }
+    const sql = createNodeSqliteExecutor(new DatabaseSync(":memory:"));
+    const open = async (version: string) => {
+      const view = await buildView(db, false);
+      await view.useSqlStorage(sql, "people", version);
+      let added = 0;
+      view.onDidUpdate((stats) => {
+        added += stats.addedCount;
+      });
+      await view.update();
+      await view.sqlSettled();
+      return { view, added };
+    };
+    const first = await open("v1");
+    expect(first.view.isSqlBacked()).toBe(true);
+    expect(first.added).toBe(12);
+    const listed = await listing(VirtualViewFactory.createNavigator(first.view).buildNavigator());
+    expect(listed).toHaveLength(14);
+
+    // Same version: resumes, nothing re-read.
+    expect((await open("v1")).added).toBe(0);
+    // New version: the stored view is dropped and built again.
+    const rebuilt = await open("v2");
+    expect(rebuilt.added).toBe(12);
+    expect(await listing(VirtualViewFactory.createNavigator(rebuilt.view).buildNavigator())).toEqual(listed);
+
+    expect(await SqlViewIndex.listViewIds(sql)).toEqual(["people"]);
+    await rebuilt.view.getSqlIndex()!.drop();
+    expect(await SqlViewIndex.listViewIds(sql)).toEqual([]);
+  }, 120000);
+
+  for (const kept of ["memory", "sqlite"] as const) {
+    it(`build in batches, stop, and resume where they stopped (${kept})`, async () => {
+      const ctx = await createWitnessingTenant(`tenant-sqlview-resume-${kept}`);
+      const db = await ctx.tenant.openDB("people");
+      for (let i = 0; i < 300; i++) {
+        const doc = await db.createDocument();
+        await db.changeDoc(doc, (d) => {
+          Object.assign(d.getData(), { name: `Person ${i}`, dept: ["Sales", "Support", "Board"][i % 3], salary: i });
+        });
+      }
+      const sql = createNodeSqliteExecutor(new DatabaseSync(":memory:"));
+      const open = async () => {
+        const view = await buildView(db, false);
+        if (kept === "sqlite") await view.useSqlStorage(sql, "people", "v1");
+        let added = 0;
+        view.onDidUpdate((stats) => {
+          added += stats.addedCount;
+        });
+        return { view, added: () => added };
+      };
+      const rowProgress = (origin: string) => origin !== "summary";
+
+      // First run: stop after two batches of 50.
+      const first = await open();
+      const seen: Array<{ processed: number; total: number }> = [];
+      await first.view.update({
+        applyBatchSize: 50,
+        onProgress: ({ processed, total, origin }) => {
+          if (!rowProgress(origin)) return;
+          seen.push({ processed, total });
+          return seen.length < 2;
+        },
+      });
+      expect(seen).toEqual([
+        { processed: 50, total: 300 },
+        { processed: 100, total: 300 },
+      ]);
+      expect(first.added()).toBe(100);
+
+      // Resume: in the same view, or (SQLite) in a new one after a restart.
+      const resumed = kept === "sqlite" ? await open() : first;
+      const before = resumed.added();
+      const totals: number[] = [];
+      await resumed.view.update({
+        applyBatchSize: 50,
+        onProgress: ({ total, origin }) => {
+          if (rowProgress(origin)) totals.push(total);
+        },
+      });
+      expect(resumed.added() - before).toBe(200);
+      expect(totals[totals.length - 1]).toBe(200);
+
+      const fresh = await buildView(db, false);
+      await fresh.update();
+      const nav = (view: typeof fresh) => VirtualViewFactory.createNavigator(view).buildNavigator();
+      expect(await listing(nav(resumed.view))).toEqual(await listing(nav(fresh)));
+      expect((await listing(nav(fresh))).length).toBe(303);
+    }, 300000);
   }
 });

@@ -135,6 +135,28 @@ export class SqlViewIndex {
     await this.ensureRoot();
   }
 
+  /** Deletes the view entirely (rows, categories, state). */
+  async drop(): Promise<void> {
+    await this.init();
+    for (const table of Object.values(SQL_VIEW_TABLES)) {
+      await this.sql.run(`DELETE FROM ${table} WHERE view_id = ?`, [this.viewId]);
+    }
+    this.initialized = false;
+  }
+
+  /**
+   * The ids of the views stored with `sql`, e.g. to drop the views no
+   * longer in use (`new SqlViewIndex(sql, id, layout).drop()`, any layout).
+   */
+  static async listViewIds(sql: SqliteExecutor): Promise<string[]> {
+    const table = (await sql.get(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, [SQL_VIEW_TABLES.cat])) as
+      | { name: string }
+      | undefined;
+    if (!table) return [];
+    const rows = (await sql.all(`SELECT DISTINCT view_id FROM ${SQL_VIEW_TABLES.cat} ORDER BY view_id`)) as Array<{ view_id: string }>;
+    return rows.map((row) => row.view_id);
+  }
+
   /**
    * Applies a change batch in one transaction. Counts and totals of the
    * categories are collected per batch and written once per category.
