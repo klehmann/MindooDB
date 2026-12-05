@@ -19,6 +19,7 @@ import type { CacheManager } from "../../cache/CacheManager";
 import type { MindooDB } from "../../types";
 import { generateRandomUuid } from "../../utils/idGeneration";
 import { VirtualViewFilingJoin, isFilingAwareDataProvider, type FilingJoinState } from "./VirtualViewFilingJoin";
+import type { SqlViewIndex } from "./sql/SqlViewIndex";
 
 /** Statistics passed to {@link VirtualView.onDidUpdate} listeners. */
 export interface VirtualViewUpdateStats {
@@ -228,6 +229,11 @@ export class VirtualView {
   private liveUpdatePending: boolean = false;
   private liveBoundDbs: Set<MindooDB> = new Set();
 
+  // Views kept in SQLite (see useSqlIndex): changes go to the index, in order.
+  private sqlIndex: SqlViewIndex | null = null;
+  private sqlChain: Promise<void> = Promise.resolve();
+  private sqlError: unknown = null;
+
   constructor(columns: VirtualViewColumn[]) {
     this.columns = [...columns];
     this.categoryColumns = [];
@@ -367,6 +373,91 @@ export class VirtualView {
     for (const provider of this.dataProviderByOrigin.values()) {
       await provider.update(options);
     }
+    await this.sqlSettled();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Views kept in SQLite
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Keep this view in SQLite instead of a tree in memory (large views, B6
+   * of the 1M documents plan). Call after adding the data providers and
+   * before the first update: restores the providers' cursors from the
+   * index, so an update only reads what changed since. Navigate with
+   * `VirtualViewFactory.createNavigator(view).build()` as usual; it hands
+   * out a SqlViewNavigator.
+   */
+  async useSqlIndex(index: SqlViewIndex): Promise<this> {
+    this.sqlIndex = index;
+    this.indexBuilt = true;
+    for (const provider of this.dataProviderByOrigin.values()) {
+      (provider as { setTrackKnownDocIds?: (track: boolean) => void }).setTrackKnownDocIds?.(false);
+    }
+    const state = (await index.readState()) as { providers?: Record<string, unknown> } | null;
+    for (const [origin, provider] of this.dataProviderByOrigin) {
+      const providerState = state?.providers?.[origin];
+      if (providerState !== undefined && "importCacheState" in provider) {
+        (provider as { importCacheState(state: unknown): void }).importCacheState(providerState);
+      }
+    }
+    return this;
+  }
+
+  /** The SQLite index when the view is kept in SQLite, else `null`. */
+  getSqlIndex(): SqlViewIndex | null {
+    return this.sqlIndex;
+  }
+
+  isSqlBacked(): boolean {
+    return this.sqlIndex !== null;
+  }
+
+  /** Waits until every change handed to the SQLite index is written; throws a failed write. */
+  async sqlSettled(): Promise<void> {
+    await this.sqlChain;
+    if (this.sqlError) {
+      const error = this.sqlError;
+      this.sqlError = null;
+      throw error;
+    }
+  }
+
+  private applyChangesToSql(change: VirtualViewDataChange): void {
+    const index = this.sqlIndex!;
+    const batch = {
+      origin: change.origin,
+      reset: change.resetOrigin,
+      removals: [...change.getRemovals()],
+      additions: [...change.getAdditions().values()],
+    };
+    // The providers' cursors as of this change: written with it.
+    const providers: Record<string, unknown> = {};
+    for (const [origin, provider] of this.dataProviderByOrigin) {
+      if ("exportCacheState" in provider) {
+        const state = (provider as { exportCacheState(): unknown }).exportCacheState() as Record<string, unknown>;
+        const { knownDocIds: _knownDocIds, ...rest } = state ?? {};
+        providers[origin] = rest;
+      }
+    }
+    const stats: VirtualViewUpdateStats = { addedCount: batch.additions.length, removedCount: batch.removals.length };
+    this.sqlChain = this.sqlChain.then(async () => {
+      if (this.sqlError) return;
+      try {
+        await index.applyChanges(batch);
+        await index.writeState({ providers });
+        this.lastIndexUpdateTime = Date.now();
+        for (const listener of this.updateListeners) {
+          try {
+            listener(stats);
+          } catch {
+            // Listener errors must not disturb view maintenance.
+          }
+        }
+      } catch (error) {
+        this.sqlError = error;
+      }
+    });
   }
 
   /**
@@ -416,6 +507,7 @@ export class VirtualView {
     if (provider) {
       await this.refreshFilingJoin();
       await provider.update(options);
+      await this.sqlSettled();
     }
   }
 
@@ -489,6 +581,10 @@ export class VirtualView {
    * Apply changes from a data provider
    */
   applyChanges(change: VirtualViewDataChange): void {
+    if (this.sqlIndex) {
+      this.applyChangesToSql(change);
+      return;
+    }
     this.indexBuilt = true;
     let indexChanged = false;
     if (this.cacheManager && !this.replayingJournal && change.hasChanges()) {
@@ -726,6 +822,17 @@ export class VirtualView {
    * callers may invoke it speculatively without performance concerns.
    */
   purgeEntriesByDecryptionKeyId(origin: string, decryptionKeyId: string): void {
+    if (this.sqlIndex) {
+      const index = this.sqlIndex;
+      this.sqlChain = this.sqlChain.then(async () => {
+        try {
+          await index.purgeByDecryptionKeyId(origin, decryptionKeyId);
+        } catch (error) {
+          this.sqlError = error;
+        }
+      });
+      return;
+    }
     const change = new VirtualViewDataChange(origin);
     for (const [scopedKey, entries] of this.entriesByDocId.entries()) {
       const parsed = parseScopedDocIdKey(scopedKey);
@@ -1551,6 +1658,7 @@ export class VirtualView {
    * Mark the view as dirty (call after applyChanges).
    */
   private markViewDirty(): void {
+    if (this.sqlIndex) return; // SQLite keeps itself
     this.isDirty = true;
     this.cacheManager?.markDirty();
   }

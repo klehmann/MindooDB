@@ -92,6 +92,7 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
   private appliedPosition: SummaryStorePosition | null = null;
   /** Documents currently present in the view from this provider. */
   private knownDocIds: Set<string> = new Set();
+  private trackKnownDocIds = true;
   /**
    * Full-text scores of the previous update run (docId → rounded
    * normalized score). Needed to detect membership flips AND score changes
@@ -225,6 +226,18 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     }
   }
 
+  /**
+   * Whether this provider remembers which documents it delivered (default).
+   * Views kept in SQLite turn it off: the view knows its documents, and a
+   * million ids would sit in memory for nothing. Removals are then always
+   * sent (unknown ones are ignored), and a rescan from the start resets the
+   * origin (VirtualViewDataChange.resetOrigin).
+   */
+  setTrackKnownDocIds(track: boolean): void {
+    this.trackKnownDocIds = track;
+    if (!track) this.knownDocIds.clear();
+  }
+
   async update(options?: VirtualViewUpdateOptions): Promise<void> {
     if (!this.view) {
       throw new Error("Data provider not initialized - call init() first");
@@ -321,11 +334,14 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
       forced.add(docId);
     }
 
+    if (!this.trackKnownDocIds && !delta) {
+      change.resetOrigin = true;
+    }
     for (const entry of this.candidateEntries(forced, delta)) {
       if (!this.inIdScope(entry.docId)) {
         // Only reachable for rows restored from a cache built with a
         // different prefix filter (see importCacheState).
-        if (this.knownDocIds.has(entry.docId)) {
+        if (!this.trackKnownDocIds || this.knownDocIds.has(entry.docId)) {
           change.removeEntry(entry.docId);
           this.knownDocIds.delete(entry.docId);
         }
@@ -366,8 +382,8 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
           this.computeColumnValues(columns, context),
           entry.decryptionKeyId ?? undefined
         );
-        this.knownDocIds.add(entry.docId);
-      } else if (this.knownDocIds.has(entry.docId)) {
+        if (this.trackKnownDocIds) this.knownDocIds.add(entry.docId);
+      } else if (!this.trackKnownDocIds || this.knownDocIds.has(entry.docId)) {
         change.removeEntry(entry.docId);
         this.knownDocIds.delete(entry.docId);
       }
@@ -380,7 +396,7 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
       ? [...storeDelta.removedDocIds, ...forced]
       : Array.from(this.knownDocIds);
     for (const docId of removalCandidates) {
-      if (this.knownDocIds.has(docId) && !this.summary.getEntry(docId)) {
+      if ((!this.trackKnownDocIds || this.knownDocIds.has(docId)) && !this.summary.getEntry(docId)) {
         change.removeEntry(docId);
         this.knownDocIds.delete(docId);
       }

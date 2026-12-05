@@ -2,6 +2,7 @@ import type { VirtualView } from "./VirtualView";
 import { VirtualViewEntryData } from "./VirtualViewEntryData";
 import type { IViewEntryAccessCheck } from "./IViewEntryAccessCheck";
 import type { ViewEntry } from "./ViewEntry";
+import type { ViewNavigator } from "./ViewNavigator";
 import { VirtualViewTreeCursor } from "./VirtualViewTreeCursor";
 import { SelectedOnly, WithCategories, WithDocuments, type ScopedDocId } from "./types";
 
@@ -28,7 +29,7 @@ export interface ReadEntriesOptions {
  *
  * Selection and expansion are state of the navigator and stay synchronous.
  */
-export class VirtualViewNavigator {
+export class VirtualViewNavigator implements ViewNavigator {
   private readonly cursor: VirtualViewTreeCursor;
 
   constructor(

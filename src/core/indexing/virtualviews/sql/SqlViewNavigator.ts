@@ -14,6 +14,7 @@
 import type { SqliteExecutor } from "../../../appendonlystores/sqlite/SqliteDriver";
 import type { IViewEntryAccessCheck } from "../IViewEntryAccessCheck";
 import type { ViewEntry } from "../ViewEntry";
+import type { ViewNavigator } from "../ViewNavigator";
 import { createScopedDocId, ORIGIN_VIRTUALVIEW, scopedDocIdKey, SelectedOnly, TotalMode, type ScopedDocId } from "../types";
 import type { ReadEntriesOptions } from "../VirtualViewNavigator";
 import { viewCategoryComponent } from "../viewSortKeys";
@@ -173,7 +174,7 @@ export interface SqlViewNavigatorOptions {
   dontShowEmptyCategories?: boolean;
 }
 
-export class SqlViewNavigator {
+export class SqlViewNavigator implements ViewNavigator {
   private readonly sql: SqliteExecutor;
   private readonly viewId: string;
   private readonly withCategories: boolean;

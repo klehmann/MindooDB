@@ -58,6 +58,8 @@ export function viewCategoryId(categoryKey: string): string {
 
 export interface ViewChangeBatch {
   origin: string;
+  /** Remove every row of this origin first (a provider rescanning from the start). */
+  reset?: boolean;
   /** Documents leaving the view. */
   removals: Iterable<string>;
   /** Documents (re)entering the view with their column values (`decryptionKeyId` optional). */
@@ -84,6 +86,11 @@ export class SqlViewIndex {
     readonly viewId: string,
     readonly layout: ViewRowLayout,
   ) {}
+
+  /** The executor the index writes with (the navigator reads with it). */
+  getExecutor(): SqliteExecutor {
+    return this.sql;
+  }
 
   async init(): Promise<void> {
     if (this.initialized) return;
@@ -134,10 +141,17 @@ export class SqlViewIndex {
    */
   async applyChanges(batch: ViewChangeBatch): Promise<{ added: number; removed: number }> {
     await this.init();
+    const t = SQL_VIEW_TABLES;
     const removeIds = new Set<string>(batch.removals);
+    if (batch.reset) {
+      const all = (await this.sql.all(`SELECT doc_id FROM ${t.doc} WHERE view_id = ? AND origin = ?`, [
+        this.viewId,
+        batch.origin,
+      ])) as unknown as Array<{ doc_id: string }>;
+      for (const { doc_id } of all) removeIds.add(doc_id);
+    }
     const additions = [...batch.additions];
     for (const addition of additions) removeIds.add(addition.docId);
-    const t = SQL_VIEW_TABLES;
     const deltas = new Map<string, CategoryDelta>();
     const delta = (key: string): CategoryDelta => {
       let d = deltas.get(key);
@@ -307,6 +321,44 @@ export class SqlViewIndex {
         queue.sort((a, b) => b.length - a.length);
       }
     }
+  }
+
+  /** Stored state of the view's data providers (cursors), see VirtualView.useSqlIndex. */
+  async readState(): Promise<unknown | null> {
+    await this.init();
+    const row = (await this.sql.get(`SELECT state FROM ${SQL_VIEW_TABLES.meta} WHERE view_id = ?`, [this.viewId])) as
+      | { state: string }
+      | undefined;
+    return row ? (JSON.parse(row.state) as unknown) : null;
+  }
+
+  async writeState(state: unknown): Promise<void> {
+    await this.init();
+    await this.sql.run(`INSERT OR REPLACE INTO ${SQL_VIEW_TABLES.meta} (view_id, state) VALUES (?, ?)`, [
+      this.viewId,
+      JSON.stringify(state),
+    ]);
+  }
+
+  /** Removes the documents of an origin that were encrypted with a key (key revoked). */
+  async purgeByDecryptionKeyId(origin: string, decryptionKeyId: string): Promise<number> {
+    await this.init();
+    const rows = (await this.sql.all(
+      `SELECT DISTINCT doc_id FROM ${SQL_VIEW_TABLES.row} WHERE view_id = ? AND origin = ? AND key_id = ?`,
+      [this.viewId, origin, decryptionKeyId],
+    )) as unknown as Array<{ doc_id: string }>;
+    if (rows.length === 0) return 0;
+    const { removed } = await this.applyChanges({ origin, removals: rows.map((row) => row.doc_id), additions: [] });
+    return removed;
+  }
+
+  /** Number of document rows. */
+  async countRows(): Promise<number> {
+    await this.init();
+    const row = (await this.sql.get(`SELECT descendant_doc_count AS n FROM ${SQL_VIEW_TABLES.cat} WHERE view_id = ? AND cat_key = ''`, [
+      this.viewId,
+    ])) as { n: number } | undefined;
+    return Number(row?.n ?? 0);
   }
 
   // ===== Reads (for the navigator and tests) =====

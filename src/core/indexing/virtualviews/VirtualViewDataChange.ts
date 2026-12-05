@@ -14,6 +14,13 @@ export class VirtualViewDataChange {
   /** Document IDs and their computed values to add to the view */
   private _additions: Map<string, EntryData> = new Map();
 
+  /**
+   * The provider rescans its source from the start and does not track which
+   * documents it delivered before (views kept in SQLite): every row of this
+   * origin that the change does not add again goes.
+   */
+  resetOrigin = false;
+
   constructor(origin: string) {
     this.origin = origin;
   }
@@ -62,7 +69,7 @@ export class VirtualViewDataChange {
    * Check if there are any changes to apply
    */
   hasChanges(): boolean {
-    return this._removals.size > 0 || this._additions.size > 0;
+    return this.resetOrigin || this._removals.size > 0 || this._additions.size > 0;
   }
 
   /**
@@ -78,6 +85,7 @@ export class VirtualViewDataChange {
   clear(): void {
     this._removals.clear();
     this._additions.clear();
+    this.resetOrigin = false;
   }
 
   toString(): string {

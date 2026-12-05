@@ -650,6 +650,11 @@ export {
   type IFilingAwareDataProvider,
   type ReadEntriesOptions,
   type ViewEntry,
+  type ViewNavigator,
+  SqlViewIndex,
+  SqlViewNavigator,
+  viewRowLayout,
+  type ViewChangeBatch,
 } from "./indexing/virtualviews";
 
 // Summary-first data provider factory (summary buffer when possible,
