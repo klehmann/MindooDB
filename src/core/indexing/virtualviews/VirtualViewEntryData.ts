@@ -2,6 +2,7 @@ import { ViewEntrySortKey } from "./ViewEntrySortKey";
 import { ViewEntrySortKeyComparator } from "./ViewEntrySortKeyComparator";
 import { LOW_SORTVAL, HIGH_SORTVAL, LOW_ORIGIN, HIGH_ORIGIN, baseSensitivityCollator } from "./types";
 import type { VirtualView } from "./VirtualView";
+import type { ViewEntry } from "./ViewEntry";
 
 /**
  * State only entries with children need (categories and the root): the
@@ -61,7 +62,7 @@ const hasOwn = (record: Record<string, unknown>, key: string): boolean =>
  * Entry in a VirtualView, representing a document or category.
  * Forms a tree structure with sorted child entries.
  */
-export class VirtualViewEntryData {
+export class VirtualViewEntryData implements ViewEntry {
   /** Reference to the parent view */
   private readonly parentView: VirtualView;
   
@@ -509,6 +510,21 @@ export class VirtualViewEntryData {
 
   getPositionStr(): string {
     return this.getPosition().join(".");
+  }
+
+  getParentPositionStr(): string | null {
+    const parent = this.getParent();
+    return parent && !parent.isRoot() ? parent.getPositionStr() : null;
+  }
+
+  getCategoryPath(): unknown[] {
+    const path: unknown[] = [];
+    let current: VirtualViewEntryData | null = this.isCategory() ? this : this.getParent();
+    while (current && !current.isRoot()) {
+      if (current.isCategory()) path.unshift(current.getCategoryValue());
+      current = current.getParent();
+    }
+    return path;
   }
 
   // Descendant count management

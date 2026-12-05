@@ -24,7 +24,7 @@ function buildView(): VirtualView {
 }
 
 describe("VirtualViewEntryData (compact entries)", () => {
-  it("document entries have no children, counts or totals", () => {
+  it("document entries have no children, counts or totals", async () => {
     const view = buildView();
     const [doc] = view.getEntries("o", "d1");
     expect(doc.isDocument()).toBe(true);
@@ -46,7 +46,7 @@ describe("VirtualViewEntryData (compact entries)", () => {
     expect(view.getRoot().getDescendantDocumentCount()).toBe(3);
   });
 
-  it("keeps counts and totals right when entries leave and come back", () => {
+  it("keeps counts and totals right when entries leave and come back", async () => {
     const view = buildView();
     const remove = new VirtualViewDataChange("o");
     remove.removeEntry("d1");
@@ -70,7 +70,7 @@ describe("VirtualViewEntryData (compact entries)", () => {
     expect(view.getRoot().getDescendantDocumentCount()).toBe(2);
   });
 
-  it("stores column values as a copy and skips undefined", () => {
+  it("stores column values as a copy and skips undefined", async () => {
     const view = buildView();
     const [doc] = view.getEntries("o", "d1");
     doc.setColumnValues({ a: 1, b: undefined, c: "x" });
@@ -97,7 +97,7 @@ describe("VirtualViewEntryData (compact entries)", () => {
     expect(doc.getColumnValues()).toEqual({});
   });
 
-  it("treats __proto__ as an ordinary column name", () => {
+  it("treats __proto__ as an ordinary column name", async () => {
     const view = buildView();
     const [doc] = view.getEntries("o", "d1");
     const values = JSON.parse('{"__proto__": {"polluted": true}, "x": 1}') as Record<string, unknown>;
@@ -112,7 +112,7 @@ describe("VirtualViewEntryData (compact entries)", () => {
     expect(doc.getColumnValues()).toEqual({ x: 1 });
   });
 
-  it("computes positions from the current sibling indexes (no stale positions)", () => {
+  it("computes positions from the current sibling indexes (no stale positions)", async () => {
     const view = buildView();
     const navigator = new VirtualViewNavigator(view, view.getRoot(), WithCategories.YES, WithDocuments.YES);
     const [d3] = view.getEntries("o", "d3");
@@ -127,7 +127,7 @@ describe("VirtualViewEntryData (compact entries)", () => {
     view.applyChanges(add);
     expect(d3.getPositionStr()).toBe("3.1");
     expect(d2.getPosition()).toEqual([2, 3]);
-    expect(navigator.getSortedEntriesMultiple("o", new Set(["d3", "d0", "d2"])).map((e) => e.docId)).toEqual([
+    expect((await navigator.getSortedEntriesMultiple("o", new Set(["d3", "d0", "d2"]))).map((e) => e.docId)).toEqual([
       "d0",
       "d2",
       "d3",

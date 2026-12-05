@@ -77,6 +77,8 @@ export { ViewEntrySortKeyComparator } from "./ViewEntrySortKeyComparator";
 
 // Navigation
 export { VirtualViewNavigator } from "./VirtualViewNavigator";
+export type { ReadEntriesOptions } from "./VirtualViewNavigator";
+export type { ViewEntry } from "./ViewEntry";
 export {
   VirtualViewMergedNavigator,
   type MergedEntryKey,

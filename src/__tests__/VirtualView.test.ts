@@ -16,7 +16,7 @@ import {
 
 describe("VirtualView", () => {
   describe("VirtualViewColumn", () => {
-    it("should create a category column", () => {
+    it("should create a category column", async () => {
       const column = VirtualViewColumn.category("department", {
         title: "Department",
         sorting: ColumnSorting.ASCENDING,
@@ -28,7 +28,7 @@ describe("VirtualView", () => {
       expect(column.sorting).toBe(ColumnSorting.ASCENDING);
     });
 
-    it("should throw error for category column without sorting", () => {
+    it("should throw error for category column without sorting", async () => {
       expect(() => {
         new VirtualViewColumn({
           name: "test",
@@ -38,7 +38,7 @@ describe("VirtualView", () => {
       }).toThrow("Category column 'test' must have a sorting direction");
     });
 
-    it("should create a sorted column", () => {
+    it("should create a sorted column", async () => {
       const column = VirtualViewColumn.sorted("lastName", ColumnSorting.ASCENDING);
 
       expect(column.name).toBe("lastName");
@@ -46,7 +46,7 @@ describe("VirtualView", () => {
       expect(column.sorting).toBe(ColumnSorting.ASCENDING);
     });
 
-    it("should create a total column", () => {
+    it("should create a total column", async () => {
       const column = VirtualViewColumn.total("salary", TotalMode.SUM);
 
       expect(column.name).toBe("salary");
@@ -55,7 +55,7 @@ describe("VirtualView", () => {
   });
 
   describe("VirtualView basic operations", () => {
-    it("should create a view with columns", () => {
+    it("should create a view with columns", async () => {
       const view = new VirtualView([
         VirtualViewColumn.category("category", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -66,7 +66,7 @@ describe("VirtualView", () => {
       expect(view.getSortColumns()).toHaveLength(1);
     });
 
-    it("should get root entry", () => {
+    it("should get root entry", async () => {
       const view = new VirtualView([
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
       ]);
@@ -78,7 +78,7 @@ describe("VirtualView", () => {
       expect(root.getChildCount()).toBe(0);
     });
 
-    it("should apply changes and add entries", () => {
+    it("should apply changes and add entries", async () => {
       const view = new VirtualView([
         VirtualViewColumn.category("category", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -105,7 +105,7 @@ describe("VirtualView", () => {
       expect(categories[1].getChildDocumentCount()).toBe(1);
     });
 
-    it("should handle document removal", () => {
+    it("should handle document removal", async () => {
       const view = new VirtualView([
         VirtualViewColumn.category("category", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -127,7 +127,7 @@ describe("VirtualView", () => {
       expect(view.getRoot().getDescendantDocumentCount()).toBe(1);
     });
 
-    it("should remove empty categories", () => {
+    it("should remove empty categories", async () => {
       const view = new VirtualView([
         VirtualViewColumn.category("category", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -149,7 +149,7 @@ describe("VirtualView", () => {
       expect(view.getRoot().getChildCount()).toBe(0);
     });
 
-    it("should handle backslash-separated categories", () => {
+    it("should handle backslash-separated categories", async () => {
       const view = new VirtualView([
         VirtualViewColumn.category("category", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -172,7 +172,7 @@ describe("VirtualView", () => {
       expect(year2024.getChildCount()).toBe(2);
     });
 
-    it("should fan out array category values and preserve backslash hierarchy", () => {
+    it("should fan out array category values and preserve backslash hierarchy", async () => {
       const view = new VirtualView([
         VirtualViewColumn.category("category", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -201,7 +201,7 @@ describe("VirtualView", () => {
   });
 
   describe("VirtualView totals", () => {
-    it("should compute SUM totals for categories", () => {
+    it("should compute SUM totals for categories", async () => {
       const view = new VirtualView([
         VirtualViewColumn.category("department", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -226,7 +226,7 @@ describe("VirtualView", () => {
       expect(sales?.getColumnValue("salary")).toBe(110000);
     });
 
-    it("should compute AVERAGE totals for categories", () => {
+    it("should compute AVERAGE totals for categories", async () => {
       const view = new VirtualView([
         VirtualViewColumn.category("department", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -247,7 +247,7 @@ describe("VirtualView", () => {
   describe("VirtualViewNavigator", () => {
     let view: VirtualView;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       view = new VirtualView([
         VirtualViewColumn.category("category", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -349,7 +349,7 @@ describe("VirtualView", () => {
       expect(entries.every(e => e.isCategory())).toBe(true);
     });
 
-    it("should handle position navigation", () => {
+    it("should handle position navigation", async () => {
       const nav = new VirtualViewNavigator(
         view,
         view.getRoot(),
@@ -359,13 +359,13 @@ describe("VirtualView", () => {
       nav.expandAll();
 
       // Go to position 1 (first category)
-      expect(nav.gotoPos("1")).toBe(true);
-      const entry = nav.getCurrentEntry();
+      expect((await nav.gotoPos("1"))).toBe(true);
+      const entry = (await nav.getCurrentEntry());
       expect(entry?.isCategory()).toBe(true);
       expect(entry?.getCategoryValue()).toBe("A");
     });
 
-    it("should handle selection", () => {
+    it("should handle selection", async () => {
       const nav = new VirtualViewNavigator(
         view,
         view.getRoot(),
@@ -382,7 +382,7 @@ describe("VirtualView", () => {
       expect(nav.isSelected("test", "doc1")).toBe(false);
     });
 
-    it("should handle selectAll/deselectAll", () => {
+    it("should handle selectAll/deselectAll", async () => {
       const nav = new VirtualViewNavigator(
         view,
         view.getRoot(),
@@ -432,7 +432,7 @@ describe("VirtualView", () => {
   });
 
   describe("Sorting", () => {
-    it("should sort categories in ascending order", () => {
+    it("should sort categories in ascending order", async () => {
       const view = new VirtualView([
         VirtualViewColumn.category("category", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -451,7 +451,7 @@ describe("VirtualView", () => {
       expect(categories[2].getCategoryValue()).toBe("Zebra");
     });
 
-    it("should sort categories in descending order", () => {
+    it("should sort categories in descending order", async () => {
       const view = new VirtualView([
         VirtualViewColumn.category("category", { sorting: ColumnSorting.DESCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -470,7 +470,7 @@ describe("VirtualView", () => {
       expect(categories[2].getCategoryValue()).toBe("Apple");
     });
 
-    it("should sort documents by multiple columns", () => {
+    it("should sort documents by multiple columns", async () => {
       const view = new VirtualView([
         VirtualViewColumn.sorted("lastName", ColumnSorting.ASCENDING),
         VirtualViewColumn.sorted("firstName", ColumnSorting.ASCENDING),
@@ -491,7 +491,7 @@ describe("VirtualView", () => {
   });
 
   describe("Multiple origins", () => {
-    it("should handle documents from multiple origins", () => {
+    it("should handle documents from multiple origins", async () => {
       const view = new VirtualView([
         VirtualViewColumn.category("category", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -522,7 +522,7 @@ describe("VirtualView", () => {
     let view: VirtualView;
     let nav: VirtualViewNavigator;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       view = new VirtualView([
         VirtualViewColumn.category("category", { sorting: ColumnSorting.ASCENDING }),
         VirtualViewColumn.sorted("name", ColumnSorting.ASCENDING),
@@ -546,47 +546,47 @@ describe("VirtualView", () => {
     });
 
     describe("getPos / getPosArray", () => {
-      it("should get entry at position without moving cursor", () => {
+      it("should get entry at position without moving cursor", async () => {
         // Navigate to a known position
-        nav.gotoPos("1");
-        const initialEntry = nav.getCurrentEntry();
+        (await nav.gotoPos("1"));
+        const initialEntry = (await nav.getCurrentEntry());
         
         // Get entry at different position without moving cursor
-        const entryAt2 = nav.getPos("2");
+        const entryAt2 = (await nav.getPos("2"));
         expect(entryAt2).not.toBeNull();
         expect(entryAt2?.getCategoryValue()).toBe("B");
         
         // Cursor should still be at original position
-        const currentEntry = nav.getCurrentEntry();
+        const currentEntry = (await nav.getCurrentEntry());
         expect(currentEntry).toBe(initialEntry);
       });
 
-      it("should return null for non-existent position", () => {
-        const entry = nav.getPos("99");
+      it("should return null for non-existent position", async () => {
+        const entry = (await nav.getPos("99"));
         expect(entry).toBeNull();
       });
 
-      it("should work with getPosArray", () => {
-        const entry = nav.getPosArray([1]);
+      it("should work with getPosArray", async () => {
+        const entry = (await nav.getPosArray([1]));
         expect(entry?.getCategoryValue()).toBe("A");
       });
     });
 
     describe("findCategoryEntry", () => {
-      it("should find category by path string", () => {
-        const categoryA = nav.findCategoryEntry("A");
+      it("should find category by path string", async () => {
+        const categoryA = (await nav.findCategoryEntry("A"));
         expect(categoryA).not.toBeNull();
         expect(categoryA?.getCategoryValue()).toBe("A");
       });
 
-      it("should return null for non-existent category", () => {
-        const category = nav.findCategoryEntry("NonExistent");
+      it("should return null for non-existent category", async () => {
+        const category = (await nav.findCategoryEntry("NonExistent"));
         expect(category).toBeNull();
       });
     });
 
     describe("findCategoryEntry with nested categories", () => {
-      it("should find nested categories by path", () => {
+      it("should find nested categories by path", async () => {
         // Create a view with nested categories
         const nestedView = new VirtualView([
           VirtualViewColumn.category("category", { sorting: ColumnSorting.ASCENDING }),
@@ -608,12 +608,12 @@ describe("VirtualView", () => {
         nestedNav.expandAll();
 
         // Find top-level category
-        const year2024 = nestedNav.findCategoryEntry("2024");
+        const year2024 = (await nestedNav.findCategoryEntry("2024"));
         expect(year2024).not.toBeNull();
         expect(year2024?.getCategoryValue()).toBe("2024");
 
         // Find nested category
-        const q1 = nestedNav.findCategoryEntry("2024\\Q1");
+        const q1 = (await nestedNav.findCategoryEntry("2024\\Q1"));
         expect(q1).not.toBeNull();
         expect(q1?.getCategoryValue()).toBe("Q1");
       });
@@ -647,61 +647,61 @@ describe("VirtualView", () => {
     });
 
     describe("childDocumentsBetween / childDocumentsByKey", () => {
-      it("should filter child documents by key range", () => {
+      it("should filter child documents by key range", async () => {
         const categoryA = view.getRoot().getChildCategories()[0];
         
         // Get documents with names starting with "A" to "B"
-        const docs = nav.childDocumentsBetween(categoryA, "Alice", "Bob");
+        const docs = (await nav.childDocumentsBetween(categoryA, "Alice", "Bob"));
         expect(docs).toHaveLength(2);
       });
 
-      it("should filter child documents by exact key", () => {
+      it("should filter child documents by exact key", async () => {
         const categoryA = view.getRoot().getChildCategories()[0];
         
         // Exact match
-        const docs = nav.childDocumentsByKey(categoryA, "Alice", true);
+        const docs = (await nav.childDocumentsByKey(categoryA, "Alice", true));
         expect(docs).toHaveLength(1);
         expect(docs[0].getColumnValue("name")).toBe("Alice");
       });
 
-      it("should filter child documents by prefix", () => {
+      it("should filter child documents by prefix", async () => {
         const categoryA = view.getRoot().getChildCategories()[0];
         
         // Prefix match - "A" should match "Alice"
-        const docs = nav.childDocumentsByKey(categoryA, "A", false);
+        const docs = (await nav.childDocumentsByKey(categoryA, "A", false));
         expect(docs).toHaveLength(1);
         expect(docs[0].getColumnValue("name")).toBe("Alice");
       });
     });
 
     describe("childCategoriesBetween / childCategoriesByKey", () => {
-      it("should filter child categories by key range", () => {
+      it("should filter child categories by key range", async () => {
         const root = view.getRoot();
         
         // Get categories from "A" to "B"
-        const cats = nav.childCategoriesBetween(root, "A", "B");
+        const cats = (await nav.childCategoriesBetween(root, "A", "B"));
         expect(cats).toHaveLength(2);
       });
 
-      it("should filter child categories by exact key", () => {
+      it("should filter child categories by exact key", async () => {
         const root = view.getRoot();
         
-        const cats = nav.childCategoriesByKey(root, "A", true);
+        const cats = (await nav.childCategoriesByKey(root, "A", true));
         expect(cats).toHaveLength(1);
         expect(cats[0].getCategoryValue()).toBe("A");
       });
     });
 
     describe("getSortedEntries", () => {
-      it("should get sorted entries for a document", () => {
-        const entries = nav.getSortedEntries("test", "doc1");
+      it("should get sorted entries for a document", async () => {
+        const entries = (await nav.getSortedEntries("test", "doc1"));
         expect(entries).toHaveLength(1);
         expect(entries[0].docId).toBe("doc1");
       });
 
-      it("should get sorted entries for multiple documents", () => {
+      it("should get sorted entries for multiple documents", async () => {
         const docIds = new Set(["doc1", "doc3"]);
-        const entries = nav.getSortedEntriesMultiple("test", docIds);
+        const entries = (await nav.getSortedEntriesMultiple("test", docIds));
         
         expect(entries).toHaveLength(2);
         // Entries should be sorted by position (doc1 is in A, doc3 is in B)
@@ -711,9 +711,9 @@ describe("VirtualView", () => {
     });
 
     describe("getSortedDocIds", () => {
-      it("should return doc IDs sorted by position", () => {
+      it("should return doc IDs sorted by position", async () => {
         const docIds = new Set(["doc3", "doc1", "doc2"]);
-        const sorted = nav.getSortedDocIds("test", docIds);
+        const sorted = (await nav.getSortedDocIds("test", docIds));
         
         expect(sorted).toHaveLength(3);
         // Should be sorted by position in view
@@ -724,12 +724,12 @@ describe("VirtualView", () => {
     });
 
     describe("getSortedDocIdsScoped", () => {
-      it("should return scoped doc IDs sorted by position", () => {
+      it("should return scoped doc IDs sorted by position", async () => {
         const scopedIds = new Set<ScopedDocId>([
           { origin: "test", docId: "doc3" },
           { origin: "test", docId: "doc1" },
         ]);
-        const sorted = nav.getSortedDocIdsScoped(scopedIds);
+        const sorted = (await nav.getSortedDocIdsScoped(scopedIds));
         
         expect(sorted).toHaveLength(2);
         expect(sorted[0].docId).toBe("doc1");
@@ -738,32 +738,32 @@ describe("VirtualView", () => {
     });
 
     describe("expandPosArray / collapsePosArray", () => {
-      it("should expand by position array", () => {
+      it("should expand by position array", async () => {
         nav.collapseAll();
         nav.expandPosArray([1]); // Expand category A
         
-        nav.gotoPos("1");
-        const categoryA = nav.getCurrentEntry();
+        (await nav.gotoPos("1"));
+        const categoryA = (await nav.getCurrentEntry());
         expect(nav.isExpanded(categoryA!)).toBe(true);
       });
 
-      it("should collapse by position array", () => {
+      it("should collapse by position array", async () => {
         nav.expandAll();
         nav.collapsePosArray([1]); // Collapse category A
         
-        nav.gotoPos("1");
-        const categoryA = nav.getCurrentEntry();
+        (await nav.gotoPos("1"));
+        const categoryA = (await nav.getCurrentEntry());
         expect(nav.isExpanded(categoryA!)).toBe(false);
       });
     });
 
     describe("isExpandedByDocId", () => {
-      it("should check expansion state by docId", () => {
+      it("should check expansion state by docId", async () => {
         nav.collapseAll();
         
         // Get category A's docId
-        nav.gotoPos("1");
-        const categoryA = nav.getCurrentEntry();
+        (await nav.gotoPos("1"));
+        const categoryA = (await nav.getCurrentEntry());
         const origin = categoryA!.origin;
         const docId = categoryA!.docId;
         
@@ -775,18 +775,18 @@ describe("VirtualView", () => {
     });
 
     describe("isDeselectAllByDefault", () => {
-      it("should return true by default", () => {
+      it("should return true by default", async () => {
         expect(nav.isDeselectAllByDefault()).toBe(true);
         expect(nav.isSelectAllByDefault()).toBe(false);
       });
 
-      it("should return false after selectAll", () => {
+      it("should return false after selectAll", async () => {
         nav.selectAllEntries();
         expect(nav.isDeselectAllByDefault()).toBe(false);
         expect(nav.isSelectAllByDefault()).toBe(true);
       });
 
-      it("should return true after deselectAll", () => {
+      it("should return true after deselectAll", async () => {
         nav.selectAllEntries();
         nav.deselectAllEntries();
         expect(nav.isDeselectAllByDefault()).toBe(true);

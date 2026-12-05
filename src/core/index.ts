@@ -648,6 +648,8 @@ export {
   type FilingStoreSource,
   type FilingRefChanges,
   type IFilingAwareDataProvider,
+  type ReadEntriesOptions,
+  type ViewEntry,
 } from "./indexing/virtualviews";
 
 // Summary-first data provider factory (summary buffer when possible,

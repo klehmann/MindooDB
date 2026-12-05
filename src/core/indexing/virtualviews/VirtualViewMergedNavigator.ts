@@ -2,7 +2,8 @@ import type { VirtualView } from "./VirtualView";
 import type { VirtualViewEntryData } from "./VirtualViewEntryData";
 import { ViewEntrySortKey } from "./ViewEntrySortKey";
 import type { ViewEntrySortKeyComparator } from "./ViewEntrySortKeyComparator";
-import { VirtualViewNavigator } from "./VirtualViewNavigator";
+import { VirtualViewTreeCursor } from "./VirtualViewTreeCursor";
+import type { ViewEntry } from "./ViewEntry";
 import { WithCategories, WithDocuments } from "./types";
 
 /**
@@ -20,7 +21,7 @@ export interface MergedEntryKey {
 
 /** One page of a merged read. */
 export interface MergedNavigatorPage {
-  entries: VirtualViewEntryData[];
+  entries: ViewEntry[];
   /**
    * Key of the last returned entry — pass it as `after` (forward) or
    * `before` (backward) to read the next page; `null` when the read
@@ -144,7 +145,7 @@ export class VirtualViewMergedNavigator {
    * later re-created) with its last one.
    */
   private get roots(): VirtualViewEntryData[] {
-    const lookup = new VirtualViewNavigator(this.view, this.view.getRoot(), WithCategories.YES, WithDocuments.YES, null, false);
+    const lookup = new VirtualViewTreeCursor(this.view, this.view.getRoot(), WithCategories.YES, WithDocuments.YES, null, false);
     const roots: VirtualViewEntryData[] = [];
     for (const path of this.paths) {
       const entry = lookup.findCategoryEntryByParts(path);
@@ -160,7 +161,7 @@ export class VirtualViewMergedNavigator {
   }
 
   /** The category entries that were found (missing paths are left out). */
-  getRootEntries(): VirtualViewEntryData[] {
+  async getRootEntries(): Promise<ViewEntry[]> {
     return [...this.roots];
   }
 
@@ -169,12 +170,12 @@ export class VirtualViewMergedNavigator {
    * merged count (documents in several of them count more than once).
    * Use {@link countDocuments} for the exact number.
    */
-  getDocumentCountUpperBound(): number {
+  async getDocumentCountUpperBound(): Promise<number> {
     return this.roots.reduce((sum, root) => sum + root.getDescendantDocumentCount(), 0);
   }
 
   /** Exact number of distinct, visible documents (walks all of them). */
-  countDocuments(): number {
+  async countDocuments(): Promise<number> {
     let count = 0;
     for (const _ of this.documents("forward", null)) {
       count++;
@@ -198,7 +199,7 @@ export class VirtualViewMergedNavigator {
   }
 
   /** The merged, de-duplicated document stream in one direction. */
-  *documents(direction: "forward" | "backward", start: MergedEntryKey | null): Generator<VirtualViewEntryData> {
+  private *documents(direction: "forward" | "backward", start: MergedEntryKey | null): Generator<VirtualViewEntryData> {
     const comparator = this.comparator();
     if (!comparator) {
       return;
@@ -261,53 +262,53 @@ export class VirtualViewMergedNavigator {
   }
 
   /** Read up to `limit` documents in view order, after `after` (exclusive). */
-  readForward(options?: { after?: MergedEntryKey | null; limit?: number }): MergedNavigatorPage {
+  async readForward(options?: { after?: MergedEntryKey | null; limit?: number }): Promise<MergedNavigatorPage> {
     return this.readPage("forward", options?.after ?? null, options?.limit ?? 50);
   }
 
   /** Read up to `limit` documents in reverse view order, before `before` (exclusive). */
-  readBackward(options?: { before?: MergedEntryKey | null; limit?: number }): MergedNavigatorPage {
+  async readBackward(options?: { before?: MergedEntryKey | null; limit?: number }): Promise<MergedNavigatorPage> {
     return this.readPage("backward", options?.before ?? null, options?.limit ?? 50);
   }
 
   /** Iterate all documents forward (async, like `VirtualViewNavigator.entriesForward`). */
-  async *entriesForward(after?: MergedEntryKey | null): AsyncGenerator<VirtualViewEntryData> {
+  async *entriesForward(after?: MergedEntryKey | null): AsyncGenerator<ViewEntry> {
     yield* this.documents("forward", after ?? null);
   }
 
   /** Iterate all documents backward. */
-  async *entriesBackward(before?: MergedEntryKey | null): AsyncGenerator<VirtualViewEntryData> {
+  async *entriesBackward(before?: MergedEntryKey | null): AsyncGenerator<ViewEntry> {
     yield* this.documents("backward", before ?? null);
   }
 
   // ----- cursor-style navigation -----
 
-  getCurrentEntry(): VirtualViewEntryData | null {
+  async getCurrentEntry(): Promise<ViewEntry | null> {
     return this.current;
   }
 
-  gotoFirst(): boolean {
+  async gotoFirst(): Promise<boolean> {
     return this.moveTo(this.documents("forward", null).next().value ?? null);
   }
 
-  gotoLast(): boolean {
+  async gotoLast(): Promise<boolean> {
     return this.moveTo(this.documents("backward", null).next().value ?? null);
   }
 
-  gotoNext(): boolean {
+  async gotoNext(): Promise<boolean> {
     if (!this.current) return this.gotoFirst();
     const next = this.documents("forward", VirtualViewMergedNavigator.keyOf(this.current)).next().value ?? null;
     return next ? this.moveTo(next) : false;
   }
 
-  gotoPrev(): boolean {
+  async gotoPrev(): Promise<boolean> {
     if (!this.current) return this.gotoLast();
     const prev = this.documents("backward", VirtualViewMergedNavigator.keyOf(this.current)).next().value ?? null;
     return prev ? this.moveTo(prev) : false;
   }
 
   /** Move the cursor to the document with this key (or the first after it). */
-  gotoKey(key: MergedEntryKey): boolean {
+  async gotoKey(key: MergedEntryKey): Promise<boolean> {
     const comparator = this.comparator();
     if (!comparator) return false;
     // Start just before the key: read backward from it would skip it, so
@@ -327,8 +328,12 @@ export class VirtualViewMergedNavigator {
    * merged categories — so hosts can keep using ordinary positions as
    * paging tokens. `null` otherwise.
    */
-  getPos(position: string): VirtualViewEntryData | null {
-    const lookup = new VirtualViewNavigator(this.view, this.view.getRoot(), WithCategories.YES, WithDocuments.YES, null, false);
+  async getPos(position: string): Promise<ViewEntry | null> {
+    return this.findPos(position);
+  }
+
+  private findPos(position: string): VirtualViewEntryData | null {
+    const lookup = new VirtualViewTreeCursor(this.view, this.view.getRoot(), WithCategories.YES, WithDocuments.YES, null, false);
     const entry = lookup.getPos(position);
     if (!entry || !entry.isDocument()) {
       return null;
@@ -343,8 +348,8 @@ export class VirtualViewMergedNavigator {
   }
 
   /** Move the cursor to the document at a tree position (see {@link getPos}). */
-  gotoPos(position: string): boolean {
-    return this.moveTo(this.getPos(position));
+  async gotoPos(position: string): Promise<boolean> {
+    return this.moveTo(this.findPos(position));
   }
 
   private moveTo(entry: VirtualViewEntryData | null): boolean {
