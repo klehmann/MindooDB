@@ -53,4 +53,4 @@ export {
   type SealedForKey,
 } from "./guestCall";
 export { LOBBY_CHANNEL, GUEST_CALL_CHANNEL_REGEX, isLiveSubChannel } from "../core/guestAdmissions";
-export { GuestChat, type GuestChatDocument } from "./guestChat";
+export { GuestChat, type GuestChatAttachment, type GuestChatDocument, type GuestChatFile } from "./guestChat";

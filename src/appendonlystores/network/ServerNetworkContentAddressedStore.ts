@@ -1,5 +1,6 @@
 import type { GuestTicketAccess } from "../../core/guestTickets";
 import {
+  GUEST_CHAT_WRITE_LIMITS,
   guestChatMayRead,
   isGuestChatEntryShape,
   type GuestAdmissionAccess,
@@ -1512,6 +1513,18 @@ export class ServerNetworkContentAddressedStore {
         const problem = this.guestChatWriteProblem(entry, tokenPayload);
         if (problem) {
           this.rejectEntry(rejected, entry.id, `Entry ${entry.id}: ${problem}`, "policy");
+          continue;
+        }
+        // Its quota: documents and bytes across both stores, kept with the tickets' usage.
+        const over = this.guestTicketUsage
+          ? this.guestTicketUsage.recordDeposit(
+              `admission:${tokenPayload.guestChat.admissionId}`,
+              { isCreate: entry.entryType === "doc_create", bytes: entry.encryptedData.byteLength },
+              GUEST_CHAT_WRITE_LIMITS,
+            )
+          : null;
+        if (over) {
+          this.rejectEntry(rejected, entry.id, `Entry ${entry.id}: ${over.replace("guest ticket", "guest's admission")}`, "policy");
           continue;
         }
         isValidKey = true;
