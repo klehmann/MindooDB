@@ -172,13 +172,12 @@ export class ViewEntrySortKeyComparator {
       return -1;
     }
 
-    // Compare origins
-    const originResult = origin1.localeCompare(origin2);
-    if (originResult !== 0) {
-      return originResult;
+    // Compare origins, then doc ids, as plain strings (code units): the
+    // same order on every device, and the order of the keys of a view in
+    // SQLite (viewSortKeys.ts).
+    if (origin1 !== origin2) {
+      return origin1 < origin2 ? -1 : 1;
     }
-
-    // Compare doc ids
-    return o1.docId.localeCompare(o2.docId);
+    return o1.docId < o2.docId ? -1 : o1.docId > o2.docId ? 1 : 0;
   }
 }
