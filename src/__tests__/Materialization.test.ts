@@ -1304,6 +1304,51 @@ describe("cold sync metadata-first scan batching", () => {
     expect(unfiltered).toBeLessThan(docCount);
   }, 60000);
 
+  test("every pass from the start can warm up again, not only the first", async () => {
+    const sharedFactory = new SharedStoreFactory();
+    const setup1 = await createTenantSetup(sharedFactory);
+    const db1 = await setup1.tenant.openDB("rewarm-test");
+    const createdIds: string[] = [];
+    const docCount = 20;
+    for (let i = 0; i < docCount; i++) {
+      const doc = await db1.createDocument();
+      createdIds.push(doc.getId());
+      await db1.changeDoc(doc, (d: MindooDoc) => {
+        d.getData().index = i;
+      });
+    }
+
+    const setup2 = await createTenantSetup(sharedFactory, setup1);
+    const db2 = await setup2.tenant.openDB("rewarm-test");
+    const internals = db2 as unknown as {
+      clearScannedEntryMetadata(): void;
+      docCache: Map<string, unknown>;
+    };
+    const store = sharedFactory.getStore("rewarm-test")!;
+    const originalScan = store.scanEntriesSince!.bind(store);
+    let docScoped = 0;
+    store.scanEntriesSince = async (cursor, limit, filters) => {
+      if (filters?.docId && createdIds.includes(filters.docId)) {
+        docScoped++;
+      }
+      return originalScan(cursor, limit, filters);
+    };
+
+    // Two passes over cold caches, like a summary built twice (another
+    // configuration) in the same session: the first consumed the metadata.
+    for (let pass = 0; pass < 2; pass++) {
+      internals.clearScannedEntryMetadata();
+      internals.docCache.clear();
+      docScoped = 0;
+      let seen = 0;
+      for await (const _ of db2.iterateChangesSince(null)) {
+        seen++;
+      }
+      expect(seen).toBe(docCount);
+      expect(docScoped).toBe(0);
+    }
+  }, 60000);
+
   test("history and body stay complete after a metadata warm-up", async () => {
     const sharedFactory = new SharedStoreFactory();
     const setup1 = await createTenantSetup(sharedFactory);
