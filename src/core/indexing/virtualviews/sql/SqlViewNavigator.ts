@@ -18,7 +18,11 @@ import type { ViewNavigator } from "../ViewNavigator";
 import { createScopedDocId, ORIGIN_VIRTUALVIEW, scopedDocIdKey, SelectedOnly, TotalMode, type ScopedDocId } from "../types";
 import type { ReadEntriesOptions } from "../VirtualViewNavigator";
 import { viewCategoryComponent } from "../viewSortKeys";
-import { decodeViewValues, SQL_VIEW_TABLES, type SqlViewIndex } from "./SqlViewIndex";
+import { decodeViewValues, encodeViewValues, SQL_VIEW_TABLES, SqlViewIndex } from "./SqlViewIndex";
+import type { ViewRowLayout } from "../viewRows";
+
+/** SQL RPC procedure: `readEntries` where SQLite runs (see sqlViewReadEntriesProcedure). */
+export const SQL_VIEW_READ_ENTRIES = "view.readEntries";
 
 /** A parent in the path: the root (key '') or a category. */
 interface ParentNode {
@@ -64,6 +68,19 @@ export class SqlViewEntry implements ViewEntry {
     },
     private readonly decryptionKeyId?: string,
   ) {}
+
+  /** The constructor's arguments, to send the entry elsewhere (see fromArgs). */
+  toArgs(): unknown[] {
+    return [
+      this.origin, this.docId, this.category, this.catKey, this.sortKey, this.level, this.parentPosition,
+      this.siblingIndex, this.siblingCount, this.categoryPath, this.categoryValue, this.columnValues,
+      this.totals, this.counts, this.decryptionKeyId,
+    ];
+  }
+
+  static fromArgs(args: unknown[]): SqlViewEntry {
+    return new (SqlViewEntry as unknown as new (...a: unknown[]) => SqlViewEntry)(...args);
+  }
 
   isCategory() {
     return this.category;
@@ -205,6 +222,8 @@ export class SqlViewNavigator implements ViewNavigator {
   private windows: Map<string, SiblingWindow> | null = null;
   private windowSize = 1;
   private static readonly MAX_WINDOW = 500;
+  /** Executors whose server has no `view.readEntries` procedure. */
+  private static readonly noProcedure = new WeakSet<SqliteExecutor>();
 
   constructor(
     private readonly index: SqlViewIndex,
@@ -713,6 +732,17 @@ export class SqlViewNavigator implements ViewNavigator {
   async readEntries(options: ReadEntriesOptions): Promise<ViewEntry[]> {
     const out: ViewEntry[] = [];
     if (options.count <= 0) return out;
+    if (this.sql.callProcedure && !this.accessCheck && !SqlViewNavigator.noProcedure.has(this.sql)) {
+      // Over a bridge: read the page where SQLite runs, in one round trip.
+      await this.ensureStack();
+      try {
+        return await this.readEntriesWhereSqliteRuns(options);
+      } catch (error) {
+        if (!/unknown (op|procedure)/.test(error instanceof Error ? error.message : String(error))) throw error;
+        // An older server: read here from now on.
+        SqlViewNavigator.noProcedure.add(this.sql);
+      }
+    }
     const step = options.backwards
       ? options.selectedOnly
         ? () => this.gotoPrevSelected()
@@ -746,6 +776,78 @@ export class SqlViewNavigator implements ViewNavigator {
       const entry = this.currentFiltered();
       if (entry && (selectedOnly === SelectedOnly.NO || this.isSelected(entry.origin, entry.docId))) yield entry;
     } while (selectedOnly === SelectedOnly.YES ? await this.gotoPrevSelected() : await this.gotoPrev());
+  }
+
+  // ===== Reading where SQLite runs =====
+
+  private async readEntriesWhereSqliteRuns(options: ReadEntriesOptions): Promise<ViewEntry[]> {
+    const request: SqlViewReadRequest = {
+      viewId: this.viewId,
+      layout: this.index.layout,
+      options: {
+        withCategories: this.withCategories,
+        withDocuments: this.withDocuments,
+        dontShowEmptyCategories: this.dontShowEmptyCategories,
+      },
+      state: this.exportState(),
+      read: {
+        count: options.count,
+        backwards: options.backwards,
+        selectedOnly: options.selectedOnly,
+        includeCurrent: options.includeCurrent,
+      },
+    };
+    const reply = decodeViewValues(
+      await this.sql.callProcedure!(SQL_VIEW_READ_ENTRIES, encodeViewValues({ request })),
+    ) as { state: NavigatorState; entries: unknown[][] };
+    this.importState(reply.state);
+    return reply.entries.map((args) => SqlViewEntry.fromArgs(args));
+  }
+
+  /** What a navigator elsewhere needs to move on from here: the path, expansion and selection. */
+  private exportState(): NavigatorState {
+    const parent = (node: ParentNode) => ({ ...node, entry: node.entry ? node.entry.toArgs() : null });
+    return {
+      top: this.top ? parent(this.top) : null,
+      stack: this.stack.map((level) => ({
+        parent: parent(level.parent),
+        current: level.current ? level.current.toArgs() : null,
+        atEnd: level.atEnd,
+      })),
+      selectAll: this.selectAll,
+      selected: [...this.selectedOrDeselectedEntries],
+      expandAll: this.expandAllByDefault,
+      expandLevel: this.expandLevel,
+      expanded: [...this.expandedOrCollapsedEntries],
+    };
+  }
+
+  /** Takes over the path (and expansion and selection) of a navigator elsewhere. */
+  private importState(state: NavigatorState): void {
+    const parent = (node: SerializedParent): ParentNode => ({
+      ...node,
+      entry: node.entry ? SqlViewEntry.fromArgs(node.entry) : null,
+    });
+    this.top = state.top ? parent(state.top) : null;
+    this.stack = state.stack.map((level) => ({
+      parent: level.parent.key === "" && this.top ? this.top : parent(level.parent),
+      current: level.current ? SqlViewEntry.fromArgs(level.current) : null,
+      atEnd: level.atEnd,
+    }));
+    this.selectAll = state.selectAll;
+    this.selectedOrDeselectedEntries = new Set(state.selected);
+    this.expandAllByDefault = state.expandAll;
+    this.expandLevel = state.expandLevel;
+    this.expandedOrCollapsedEntries = new Set(state.expanded);
+  }
+
+  /** The server side of SQL_VIEW_READ_ENTRIES (see sqlViewReadEntriesProcedure). */
+  static async readEntriesFor(executor: SqliteExecutor, request: SqlViewReadRequest): Promise<string> {
+    const index = new SqlViewIndex(executor, request.viewId, request.layout);
+    const navigator = new SqlViewNavigator(index, executor, request.options);
+    navigator.importState(request.state);
+    const entries = (await navigator.readEntries(request.read)) as SqlViewEntry[];
+    return encodeViewValues({ state: navigator.exportState(), entries: entries.map((entry) => entry.toArgs()) });
   }
 
   // ===== Children and documents in view order =====
@@ -914,4 +1016,35 @@ export class SqlViewNavigator implements ViewNavigator {
     this.expandedOrCollapsedEntries = new Set(entries);
     return this;
   }
+}
+
+type SerializedParent = Omit<ParentNode, "entry"> & { entry: unknown[] | null };
+
+interface NavigatorState {
+  top: SerializedParent | null;
+  stack: Array<{ parent: SerializedParent; current: unknown[] | null; atEnd: boolean }>;
+  selectAll: boolean;
+  selected: string[];
+  expandAll: boolean;
+  expandLevel: number;
+  expanded: string[];
+}
+
+/** A page request for SQL_VIEW_READ_ENTRIES. */
+export interface SqlViewReadRequest {
+  viewId: string;
+  layout: ViewRowLayout;
+  options: Omit<SqlViewNavigatorOptions, "accessCheck">;
+  state: NavigatorState;
+  read: ReadEntriesOptions;
+}
+
+/**
+ * SQL RPC procedure {@link SQL_VIEW_READ_ENTRIES}: reads a page of a view
+ * kept in SQLite on the server, with the local executor, so a page costs
+ * one round trip instead of one per query. Built into `SqlRpcServer`.
+ */
+export async function sqlViewReadEntriesProcedure(executor: SqliteExecutor, args: string): Promise<string> {
+  const { request } = decodeViewValues(args) as { request: SqlViewReadRequest };
+  return SqlViewNavigator.readEntriesFor(executor, request);
 }

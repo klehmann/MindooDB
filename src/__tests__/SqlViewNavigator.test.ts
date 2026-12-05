@@ -9,6 +9,7 @@ import { SqlViewIndex } from "../core/indexing/virtualviews/sql/SqlViewIndex";
 import { SqlViewNavigator } from "../core/indexing/virtualviews/sql/SqlViewNavigator";
 import { createNodeSqliteExecutor } from "../node/appendonlystores/sqlite/NodeSqliteStore";
 import type { SqliteExecutor } from "../core/appendonlystores/sqlite/SqliteDriver";
+import { RpcSqliteExecutor, SqlRpcServer, type SqlRpcClientTransport, type SqlRpcRequest } from "../core/appendonlystores/rpc/SqlRpc";
 import {
   CONFORMANCE_ORIGIN,
   conformanceColumns,
@@ -116,5 +117,87 @@ describe("SqlViewNavigator bulk reads", () => {
     await index.applyChanges({ origin: CONFORMANCE_ORIGIN, removals: [], additions: [{ docId: `${last.docId}~new`, values }] });
     const next = await nav.readEntries({ count: 1 });
     expect(next[0].docId).toBe(`${last.docId}~new`);
+  });
+});
+
+describe("SqlViewNavigator over SQL RPC", () => {
+  /** A bridge in one process: JSON both ways; `oldServer` answers like a server without procedures. */
+  function bridge(db: DatabaseSync, oldServer = false) {
+    const server = new SqlRpcServer({
+      openDatabase: async () => createNodeSqliteExecutor(db),
+      bytes: { take: async () => null, offer: async () => undefined },
+    });
+    const calls: SqlRpcRequest[] = [];
+    const transport: SqlRpcClientTransport = {
+      call: async (request) => {
+        const sent = JSON.parse(JSON.stringify(request)) as SqlRpcRequest;
+        calls.push(sent);
+        if (oldServer && sent.ops.some((op) => op.op === "call")) {
+          return { results: [], error: { index: 0, message: "SQL RPC: unknown op call" } };
+        }
+        return JSON.parse(JSON.stringify(await server.handle(sent)));
+      },
+      sendBytes: async () => undefined,
+      receiveBytes: async () => new Uint8Array(),
+    };
+    return { executor: new RpcSqliteExecutor(transport, { scope: "s", connection: "views" }), calls };
+  }
+
+  async function setup() {
+    const db = new DatabaseSync(":memory:");
+    const local = createNodeSqliteExecutor(db);
+    const layout = viewRowLayout(conformanceColumns(), "root");
+    const index = new SqlViewIndex(local, "rpc", layout);
+    await index.applyChanges({ origin: CONFORMANCE_ORIGIN, removals: [], additions: conformanceDocs(500, 5) });
+    return { db, local, layout };
+  }
+
+  async function prepare(executor: SqliteExecutor, layout: ReturnType<typeof viewRowLayout>) {
+    const nav = new SqlViewNavigator(new SqlViewIndex(executor, "rpc", layout), executor);
+    nav.expandToLevel(1);
+    for (const folder of ["Archiv", "Zebra"]) {
+      const category = await nav.findCategoryEntryByParts([folder]);
+      if (category) nav.collapse(category.origin, category.docId);
+    }
+    for (const i of [3, 40, 77, 120, 300]) nav.select(CONFORMANCE_ORIGIN, `d${String(i).padStart(4, "0")}`, true);
+    return nav;
+  }
+
+  const snap = (entries: Array<Parameters<typeof snapshotViewEntry>[0]>) => entries.map((e) => JSON.stringify(snapshotViewEntry(e)));
+
+  /** Pages forwards, a single step, backwards, and selected entries. */
+  async function walk(nav: SqlViewNavigator): Promise<string[]> {
+    const out: string[] = [];
+    await nav.gotoFirst();
+    out.push(...snap(await nav.readEntries({ count: 9, includeCurrent: true })));
+    for (let i = 0; i < 6; i++) out.push(...snap(await nav.readEntries({ count: 9 })));
+    await nav.gotoNext();
+    out.push("step", ...snap([(await nav.getCurrentEntry())!]));
+    for (let i = 0; i < 3; i++) out.push(...snap(await nav.readEntries({ count: 9, backwards: true })));
+    await nav.gotoFirst();
+    out.push("selected", ...snap(await nav.readEntries({ count: 20, selectedOnly: true })));
+    await nav.gotoLast();
+    out.push("last", ...snap(await nav.readEntries({ count: 15, backwards: true, includeCurrent: true })));
+    return out;
+  }
+
+  it("reads each page in one round trip, like reading locally", async () => {
+    const { db, local, layout } = await setup();
+    const expected = await walk(await prepare(local, layout));
+    const { executor, calls } = bridge(db);
+    const remote = await prepare(executor, layout);
+    await remote.gotoFirst();
+    const before = calls.length;
+    await remote.readEntries({ count: 200, includeCurrent: true });
+    expect(calls.length - before).toBe(1);
+    expect(await walk(remote)).toEqual(expected);
+  });
+
+  it("reads locally when the server has no procedures", async () => {
+    const { db, local, layout } = await setup();
+    const expected = await walk(await prepare(local, layout));
+    const { executor, calls } = bridge(db, true);
+    expect(await walk(await prepare(executor, layout))).toEqual(expected);
+    expect(calls.filter((call) => call.ops.some((op) => op.op === "call"))).toHaveLength(1);
   });
 });
