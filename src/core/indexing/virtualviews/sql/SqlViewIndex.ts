@@ -18,7 +18,7 @@
  * the view with keyset queries. Positions ("1.2.3") are counted on demand.
  */
 import type { SqliteExecutor } from "../../../appendonlystores/sqlite/SqliteDriver";
-import { computeViewRows, viewRowTotals, type ViewRow, type ViewRowLayout } from "../viewRows";
+import { computeViewRows, viewRowTotals, type ViewRowLayout } from "../viewRows";
 
 export const SQL_VIEW_TABLES = {
   row: "mdb_view_row",
@@ -64,13 +64,17 @@ export interface ViewChangeBatch {
   additions: Iterable<{ docId: string; values: Record<string, unknown>; decryptionKeyId?: string }>;
 }
 
-interface StoredDoc {
-  rows: Array<[catKey: string, sortKey: string, levels: number]>;
+/** A stored row of a document: its keys and the keys of its category path (root '' first). */
+type StoredRow = [catKey: string, sortKey: string, pathKeys: string[]];
+
+/** Changes to one category's counts and totals within a batch. */
+interface CategoryDelta {
+  childCat: number;
+  childDoc: number;
+  descCat: number;
+  descDoc: number;
   totals: Record<string, number>;
 }
-
-/** Parent key of a category key: the keys of its path are stored with the row (see addRow). */
-type CategoryPathKeys = string[];
 
 export class SqlViewIndex {
   private initialized = false;
@@ -124,37 +128,117 @@ export class SqlViewIndex {
     await this.ensureRoot();
   }
 
-  /** Applies a change batch in one transaction. */
+  /**
+   * Applies a change batch in one transaction. Counts and totals of the
+   * categories are collected per batch and written once per category.
+   */
   async applyChanges(batch: ViewChangeBatch): Promise<{ added: number; removed: number }> {
     await this.init();
     const removeIds = new Set<string>(batch.removals);
     const additions = [...batch.additions];
     for (const addition of additions) removeIds.add(addition.docId);
+    const t = SQL_VIEW_TABLES;
+    const deltas = new Map<string, CategoryDelta>();
+    const delta = (key: string): CategoryDelta => {
+      let d = deltas.get(key);
+      if (!d) {
+        d = { childCat: 0, childDoc: 0, descCat: 0, descDoc: 0, totals: {} };
+        deltas.set(key, d);
+      }
+      return d;
+    };
+    const addTotals = (pathKeys: readonly string[], totals: Record<string, number>, sign: number) => {
+      for (const name of Object.keys(totals)) {
+        for (const key of pathKeys) {
+          const d = delta(key);
+          d.totals[name] = (d.totals[name] ?? 0) + sign * totals[name];
+        }
+      }
+    };
+    /** Categories known to exist in this batch (created or seen). */
+    const knownCategories = new Set<string>([""]);
     let added = 0;
     let removed = 0;
     await this.sql.exec("BEGIN IMMEDIATE");
     try {
+      // Removals: the rows the document made, with the keys of their paths.
       for (const docId of removeIds) {
-        if (await this.removeDoc(batch.origin, docId)) removed++;
+        const stored = (await this.sql.get(`SELECT rows, totals FROM ${t.doc} WHERE view_id = ? AND origin = ? AND doc_id = ?`, [
+          this.viewId,
+          batch.origin,
+          docId,
+        ])) as { rows: string; totals: string } | undefined;
+        if (!stored) continue;
+        const rows = JSON.parse(stored.rows) as StoredRow[];
+        const totals = JSON.parse(stored.totals) as Record<string, number>;
+        for (const [categoryKey, sortKey, pathKeys] of rows) {
+          await this.sql.run(`DELETE FROM ${t.row} WHERE view_id = ? AND cat_key = ? AND sort_key = ?`, [
+            this.viewId,
+            categoryKey,
+            sortKey,
+          ]);
+          delta(categoryKey).childDoc--;
+          for (const key of pathKeys) delta(key).descDoc--;
+          addTotals(pathKeys, totals, -1);
+        }
+        await this.sql.run(`DELETE FROM ${t.doc} WHERE view_id = ? AND origin = ? AND doc_id = ?`, [this.viewId, batch.origin, docId]);
+        removed++;
       }
+
+      // Additions.
       for (const addition of additions) {
         const rows = computeViewRows(this.layout, batch.origin, addition.docId, addition.values);
         if (rows === null) throw new Error(`View ${this.viewId}: a value of ${addition.docId} cannot be ordered (NaN)`);
+        if (rows.length === 0) continue;
         const totals = viewRowTotals(this.layout, addition.values);
-        const stored: StoredDoc = { rows: [], totals };
         const cols = encodeViewValues(addition.values);
+        const stored: StoredRow[] = [];
         for (const row of rows) {
-          await this.addRow(row, cols, totals, addition.decryptionKeyId);
-          stored.rows.push([row.categoryKey, row.sortKey, row.categories.length]);
-        }
-        if (rows.length > 0) {
           await this.sql.run(
-            `INSERT OR REPLACE INTO ${SQL_VIEW_TABLES.doc} (view_id, origin, doc_id, rows, totals) VALUES (?, ?, ?, ?, ?)`,
-            [this.viewId, batch.origin, addition.docId, JSON.stringify(stored.rows.map(([c, s]) => [c, s])), JSON.stringify(totals)],
+            `INSERT OR REPLACE INTO ${t.row} (view_id, cat_key, sort_key, origin, doc_id, cols, key_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [this.viewId, row.categoryKey, row.sortKey, row.origin, row.docId, cols, addition.decryptionKeyId ?? null],
           );
-          added++;
+          const pathKeys = [""];
+          let parentKey = "";
+          for (let level = 0; level < row.categories.length; level++) {
+            const category = row.categories[level];
+            if (!knownCategories.has(category.key)) {
+              const created = await this.sql.run(
+                `INSERT OR IGNORE INTO ${t.cat} (view_id, cat_key, parent_key, level, cat_id, value, col, indent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                [
+                  this.viewId,
+                  category.key,
+                  parentKey,
+                  level,
+                  viewCategoryId(category.key),
+                  encodeViewValues({ v: category.value }),
+                  category.column,
+                  category.indent,
+                ],
+              );
+              knownCategories.add(category.key);
+              if (created.changes > 0) {
+                delta(parentKey).childCat++;
+                for (const key of pathKeys) delta(key).descCat++;
+              }
+            }
+            pathKeys.push(category.key);
+            parentKey = category.key;
+          }
+          delta(row.categoryKey).childDoc++;
+          for (const key of pathKeys) delta(key).descDoc++;
+          addTotals(pathKeys, totals, 1);
+          stored.push([row.categoryKey, row.sortKey, pathKeys]);
         }
+        await this.sql.run(
+          `INSERT OR REPLACE INTO ${t.doc} (view_id, origin, doc_id, rows, totals) VALUES (?, ?, ?, ?, ?)`,
+          [this.viewId, batch.origin, addition.docId, JSON.stringify(stored), JSON.stringify(totals)],
+        );
+        added++;
       }
+
+      await this.writeDeltas(deltas);
+      await this.removeEmptyCategories([...deltas.keys()].filter((key) => key !== ""));
       await this.sql.exec("COMMIT");
     } catch (error) {
       await this.sql.exec("ROLLBACK").catch(() => {});
@@ -163,132 +247,66 @@ export class SqlViewIndex {
     return { added, removed };
   }
 
-  /** Keys of the categories above a row, root ('') first. */
-  private async pathKeysOf(categoryKey: string): Promise<CategoryPathKeys> {
-    const keys: string[] = [];
-    let key: string | null = categoryKey;
-    while (key !== null) {
-      keys.unshift(key);
-      if (key === "") break;
-      const parent = (await this.sql.get(`SELECT parent_key FROM ${SQL_VIEW_TABLES.cat} WHERE view_id = ? AND cat_key = ?`, [
-        this.viewId,
-        key,
-      ])) as { parent_key: string } | undefined;
-      key = parent ? parent.parent_key : null;
-    }
-    return keys;
-  }
-
-  private async addRow(row: ViewRow, cols: string, totals: Record<string, number>, decryptionKeyId?: string): Promise<void> {
+  private async writeDeltas(deltas: Map<string, CategoryDelta>): Promise<void> {
     const t = SQL_VIEW_TABLES;
-    const inserted = await this.sql.run(
-      `INSERT OR IGNORE INTO ${t.row} (view_id, cat_key, sort_key, origin, doc_id, cols, key_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [this.viewId, row.categoryKey, row.sortKey, row.origin, row.docId, cols, decryptionKeyId ?? null],
-    );
-    if (inserted.changes === 0) return;
-    // Categories along the path, created on first use.
-    const pathKeys: string[] = [""];
-    let parentKey = "";
-    for (let level = 0; level < row.categories.length; level++) {
-      const category = row.categories[level];
-      const created = await this.sql.run(
-        `INSERT OR IGNORE INTO ${t.cat} (view_id, cat_key, parent_key, level, cat_id, value, col, indent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          this.viewId,
-          category.key,
-          parentKey,
-          level,
-          viewCategoryId(category.key),
-          encodeViewValues({ v: category.value }),
-          category.column,
-          category.indent,
-        ],
+    for (const [key, d] of deltas) {
+      const names = Object.keys(d.totals);
+      let totalsJson: string | null = null;
+      if (names.length > 0) {
+        const row = (await this.sql.get(`SELECT totals FROM ${t.cat} WHERE view_id = ? AND cat_key = ?`, [this.viewId, key])) as
+          | { totals: string }
+          | undefined;
+        if (row) {
+          const current = JSON.parse(row.totals) as Record<string, number>;
+          for (const name of names) current[name] = (current[name] ?? 0) + d.totals[name];
+          totalsJson = JSON.stringify(current);
+        }
+      }
+      if (d.childCat === 0 && d.childDoc === 0 && d.descCat === 0 && d.descDoc === 0 && totalsJson === null) continue;
+      await this.sql.run(
+        `UPDATE ${t.cat} SET child_cat_count = child_cat_count + ?, child_doc_count = child_doc_count + ?,
+           descendant_cat_count = descendant_cat_count + ?, descendant_doc_count = descendant_doc_count + ?,
+           totals = COALESCE(?, totals)
+         WHERE view_id = ? AND cat_key = ?`,
+        [d.childCat, d.childDoc, d.descCat, d.descDoc, totalsJson, this.viewId, key],
       );
-      if (created.changes > 0) {
-        await this.sql.run(`UPDATE ${t.cat} SET child_cat_count = child_cat_count + 1 WHERE view_id = ? AND cat_key = ?`, [
-          this.viewId,
-          parentKey,
-        ]);
-        await this.bumpAncestors(pathKeys, "descendant_cat_count", 1);
-      }
-      pathKeys.push(category.key);
-      parentKey = category.key;
-    }
-    await this.sql.run(`UPDATE ${t.cat} SET child_doc_count = child_doc_count + 1 WHERE view_id = ? AND cat_key = ?`, [
-      this.viewId,
-      parentKey,
-    ]);
-    await this.bumpAncestors(pathKeys, "descendant_doc_count", 1);
-    await this.addTotals(pathKeys, totals, 1);
-  }
-
-  private async bumpAncestors(pathKeys: string[], column: "descendant_cat_count" | "descendant_doc_count", delta: number) {
-    const placeholders = pathKeys.map(() => "?").join(", ");
-    await this.sql.run(
-      `UPDATE ${SQL_VIEW_TABLES.cat} SET ${column} = ${column} + ? WHERE view_id = ? AND cat_key IN (${placeholders})`,
-      [delta, this.viewId, ...pathKeys],
-    );
-  }
-
-  private async addTotals(pathKeys: string[], totals: Record<string, number>, sign: 1 | -1) {
-    const names = Object.keys(totals);
-    if (names.length === 0) return;
-    for (const key of pathKeys) {
-      const row = (await this.sql.get(`SELECT totals FROM ${SQL_VIEW_TABLES.cat} WHERE view_id = ? AND cat_key = ?`, [
-        this.viewId,
-        key,
-      ])) as { totals: string } | undefined;
-      if (!row) continue;
-      const current = JSON.parse(row.totals) as Record<string, number>;
-      for (const name of names) {
-        const next = (current[name] ?? 0) + sign * totals[name];
-        current[name] = next;
-      }
-      await this.sql.run(`UPDATE ${SQL_VIEW_TABLES.cat} SET totals = ? WHERE view_id = ? AND cat_key = ?`, [
-        JSON.stringify(current),
-        this.viewId,
-        key,
-      ]);
     }
   }
 
-  private async removeDoc(origin: string, docId: string): Promise<boolean> {
+  /** Deletes categories left without children, bottom up, and updates their ancestors. */
+  private async removeEmptyCategories(candidates: string[]): Promise<void> {
     const t = SQL_VIEW_TABLES;
-    const stored = (await this.sql.get(`SELECT rows, totals FROM ${t.doc} WHERE view_id = ? AND origin = ? AND doc_id = ?`, [
-      this.viewId,
-      origin,
-      docId,
-    ])) as { rows: string; totals: string } | undefined;
-    if (!stored) return false;
-    const rows = JSON.parse(stored.rows) as Array<[string, string]>;
-    const totals = JSON.parse(stored.totals) as Record<string, number>;
-    for (const [categoryKey, sortKey] of rows) {
-      await this.sql.run(`DELETE FROM ${t.row} WHERE view_id = ? AND cat_key = ? AND sort_key = ?`, [this.viewId, categoryKey, sortKey]);
-      const pathKeys = await this.pathKeysOf(categoryKey);
-      await this.sql.run(`UPDATE ${t.cat} SET child_doc_count = child_doc_count - 1 WHERE view_id = ? AND cat_key = ?`, [
+    // Deepest first: a parent empties only after its last child category went.
+    const queue = [...new Set(candidates)].sort((a, b) => b.length - a.length);
+    while (queue.length > 0) {
+      const key = queue.shift()!;
+      const category = (await this.sql.get(
+        `SELECT parent_key, child_cat_count + child_doc_count AS children FROM ${t.cat} WHERE view_id = ? AND cat_key = ?`,
+        [this.viewId, key],
+      )) as { parent_key: string; children: number } | undefined;
+      if (!category || Number(category.children) > 0) continue;
+      await this.sql.run(`DELETE FROM ${t.cat} WHERE view_id = ? AND cat_key = ?`, [this.viewId, key]);
+      await this.sql.run(`UPDATE ${t.cat} SET child_cat_count = child_cat_count - 1 WHERE view_id = ? AND cat_key = ?`, [
         this.viewId,
-        categoryKey,
+        category.parent_key,
       ]);
-      await this.bumpAncestors(pathKeys, "descendant_doc_count", -1);
-      await this.addTotals(pathKeys, totals, -1);
-      // Categories left empty go, bottom up (not the root).
-      for (let i = pathKeys.length - 1; i > 0; i--) {
-        const key = pathKeys[i];
-        const counts = (await this.sql.get(
-          `SELECT child_cat_count + child_doc_count AS children FROM ${t.cat} WHERE view_id = ? AND cat_key = ?`,
-          [this.viewId, key],
-        )) as { children: number } | undefined;
-        if (!counts || counts.children > 0) break;
-        await this.sql.run(`DELETE FROM ${t.cat} WHERE view_id = ? AND cat_key = ?`, [this.viewId, key]);
-        await this.sql.run(`UPDATE ${t.cat} SET child_cat_count = child_cat_count - 1 WHERE view_id = ? AND cat_key = ?`, [
+      // Every ancestor (the parent chain up to the root) counts one category less.
+      let ancestor: string | null = category.parent_key;
+      while (ancestor !== null) {
+        const row = (await this.sql.get(`SELECT parent_key FROM ${t.cat} WHERE view_id = ? AND cat_key = ?`, [this.viewId, ancestor])) as
+          | { parent_key: string }
+          | undefined;
+        await this.sql.run(`UPDATE ${t.cat} SET descendant_cat_count = descendant_cat_count - 1 WHERE view_id = ? AND cat_key = ?`, [
           this.viewId,
-          pathKeys[i - 1],
+          ancestor,
         ]);
-        await this.bumpAncestors(pathKeys.slice(0, i), "descendant_cat_count", -1);
+        ancestor = ancestor === "" || !row ? null : row.parent_key;
+      }
+      if (category.parent_key !== "" && !queue.includes(category.parent_key)) {
+        queue.push(category.parent_key);
+        queue.sort((a, b) => b.length - a.length);
       }
     }
-    await this.sql.run(`DELETE FROM ${t.doc} WHERE view_id = ? AND origin = ? AND doc_id = ?`, [this.viewId, origin, docId]);
-    return true;
   }
 
   // ===== Reads (for the navigator and tests) =====
