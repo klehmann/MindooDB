@@ -2108,6 +2108,31 @@ The guest does not check members' signatures itself (it holds no directory);
 the server checked them on push, and only holders of the group key produce
 entries that decrypt.
 
+### 6.16 External people in single chats (chat invitations, `pgex_`)
+
+The same mechanism as §6.15, for a person who takes part in one chat over
+weeks instead of one meeting:
+
+- **Chat invitation:** a knock ticket with `purpose: "chat"`. Its PIN is
+  required (the link lives long); the ticket's lifetime follows
+  `guestTicketLimits.maxLifetimeMs` (default 90 days). The tenant policy
+  `guestChats: "members"` must allow it; the default `"off"` makes such
+  tickets and every admission from them count for nothing (`guestMeetings:
+  "off"` switches them off too).
+- **Longer admissions:** an admission from a chat invitation with `chatRead`
+  lasts up to `MAX_GUEST_CHAT_INVITE_LIFETIME_MS` (90 days) instead of 31.
+  Rights, `readFrom` and the read filter are those of §6.15. A moderator who
+  shares earlier history picks an earlier `readFrom` and adds the guest's key
+  with `history: "all"`.
+- **Extending:** `extendGuestAdmission(admissionId, expiresAt)` writes
+  `pgex_<admissionId>_<random>` (`$publicinfos`) with the new end. Any member
+  who can read the database may write one (an app may allow only
+  moderators); the latest one the server witnessed counts, and the lifetime
+  limit is measured from it. An end in the past ends the admission; a later
+  extension can renew it, a revocation (`pgrv_`) cannot be undone. A guest
+  key still belongs to exactly one admission, so renewing never needs a new
+  key and the guest's `writePrefix` stays.
+
 ## 7. Evaluation algorithm
 
 For an operation `op` on database `dbid` by user `U`, evaluated at time `T`:

@@ -84,6 +84,7 @@ export function parsePolicyDoc(data: Record<string, unknown>): DefaultAccessPoli
         : undefined,
     guestTicketLimits: parseGuestTicketLimits(data.guestTicketLimits),
     guestMeetings: data.guestMeetings === "off" || data.guestMeetings === "members" ? data.guestMeetings : undefined,
+    guestChats: data.guestChats === "off" || data.guestChats === "members" ? data.guestChats : undefined,
     freeBusyWeeksAhead:
       typeof data.freeBusyWeeksAhead === "number" && Number.isFinite(data.freeBusyWeeksAhead)
         ? data.freeBusyWeeksAhead

@@ -6,13 +6,16 @@ import {
   GUEST_ADMISSION_FORM,
   MAX_GUEST_ADMISSION_LIFETIME_MS,
   MAX_GUEST_CHAT_ADMISSION_LIFETIME_MS,
+  guestAdmissionEnd,
   guestAdmissionMaxLifetime,
   guestAdmissionRecordProblem,
+  parseGuestAdmissionExtension,
   guestChatMayRead,
   isGuestChatEntryShape,
   parseGuestAdmission,
   type GuestAdmissionRecord,
 } from "../core/guestAdmissions";
+import { MAX_GUEST_CHAT_INVITE_LIFETIME_MS, guestTicketRecordProblem, parseGuestTicket, GUEST_TICKET_FORM } from "../core/guestTickets";
 
 const KEY = "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----";
 
@@ -75,5 +78,35 @@ describe("guest admissions with chat rights", () => {
     // Never past the longest lifetime, whatever the record says.
     const long = { record: record({ expiresAt: 10 ** 13 }), createdAtTrusted: 1000 };
     expect(isGuestChatEntryShape(long, { ...entry, receivedAt: 1000 + 40 * 24 * 60 * 60 * 1000 }, "mchat_room")).toBe(false);
+  });
+
+  test("chat invitations: PIN required, longer lifetime, extensions move the end", () => {
+    const ticket = {
+      form: GUEST_TICKET_FORM,
+      ticketId: "ticket0123456789",
+      mode: "knock" as const,
+      publicKey: KEY,
+      dbId: "mchat_room",
+      expiresAt: 10_000,
+      displayName: "Chat",
+      revoked: false,
+      createdAt: 0,
+    };
+    expect(guestTicketRecordProblem(ticket)).toBeNull();
+    expect(guestTicketRecordProblem({ ...ticket, purpose: "chat" })).toMatch(/need a PIN/);
+    expect(guestTicketRecordProblem({ ...ticket, purpose: "other" as never })).toMatch(/unknown purpose/);
+    expect(parseGuestTicket(JSON.parse(JSON.stringify({ ...ticket, purpose: "chat" })))?.purpose).toBe("chat");
+
+    expect(guestAdmissionMaxLifetime(["call", "chatRead"], true)).toBe(MAX_GUEST_CHAT_INVITE_LIFETIME_MS);
+    // Without chat rights a chat invitation is a call like any other.
+    expect(guestAdmissionMaxLifetime(["call"], true)).toBe(MAX_GUEST_ADMISSION_LIFETIME_MS);
+    const long = record({ expiresAt: 10 ** 13 });
+    expect(guestAdmissionEnd({ record: long, createdAtTrusted: 1000 })).toBe(1000 + MAX_GUEST_CHAT_ADMISSION_LIFETIME_MS);
+    expect(guestAdmissionEnd({ record: long, createdAtTrusted: 1000, validSince: 5000, maxLifetimeMs: MAX_GUEST_CHAT_INVITE_LIFETIME_MS })).toBe(
+      5000 + MAX_GUEST_CHAT_INVITE_LIFETIME_MS,
+    );
+    expect(parseGuestAdmissionExtension({ form: "guestadmissionextension", admissionId: "abcdefghijkl0123", expiresAt: 99 })?.expiresAt).toBe(99);
+    expect(parseGuestAdmissionExtension({ form: "guestadmissionextension", admissionId: "x", expiresAt: 99 })).toBeNull();
+    expect(parseGuestAdmissionExtension({ form: "guestadmissionextension", admissionId: "abcdefghijkl0123" })).toBeNull();
   });
 });

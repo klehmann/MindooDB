@@ -415,6 +415,15 @@ llm?: LlmEndpointPolicy;
    */
   guestMeetings?: "off" | "members";
   /**
+   * External people in single chats (docs/accesscontrol.md §6.16): whether a
+   * member who can read a database may invite them with a chat invitation (a
+   * knock ticket with `purpose: "chat"`, PIN required) and let them in for up
+   * to 90 days, extendable. `"off"` (default): such tickets and the admissions
+   * from them count for nothing. Needs {@link guestMeetings} not `"off"`.
+   * Tenant default policy only; enforced by the sync server.
+   */
+  guestChats?: "off" | "members";
+  /**
    * How many weeks ahead clients publish free/busy times (default 12, clamped
    * to 1..52, see {@link effectiveFreeBusyWeeksAhead}). Not enforced by the
    * server; clients read it from the policy.
@@ -563,6 +572,7 @@ export const DEFAULT_POLICY_DEFAULTS: Required<
     | "guestTickets"
     | "guestTicketLimits"
     | "guestMeetings"
+    | "guestChats"
     | "freeBusyWeeksAhead"
     | "calendarShareMax"
     | "calendarShareDefault"
@@ -933,6 +943,9 @@ export function validateAccessPolicy(
   if (policy.guestMeetings !== undefined && policy.guestMeetings !== "off" && policy.guestMeetings !== "members") {
     throw new Error(`guestMeetings "${String(policy.guestMeetings)}" must be "off" or "members"`);
   }
+  if (policy.guestChats !== undefined && policy.guestChats !== "off" && policy.guestChats !== "members") {
+    throw new Error(`guestChats "${String(policy.guestChats)}" must be "off" or "members"`);
+  }
   if (policy.guestTicketLimits !== undefined) {
     for (const [key, value] of Object.entries(policy.guestTicketLimits)) {
       if (!["maxLifetimeMs", "maxBytes"].includes(key)) {
@@ -1219,6 +1232,7 @@ export function effectivePolicy(
     | "guestTickets"
     | "guestTicketLimits"
     | "guestMeetings"
+    | "guestChats"
     | "freeBusyWeeksAhead"
     | "calendarShareMax"
     | "calendarShareDefault"

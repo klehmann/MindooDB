@@ -786,7 +786,7 @@ export {
   type GuestTicketRecord,
   type GuestTicketStatus,
 } from "./guestTickets";
-export { DEFAULT_KNOCK_TICKET_MAX_USES } from "./guestTickets";
+export { DEFAULT_KNOCK_TICKET_MAX_USES, MAX_GUEST_CHAT_INVITE_LIFETIME_MS } from "./guestTickets";
 
 // Guests in calls (docs/accesscontrol.md §6.15)
 export {
@@ -803,18 +803,21 @@ export {
 export {
   GUEST_ADMISSION_DOC_ID_PREFIX,
   GUEST_ADMISSION_REVOCATION_DOC_ID_PREFIX,
+  GUEST_ADMISSION_EXTENSION_DOC_ID_PREFIX,
   GUEST_ADMISSION_FORM,
   GUEST_CALL_CHANNEL_REGEX,
   LOBBY_CHANNEL,
   MAX_GUEST_ADMISSION_LIFETIME_MS,
   MAX_GUEST_CHAT_ADMISSION_LIFETIME_MS,
   guestAdmissionMaxLifetime,
+  guestAdmissionEnd,
   guestChatMayRead,
   isGuestChatEntryShape,
   isLiveSubChannel,
   parseGuestAdmission,
   type GuestAdmissionAccess,
   type GuestAdmissionChat,
+  type GuestAdmissionExtensionRecord,
   type GuestAdmissionInfo,
   type GuestAdmissionRecord,
   type GuestAdmissionRight,

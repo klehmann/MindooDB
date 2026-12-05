@@ -123,6 +123,7 @@ describe("guests in calls on a real server (HTTP)", () => {
     policy: {
       guestTickets?: "off" | "members" | "rules";
       guestMeetings?: "off" | "members";
+      guestChats?: "off" | "members";
       guestTicketLimits?: { maxLifetimeMs?: number; maxBytes?: number };
       disableAllAccessChecksAndPolicies?: boolean;
     } = {},
@@ -502,5 +503,65 @@ describe("guests in calls on a real server (HTTP)", () => {
     await karstenDirectory.revokeGuestAdmission!(admission.admissionId);
     await push(t.karsten, USER_DIRECTORY_DB_ID);
     await expect(chat.refresh()).rejects.toThrow();
+  });
+  test("chat invitations need the policy and a PIN, last up to 90 days and can be extended or ended", async () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const t = await setup();
+    await expect(knockTicket(t, { purpose: "chat", pin: "4711", pinParams: PIN_PARAMS, expiresAt: Date.now() + 80 * DAY })).rejects.toThrow(/switched off/);
+    await t.directory.setDefaultAccessPolicy!({ disableAllAccessChecksAndPolicies: true, guestChats: "members" }, t.adminKey, PASSWORD);
+    await t.pushDirectory();
+    await expect(knockTicket(t, { purpose: "chat", expiresAt: Date.now() + 80 * DAY })).rejects.toThrow(/need a PIN/);
+    const ticket = await knockTicket(t, { purpose: "chat", pin: "4711", pinParams: PIN_PARAMS, expiresAt: Date.now() + 80 * DAY });
+    expect(ticket.record.purpose).toBe("chat");
+
+    const directory = (await t.karsten.openDirectory()) as MindooTenantDirectory;
+    const admit = async (ticketId: string) => {
+      const keys = await createGuestCallKeys(crypto);
+      const admission = await directory.createGuestAdmission!({
+        ticketId,
+        guestSigningKey: keys.signingPublicKey,
+        guestEncryptionKey: keys.encryptionPublicKey,
+        rights: ["call", "chatRead", "chatWrite"],
+        readFrom: Date.now(),
+        chat: { groupDocId: "group", readPrefixes: ["m_", "mg_"], writePrefix: "mg_" },
+        expiresAt: Date.now() + 80 * DAY,
+      } as never);
+      await push(t.karsten, USER_DIRECTORY_DB_ID);
+      return { keys, admission };
+    };
+    const signIn = (keys: Awaited<ReturnType<typeof createGuestCallKeys>>) =>
+      signInAdmittedGuest({ serverUrl: baseUrl, tenantId: t.tenantId, keys, cryptoAdapter: crypto });
+
+    // A chat invitation lets the guest in for 80 days; a meeting's link caps it to a month.
+    const invited = await admit(ticket.ticketId);
+    expect(invited.admission.record.expiresAt).toBeGreaterThan(Date.now() + 79 * DAY);
+    await expect(signIn(invited.keys)).resolves.toMatchObject({ admissionId: invited.admission.admissionId });
+    const meetingTicket = await knockTicket(t);
+    const meeting = await admit(meetingTicket.ticketId);
+    expect(meeting.admission.record.expiresAt).toBeLessThan(Date.now() + 31 * DAY);
+
+    // Ended early by an extension into the past, renewed by a later one.
+    const ended = await directory.extendGuestAdmission!(invited.admission.admissionId, Date.now() - 1000);
+    expect(ended).toBeLessThan(Date.now());
+    await push(t.karsten, USER_DIRECTORY_DB_ID);
+    await expect(signIn(invited.keys)).rejects.toThrow(/expired/);
+    const renewed = await directory.extendGuestAdmission!(invited.admission.admissionId, Date.now() + 200 * DAY);
+    expect(renewed).toBeLessThan(Date.now() + 90 * DAY);
+    expect(renewed).toBeGreaterThan(Date.now() + 89 * DAY);
+    await push(t.karsten, USER_DIRECTORY_DB_ID);
+    // The guest learns the new end when it signs in.
+    expect((await signIn(invited.keys)).expiresAt).toBe(renewed);
+    expect((await directory.getGuestAdmission!(invited.admission.admissionId))?.record.expiresAt).toBe(renewed);
+
+    // Jane, a member who can read the room, may extend too; a stranger's extension would count for nothing.
+    const janeDirectory = (await t.jane.openDirectory()) as MindooTenantDirectory;
+    await pull(t.jane, USER_DIRECTORY_DB_ID);
+    await expect(janeDirectory.extendGuestAdmission!(invited.admission.admissionId, Date.now() + 10 * DAY)).resolves.toBeGreaterThan(Date.now());
+
+    // Switched off: the invitation and its guests count for nothing.
+    await t.directory.setDefaultAccessPolicy!({ disableAllAccessChecksAndPolicies: true, guestChats: "off" }, t.adminKey, PASSWORD);
+    await t.pushDirectory();
+    await expect(signIn(invited.keys)).rejects.toThrow(/switched off/);
+    await expect(signIn(meeting.keys)).resolves.toBeDefined();
   });
 });

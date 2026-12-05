@@ -56,6 +56,10 @@ import {
   GUEST_ADMISSION_ID_REGEX,
   GUEST_ADMISSION_REVOCATION_DOC_ID_PREFIX,
   GUEST_ADMISSION_REVOCATION_FORM,
+  GUEST_ADMISSION_EXTENSION_DOC_ID_PREFIX,
+  GUEST_ADMISSION_EXTENSION_FORM,
+  guestAdmissionEnd,
+  parseGuestAdmissionExtension,
   guestAdmissionMaxLifetime,
   guestAdmissionRecordProblem,
   isGuestChatEntryShape,
@@ -2511,6 +2515,9 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       if ((policy?.guestMeetings ?? "members") === "off") {
         return { ok: false, reason: "guests in calls are switched off in this tenant", ticket };
       }
+      if (record.purpose === "chat" && (policy?.guestChats ?? "off") !== "members") {
+        return { ok: false, reason: "external people in chats are switched off in this tenant", ticket };
+      }
       if (record.validFrom !== undefined && now < record.validFrom) {
         return { ok: false, reason: "the guest ticket is not valid yet", ticket };
       }
@@ -2654,6 +2661,8 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     validFrom?: number;
     /** Knock: the inviter's longest call, for the guest's page. */
     maxCallMs?: number;
+    /** Knock: `"chat"` invites an external person into one chat (§6.16, PIN required). */
+    purpose?: "chat";
     maxDocs?: number;
     maxUses?: number;
     maxBytes?: number;
@@ -2681,6 +2690,12 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       }
       if ((head.defaultPolicy?.guestMeetings ?? "members") === "off") {
         throw new Error("createGuestTicket: guests in calls are switched off in this tenant");
+      }
+      if (input.purpose === "chat") {
+        if ((head.defaultPolicy?.guestChats ?? "off") !== "members") {
+          throw new Error("createGuestTicket: external people in chats are switched off in this tenant");
+        }
+        if (!input.pin) throw new Error("createGuestTicket: chat invitations need a PIN");
       }
     } else {
       if (!(await this.guestTicketOwner(input.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))) {
@@ -2728,6 +2743,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
             maxUses: input.maxUses ?? DEFAULT_KNOCK_TICKET_MAX_USES,
             ...(input.validFrom !== undefined ? { validFrom: input.validFrom } : {}),
             ...(input.maxCallMs !== undefined ? { maxCallMs: input.maxCallMs } : {}),
+            ...(input.purpose ? { purpose: input.purpose } : {}),
           }
         : {}),
       ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes } : {}),
@@ -2838,6 +2854,8 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       const creates = allCreates.filter(isAdmission);
       if (creates.length === 0) return { byKey, byId };
       const revocationCreates = allCreates.filter(isRevocation);
+      const isExtension = (m: StoreEntryMetadata): boolean => m.docId.startsWith(GUEST_ADMISSION_EXTENSION_DOC_ID_PREFIX);
+      const extensionCreates = allCreates.filter(isExtension);
       const deleted = new Set((await store.findEntries("doc_delete", null, null)).filter(isAdmission).map((m) => m.docId));
       const now = Date.now();
       const decrypt = async (ids: string[]) => {
@@ -2861,6 +2879,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
           if (!(await this.memberCanReadDatabase(record.dbId, createMeta.createdByPublicKey, createTrusted))) continue;
           const ticket = await this.getGuestTicket(record.ticketId);
           if (!ticket || ticket.record.mode !== "knock" || ticket.record.dbId !== record.dbId) continue;
+          const chatInvitation = ticket.record.purpose === "chat";
           const info: GuestAdmissionInfo = {
             admissionId: record.admissionId,
             docId: createMeta.docId,
@@ -2868,6 +2887,9 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
             admittedBySigningKey: createMeta.createdByPublicKey,
             createdAtTrusted: createTrusted,
             revoked: deleted.has(createMeta.docId),
+            validSince: createTrusted,
+            maxLifetimeMs: guestAdmissionMaxLifetime(record.rights, chatInvitation),
+            ...(chatInvitation ? { chatInvitation: true } : {}),
           };
           const key = normalizeGuestTicketKey(record.guestSigningKey);
           // A guest key belongs to one admission; a later document claiming it counts for nothing.
@@ -2888,6 +2910,22 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
           if (await this.memberCanReadDatabase(info.record.dbId, meta.createdByPublicKey, entryTrustedTime(meta, now))) {
             info.revoked = true;
           }
+        }
+      }
+      if (extensionCreates.length > 0) {
+        // The latest extension a member who can read the database wrote moves the end.
+        const extensionData = await decrypt(extensionCreates.map((m) => m.id));
+        const ordered = [...extensionCreates].sort((a, b) => entryTrustedTime(a, now) - entryTrustedTime(b, now));
+        for (const meta of ordered) {
+          const extension = parseGuestAdmissionExtension(extensionData.get(meta.id));
+          const info = extension ? byId.get(extension.admissionId) : undefined;
+          if (!extension || !info) continue;
+          if (!meta.docId.startsWith(`${GUEST_ADMISSION_EXTENSION_DOC_ID_PREFIX}${info.admissionId}_`)) continue;
+          const at = entryTrustedTime(meta, now);
+          if (at < (info.validSince ?? info.createdAtTrusted)) continue;
+          if (!(await this.memberCanReadDatabase(info.record.dbId, meta.createdByPublicKey, at))) continue;
+          info.record = { ...info.record, expiresAt: extension.expiresAt };
+          info.validSince = at;
         }
       }
       return { byKey, byId };
@@ -2927,12 +2965,13 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     const { record } = admission;
     if (admission.revoked) return { ok: false, reason: "the guest was put out of the call", admission };
     if (now >= record.expiresAt) return { ok: false, reason: "the guest's admission expired", admission };
-    if (record.expiresAt - admission.createdAtTrusted > guestAdmissionMaxLifetime(record.rights)) {
-      return { ok: false, reason: "the guest's admission lasts too long", admission };
-    }
+    if (now >= guestAdmissionEnd(admission)) return { ok: false, reason: "the guest's admission lasts too long", admission };
     const head = await this.getDirectoryStateHead();
     if ((head.defaultPolicy?.guestMeetings ?? "members") === "off") {
       return { ok: false, reason: "guests in calls are switched off in this tenant", admission };
+    }
+    if (admission.chatInvitation && (head.defaultPolicy?.guestChats ?? "off") !== "members") {
+      return { ok: false, reason: "external people in chats are switched off in this tenant", admission };
     }
     if (!(await this.memberCanReadDatabase(record.dbId, admission.admittedBySigningKey, Number.MAX_SAFE_INTEGER))) {
       return { ok: false, reason: "the member who let the guest in can no longer read the database", admission };
@@ -2984,6 +3023,10 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     if ((head.defaultPolicy?.guestMeetings ?? "members") === "off") {
       throw new Error("createGuestAdmission: guests in calls are switched off in this tenant");
     }
+    const chatInvitation = ticket.record.purpose === "chat";
+    if (chatInvitation && (head.defaultPolicy?.guestChats ?? "off") !== "members") {
+      throw new Error("createGuestAdmission: external people in chats are switched off in this tenant");
+    }
     if (
       (await this.getGuestAdmissionForSigningKey(input.guestSigningKey)) ||
       (await this.getGuestTicketForSigningKey(input.guestSigningKey)) ||
@@ -3013,7 +3056,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
             },
           }
         : {}),
-      expiresAt: Math.min(input.expiresAt ?? now + 12 * 60 * 60 * 1000, now + guestAdmissionMaxLifetime(rights) - 60_000),
+      expiresAt: Math.min(input.expiresAt ?? now + 12 * 60 * 60 * 1000, now + guestAdmissionMaxLifetime(rights, chatInvitation) - 60_000),
       createdAt: now,
     };
     const problem = guestAdmissionRecordProblem(record);
@@ -3051,6 +3094,38 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       decryptionKeyId: PUBLIC_INFOS_KEY_ID,
       initialValues: { form: GUEST_ADMISSION_REVOCATION_FORM, admissionId, revokedAt: Date.now() },
     });
+  }
+
+  /**
+   * Move the end of an admission (§6.16), e.g. renew a chat invitation: any
+   * member who can read the database may (Mindoo Chat lets only moderators).
+   * Writes `pgex_<admissionId>_<random>`; push `userdirectory` afterwards. The
+   * end is capped to the admission's lifetime limit from now; an end in the
+   * past ends it. Returns the end that counts.
+   */
+  async extendGuestAdmission(admissionId: string, expiresAt: number): Promise<number> {
+    if (!GUEST_ADMISSION_ID_REGEX.test(admissionId)) throw new Error(`guest admission: invalid id "${admissionId}"`);
+    const admission = await this.getGuestAdmission(admissionId);
+    if (!admission) throw new Error("extendGuestAdmission: unknown admission");
+    if (admission.revoked) throw new Error("extendGuestAdmission: the admission was revoked");
+    const me = await this.tenant.getCurrentUserId();
+    if (!(await this.memberCanReadDatabase(admission.record.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))) {
+      throw new Error(`extendGuestAdmission: the current user cannot read "${admission.record.dbId}"`);
+    }
+    if (!Number.isFinite(expiresAt) || expiresAt <= 0) throw new Error("extendGuestAdmission: expiresAt missing");
+    const now = Date.now();
+    const maxLifetime = admission.maxLifetimeMs ?? guestAdmissionMaxLifetime(admission.record.rights);
+    const end = Math.min(expiresAt, now + maxLifetime - 60_000);
+    const crypto = this.tenant.getCryptoAdapter();
+    const suffix = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => GUEST_TICKET_ID_ALPHABET[b % 36]).join("");
+    const db = await this.tenant.openDB(USER_DIRECTORY_DB_ID);
+    await db.createDocument({
+      id: `${GUEST_ADMISSION_EXTENSION_DOC_ID_PREFIX}${admissionId}_${suffix}`,
+      assumeUniqueId: true,
+      decryptionKeyId: PUBLIC_INFOS_KEY_ID,
+      initialValues: { form: GUEST_ADMISSION_EXTENSION_FORM, admissionId, expiresAt: end, extendedAt: now },
+    });
+    return end;
   }
 
   /** Admissions for `dbId` (also ended ones), newest first; only for members who can read it. */

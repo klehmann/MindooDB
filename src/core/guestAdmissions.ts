@@ -18,13 +18,18 @@
  * putting them out does not.
  */
 
+import { MAX_GUEST_CHAT_INVITE_LIFETIME_MS } from "./guestTickets";
+
 /** Id prefix of guest admissions in `userdirectory`. */
 export const GUEST_ADMISSION_DOC_ID_PREFIX = "pgst_";
 /** Id prefix of guest admission revocations in `userdirectory`. */
 export const GUEST_ADMISSION_REVOCATION_DOC_ID_PREFIX = "pgrv_";
+/** Id prefix of guest admission extensions in `userdirectory` (§6.16). */
+export const GUEST_ADMISSION_EXTENSION_DOC_ID_PREFIX = "pgex_";
 
 export const GUEST_ADMISSION_FORM = "guestadmission";
 export const GUEST_ADMISSION_REVOCATION_FORM = "guestadmissionrevocation";
+export const GUEST_ADMISSION_EXTENSION_FORM = "guestadmissionextension";
 
 /** Admission ids: 12 to 40 lowercase letters and digits. */
 export const GUEST_ADMISSION_ID_REGEX = /^[a-z0-9]{12,40}$/;
@@ -91,6 +96,20 @@ export interface GuestAdmissionRecord {
   createdAt: number;
 }
 
+/**
+ * A member moved an admission's end (§6.16): the latest extension a member
+ * who can read the database wrote counts, and the admission's lifetime limit
+ * is measured from when the server witnessed it.
+ */
+export interface GuestAdmissionExtensionRecord {
+  form: typeof GUEST_ADMISSION_EXTENSION_FORM;
+  admissionId: string;
+  /** The new end, ms since epoch, server clock. */
+  expiresAt: number;
+  /** ms since epoch, client clock (informational). */
+  extendedAt: number;
+}
+
 export interface GuestAdmissionRevocationRecord {
   form: typeof GUEST_ADMISSION_REVOCATION_FORM;
   admissionId: string;
@@ -109,6 +128,15 @@ export interface GuestAdmissionInfo {
   createdAtTrusted: number;
   /** A member ended it (`pgrv_`) or its writer deleted it. */
   revoked: boolean;
+  /**
+   * Since when its lifetime counts: the creation, or the trusted time of the
+   * extension (`pgex_`) that set `record.expiresAt`. Default `createdAtTrusted`.
+   */
+  validSince?: number;
+  /** Its longest lifetime from `validSince` (chat invitations last longer). Default by rights. */
+  maxLifetimeMs?: number;
+  /** It came from a chat invitation (a knock ticket with `purpose: "chat"`). */
+  chatInvitation?: boolean;
 }
 
 /** What a guest admission token may do, as the sync server's gate reports it. */
@@ -123,8 +151,17 @@ export interface GuestAdmissionAccess {
 }
 
 /** The longest lifetime an admission with these rights may have. */
-export function guestAdmissionMaxLifetime(rights: readonly GuestAdmissionRight[]): number {
+export function guestAdmissionMaxLifetime(rights: readonly GuestAdmissionRight[], chatInvitation = false): number {
+  if (chatInvitation && rights.includes("chatRead")) return MAX_GUEST_CHAT_INVITE_LIFETIME_MS;
   return rights.includes("chatRead") ? MAX_GUEST_CHAT_ADMISSION_LIFETIME_MS : MAX_GUEST_ADMISSION_LIFETIME_MS;
+}
+
+/** When an admission ends at the latest: its end, capped to its lifetime limit. */
+export function guestAdmissionEnd(
+  admission: Pick<GuestAdmissionInfo, "record" | "createdAtTrusted" | "validSince" | "maxLifetimeMs">,
+): number {
+  const since = admission.validSince ?? admission.createdAtTrusted;
+  return Math.min(admission.record.expiresAt, since + (admission.maxLifetimeMs ?? guestAdmissionMaxLifetime(admission.record.rights)));
 }
 
 /** Whether a guest with chat access may read `docId` at witness time `at` (ms). */
@@ -225,6 +262,17 @@ export function parseGuestAdmission(data: Record<string, unknown> | null | undef
 }
 
 /** The record in a decrypted revocation document, or null when it is not one. */
+/** The record in a decrypted extension document, or null when it is not one. */
+export function parseGuestAdmissionExtension(
+  data: Record<string, unknown> | null | undefined,
+): GuestAdmissionExtensionRecord | null {
+  if (!data || text(data.form) !== GUEST_ADMISSION_EXTENSION_FORM) return null;
+  const admissionId = text(data.admissionId);
+  const expiresAt = num(data.expiresAt);
+  if (!admissionId || !GUEST_ADMISSION_ID_REGEX.test(admissionId) || expiresAt === undefined || expiresAt <= 0) return null;
+  return { form: GUEST_ADMISSION_EXTENSION_FORM, admissionId, expiresAt, extendedAt: num(data.extendedAt) ?? 0 };
+}
+
 export function parseGuestAdmissionRevocation(
   data: Record<string, unknown> | null | undefined,
 ): GuestAdmissionRevocationRecord | null {
@@ -242,7 +290,7 @@ export function parseGuestAdmissionRevocation(
  * the guest pushed it.
  */
 export function isGuestChatEntryShape(
-  admission: Pick<GuestAdmissionInfo, "record" | "createdAtTrusted">,
+  admission: Pick<GuestAdmissionInfo, "record" | "createdAtTrusted" | "validSince" | "maxLifetimeMs">,
   entry: { entryType: string; docId: string; decryptionKeyId?: string; receivedAt?: number; recipients?: unknown },
   dbId: string,
 ): boolean {
@@ -260,7 +308,7 @@ export function isGuestChatEntryShape(
   // chunks carry no witness receipt: they count only through the guest's
   // witnessed document whose signed `attachmentRefs` name them.
   if (entry.receivedAt === undefined) return entry.entryType === "attachment_chunk";
-  const end = Math.min(record.expiresAt, admission.createdAtTrusted + guestAdmissionMaxLifetime(record.rights));
+  const end = guestAdmissionEnd(admission);
   if (entry.receivedAt < admission.createdAtTrusted - 5 * 60_000 || entry.receivedAt > end) return false;
   return true;
 }

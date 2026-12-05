@@ -68,6 +68,12 @@ export const GUEST_TICKET_PIN_PARAM_BOUNDS = {
 } as const;
 
 /** Defaults of the tenant policy limits (`guestTicketLimits`). */
+/**
+ * Admissions from a chat invitation (`purpose: "chat"`) last at most this long
+ * from their creation or their latest extension (docs/accesscontrol.md §6.16).
+ */
+export const MAX_GUEST_CHAT_INVITE_LIFETIME_MS = 90 * 24 * 60 * 60 * 1000;
+
 export const DEFAULT_GUEST_TICKET_LIMITS = {
   /** 90 days. */
   maxLifetimeMs: 90 * 24 * 60 * 60 * 1000,
@@ -121,6 +127,14 @@ export interface GuestTicketRecord {
   validFrom?: number;
   /** Knock: longest call the guest may stay in (the inviter's edition limit), for the guest's page. */
   maxCallMs?: number;
+  /**
+   * Knock: `"chat"` invites an external person into one chat for a longer time
+   * (docs/accesscontrol.md §6.16): a PIN is required, the tenant policy
+   * `guestChats` must allow it, and admissions from it may last up to
+   * {@link MAX_GUEST_CHAT_INVITE_LIFETIME_MS} and be extended. Without it the
+   * ticket lets guests into calls and meetings.
+   */
+  purpose?: "chat";
   /** Required for deposit and read tickets; optional for knock tickets. */
   pin?: GuestTicketPinHash;
   pinKind?: GuestTicketPinKind;
@@ -304,8 +318,11 @@ export function guestTicketRecordProblem(record: GuestTicketRecord, extraPersona
     if (record.docId || record.docIdPrefix || record.maxDocs !== undefined || record.maxBytes !== undefined) {
       return "knock tickets open no documents";
     }
+    if (record.purpose !== undefined && record.purpose !== "chat") return `unknown purpose "${String(record.purpose)}"`;
+    if (record.purpose === "chat" && !record.pin) return "chat invitations need a PIN";
     return null;
   }
+  if (record.purpose !== undefined) return "only knock tickets have a purpose";
   if (!personalDatabaseOwner(record.dbId, extraPersonalPrefixes)) {
     return `"${record.dbId}" is not a personal or team database`;
   }
@@ -390,6 +407,9 @@ export function parseGuestTicket(data: Record<string, unknown> | null | undefine
   if (pinKind === "generated" || pinKind === "knowledge" || pinKind === "password") record.pinKind = pinKind;
   const pinHint = text(data.pinHint);
   if (pinHint) record.pinHint = pinHint;
+  // An unknown purpose stays in the record, so the structural check refuses the ticket.
+  const purpose = text(data.purpose);
+  if (purpose) record.purpose = purpose as "chat";
   return record;
 }
 
