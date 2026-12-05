@@ -267,6 +267,9 @@ export interface AuthResult {
 
   /** Guest ticket sign-in refused because the ticket is locked (too many wrong PINs). */
   locked?: boolean;
+
+  /** Admitted guest sign-in: when the admission ends (ms, server clock), extensions included (§6.16). */
+  guestAdmissionExpiresAt?: number;
 }
 
 /**

@@ -6,7 +6,7 @@
  */
 
 import type { GuestAdmissionAuthority } from "../core/appendonlystores/network/AuthenticationService";
-import type { GuestAdmissionAccess, GuestAdmissionInfo } from "../core/guestAdmissions";
+import { guestAdmissionEnd, type GuestAdmissionAccess, type GuestAdmissionInfo } from "../core/guestAdmissions";
 
 /** What the service needs from the tenant directory. */
 export interface GuestAdmissionDirectory {
@@ -22,10 +22,12 @@ export interface GuestAdmissionDirectory {
 export class GuestAdmissionService implements GuestAdmissionAuthority {
   constructor(private readonly directory: GuestAdmissionDirectory) {}
 
-  async check(signingPublicKey: string): Promise<{ known: boolean; ok: boolean; admissionId?: string; reason?: string }> {
+  async check(signingPublicKey: string): Promise<{ known: boolean; ok: boolean; admissionId?: string; expiresAt?: number; reason?: string }> {
     if (typeof this.directory.evaluateGuestAdmission !== "function") return { known: false, ok: false };
     const evaluation = await this.directory.evaluateGuestAdmission(signingPublicKey);
-    if (evaluation.ok) return { known: true, ok: true, admissionId: evaluation.admission.admissionId };
+    if (evaluation.ok) {
+      return { known: true, ok: true, admissionId: evaluation.admission.admissionId, expiresAt: guestAdmissionEnd(evaluation.admission) };
+    }
     return evaluation.admission
       ? { known: true, ok: false, admissionId: evaluation.admission.admissionId, reason: evaluation.reason }
       : { known: false, ok: false };

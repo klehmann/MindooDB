@@ -34,7 +34,7 @@ export interface GuestTicketAuthority {
  */
 export interface GuestAdmissionAuthority {
   /** `known: false` for a key no admission names; otherwise whether the admission holds now. */
-  check(signingPublicKey: string): Promise<{ known: boolean; ok: boolean; admissionId?: string; reason?: string }>;
+  check(signingPublicKey: string): Promise<{ known: boolean; ok: boolean; admissionId?: string; expiresAt?: number; reason?: string }>;
   /** Whether a token issued for `admissionId` is still good (not revoked, not expired). */
   isActive(admissionId: string, signingPublicKey: string): Promise<boolean>;
 }
@@ -562,7 +562,7 @@ export class AuthenticationService {
       guestAdmissionId: admission.admissionId,
     });
     this.logger.info(`Admitted guest sign-in: ${admission.admissionId}`);
-    return { success: true, token };
+    return { success: true, token, ...(admission.expiresAt !== undefined ? { guestAdmissionExpiresAt: admission.expiresAt } : {}) };
   }
 
   /**

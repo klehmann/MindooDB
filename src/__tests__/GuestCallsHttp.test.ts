@@ -549,7 +549,8 @@ describe("guests in calls on a real server (HTTP)", () => {
     expect(renewed).toBeLessThan(Date.now() + 90 * DAY);
     expect(renewed).toBeGreaterThan(Date.now() + 89 * DAY);
     await push(t.karsten, USER_DIRECTORY_DB_ID);
-    await expect(signIn(invited.keys)).resolves.toBeDefined();
+    // The guest learns the new end when it signs in.
+    expect((await signIn(invited.keys)).expiresAt).toBe(renewed);
     expect((await directory.getGuestAdmission!(invited.admission.admissionId))?.record.expiresAt).toBe(renewed);
 
     // Jane, a member who can read the room, may extend too; a stranger's extension would count for nothing.

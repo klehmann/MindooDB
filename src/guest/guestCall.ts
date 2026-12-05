@@ -173,7 +173,7 @@ export async function signInAdmittedGuest(options: {
   keys: GuestCallKeys;
   cryptoAdapter: CryptoAdapter;
   fetchImpl?: typeof fetch;
-}): Promise<{ token: string; admissionId: string }> {
+}): Promise<{ token: string; admissionId: string; expiresAt?: number }> {
   const doFetch = options.fetchImpl ?? fetch;
   const base = `${options.serverUrl.replace(/\/+$/, "")}/${options.tenantId}`;
   const post = async (path: string, body: unknown) => {
@@ -202,7 +202,8 @@ export async function signInAdmittedGuest(options: {
   } catch {
     // Opaque token: fine, the caller knows the admission from the member's answer.
   }
-  return { token: auth.data.token, admissionId };
+  const expiresAt = typeof auth.data.guestAdmissionExpiresAt === "number" ? auth.data.guestAdmissionExpiresAt : undefined;
+  return { token: auth.data.token, admissionId, ...(expiresAt !== undefined ? { expiresAt } : {}) };
 }
 
 /**
