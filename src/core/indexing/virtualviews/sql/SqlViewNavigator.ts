@@ -1,0 +1,854 @@
+/**
+ * Navigator over a view kept in SQLite ({@link SqlViewIndex}): the
+ * behaviour of the tree cursor (VirtualViewTreeCursor), with every step a
+ * keyset query instead of an array index. Nothing of the view is held in
+ * memory but the path from the top to the cursor.
+ *
+ * A level's children are either categories (ordered by `cat_key`) or
+ * documents (ordered by `sort_key` under one `cat_key`): documents only sit
+ * below the last category level, as in the tree. Moving to the next or
+ * previous sibling is one indexed query; sibling indexes (and so positions)
+ * are carried along while moving and counted only when jumping
+ * (gotoPos, getSortedDocIds).
+ */
+import type { SqliteExecutor } from "../../../appendonlystores/sqlite/SqliteDriver";
+import type { IViewEntryAccessCheck } from "../IViewEntryAccessCheck";
+import type { ViewEntry } from "../ViewEntry";
+import { createScopedDocId, ORIGIN_VIRTUALVIEW, scopedDocIdKey, SelectedOnly, TotalMode, type ScopedDocId } from "../types";
+import type { ReadEntriesOptions } from "../VirtualViewNavigator";
+import { viewCategoryComponent } from "../viewSortKeys";
+import { decodeViewValues, SQL_VIEW_TABLES, type SqlViewIndex } from "./SqlViewIndex";
+
+/** A parent in the path: the root (key '') or a category. */
+interface ParentNode {
+  key: string;
+  entry: SqlViewEntry | null;
+  /** Children are categories (else documents). */
+  childrenAreCategories: boolean;
+  childCount: number;
+}
+
+/** One level of the traversal stack: a parent and the cursor among its children. */
+interface Level {
+  parent: ParentNode;
+  /** Current child, `null` before the first (or after the last) child. */
+  current: SqlViewEntry | null;
+  /** Past the last child (moving forward found none). */
+  atEnd: boolean;
+}
+
+/** An entry of a view in SQLite (see {@link ViewEntry}). */
+export class SqlViewEntry implements ViewEntry {
+  constructor(
+    readonly origin: string,
+    readonly docId: string,
+    private readonly category: boolean,
+    /** Category key (categories) or the row's category key (documents). */
+    readonly catKey: string,
+    /** Sort key of a document row ('' for categories). */
+    readonly sortKey: string,
+    private readonly level: number,
+    private readonly parentPosition: number[],
+    private readonly siblingIndex: number,
+    private readonly siblingCount: number,
+    private readonly categoryPath: unknown[],
+    private readonly categoryValue: unknown,
+    private readonly columnValues: Record<string, unknown>,
+    private readonly totals: Record<string, number>,
+    private readonly counts: {
+      childCategoryCount: number;
+      childDocumentCount: number;
+      descendantCategoryCount: number;
+      descendantDocumentCount: number;
+    },
+    private readonly decryptionKeyId?: string,
+  ) {}
+
+  isCategory() {
+    return this.category;
+  }
+  isDocument() {
+    return !this.category;
+  }
+  getLevel() {
+    return this.level;
+  }
+  getPosition() {
+    return [...this.parentPosition, this.siblingIndex];
+  }
+  getPositionStr() {
+    return this.getPosition().join(".");
+  }
+  getParentPositionStr() {
+    return this.parentPosition.length > 0 ? this.parentPosition.join(".") : null;
+  }
+  getSiblingIndex() {
+    return this.siblingIndex;
+  }
+  getSiblingCount() {
+    return this.siblingCount;
+  }
+  getCategoryPath() {
+    return [...this.categoryPath];
+  }
+  getCategoryValue() {
+    return this.category ? this.categoryValue : null;
+  }
+  getColumnValue(name: string) {
+    return Object.prototype.hasOwnProperty.call(this.columnValues, name) ? this.columnValues[name] : undefined;
+  }
+  getColumnValues() {
+    return { ...this.columnValues };
+  }
+  getAsString(name: string, defaultValue: string) {
+    const value = this.getColumnValue(name);
+    return value === null || value === undefined ? defaultValue : String(value);
+  }
+  getAsNumber(name: string, defaultValue: number | null) {
+    const value = this.getColumnValue(name);
+    if (value === null || value === undefined) return defaultValue;
+    if (typeof value === "number") return value;
+    const parsed = parseFloat(String(value));
+    return Number.isNaN(parsed) ? defaultValue : parsed;
+  }
+  getAsStringList(name: string, defaultValue: string[] | null) {
+    const value = this.getColumnValue(name);
+    if (value === null || value === undefined) return defaultValue;
+    return Array.isArray(value) ? value.map((v) => String(v)) : [String(value)];
+  }
+  getTotalValue(itemName: string) {
+    return this.totals[itemName.toLowerCase()] ?? null;
+  }
+  getTotalValues() {
+    return { ...this.totals };
+  }
+  getDecryptionKeyId() {
+    return this.decryptionKeyId;
+  }
+  getChildCount() {
+    return this.counts.childCategoryCount + this.counts.childDocumentCount;
+  }
+  getChildCategoryCount() {
+    return this.counts.childCategoryCount;
+  }
+  getChildDocumentCount() {
+    return this.counts.childDocumentCount;
+  }
+  getDescendantCount() {
+    return this.counts.descendantCategoryCount + this.counts.descendantDocumentCount;
+  }
+  getDescendantCategoryCount() {
+    return this.counts.descendantCategoryCount;
+  }
+  getDescendantDocumentCount() {
+    return this.counts.descendantDocumentCount;
+  }
+}
+
+interface RawCat {
+  cat_key: string;
+  cat_id: string;
+  value: string;
+  col: string;
+  child_cat_count: number;
+  child_doc_count: number;
+  descendant_cat_count: number;
+  descendant_doc_count: number;
+  totals: string;
+}
+
+interface RawDoc {
+  cat_key: string;
+  sort_key: string;
+  origin: string;
+  doc_id: string;
+  cols: string;
+  key_id: string | null;
+}
+
+export interface SqlViewNavigatorOptions {
+  withCategories?: boolean;
+  withDocuments?: boolean;
+  accessCheck?: IViewEntryAccessCheck | null;
+  dontShowEmptyCategories?: boolean;
+}
+
+export class SqlViewNavigator {
+  private readonly sql: SqliteExecutor;
+  private readonly viewId: string;
+  private readonly withCategories: boolean;
+  private readonly withDocuments: boolean;
+  private readonly accessCheck: IViewEntryAccessCheck | null;
+  private readonly dontShowEmptyCategories: boolean;
+  private stack: Level[] = [];
+  private top: ParentNode | null = null;
+  /** Documents selected with their parent categories, resolved before the next read (see select). */
+  private pendingParentSelections: Array<[origin: string, docId: string]> = [];
+
+  private selectedOrDeselectedEntries = new Set<string>();
+  private selectAll = false;
+  private expandedOrCollapsedEntries = new Set<string>();
+  private expandAllByDefault = false;
+  private expandLevel = 0;
+
+  constructor(
+    private readonly index: SqlViewIndex,
+    sql: SqliteExecutor,
+    options: SqlViewNavigatorOptions = {},
+  ) {
+    this.sql = sql;
+    this.viewId = index.viewId;
+    this.withCategories = options.withCategories ?? true;
+    this.withDocuments = options.withDocuments ?? true;
+    this.accessCheck = options.accessCheck ?? null;
+    this.dontShowEmptyCategories = options.dontShowEmptyCategories ?? false;
+    if (!this.withCategories && !this.withDocuments) {
+      throw new Error("Navigator must include categories, documents, or both");
+    }
+  }
+
+  // ===== Building entries =====
+
+  private totalsColumnValues(totals: Record<string, number>, descendantDocs: number): Record<string, unknown> {
+    const values: Record<string, unknown> = {};
+    for (const column of this.index.layout.totalColumns) {
+      const total = totals[column.name.toLowerCase()];
+      if (total === undefined) continue;
+      if (column.mode === TotalMode.SUM) values[column.name] = total;
+      else if (column.mode === TotalMode.AVERAGE && descendantDocs > 0) values[column.name] = total / descendantDocs;
+    }
+    return values;
+  }
+
+  private categoryEntry(raw: RawCat, parent: ParentNode, siblingIndex: number): SqlViewEntry {
+    const value = (decodeViewValues(raw.value) as { v?: unknown }).v ?? null;
+    const rawTotals = JSON.parse(raw.totals) as Record<string, number>;
+    const totals: Record<string, number> = {};
+    for (const [name, total] of Object.entries(rawTotals)) totals[name.toLowerCase()] = total;
+    const descendantDocs = Number(raw.descendant_doc_count);
+    const columnValues: Record<string, unknown> = value !== null ? { [raw.col]: value } : {};
+    Object.assign(columnValues, this.totalsColumnValues(totals, descendantDocs));
+    const parentEntry = parent.entry;
+    return new SqlViewEntry(
+      ORIGIN_VIRTUALVIEW,
+      raw.cat_id,
+      true,
+      raw.cat_key,
+      "",
+      parentEntry ? parentEntry.getLevel() + 1 : 0,
+      parentEntry ? parentEntry.getPosition() : [],
+      siblingIndex,
+      parent.childCount,
+      [...(parentEntry ? parentEntry.getCategoryPath() : []), value],
+      value,
+      columnValues,
+      totals,
+      {
+        childCategoryCount: Number(raw.child_cat_count),
+        childDocumentCount: Number(raw.child_doc_count),
+        descendantCategoryCount: Number(raw.descendant_cat_count),
+        descendantDocumentCount: descendantDocs,
+      },
+    );
+  }
+
+  private documentEntry(raw: RawDoc, parent: ParentNode, siblingIndex: number): SqlViewEntry {
+    const parentEntry = parent.entry;
+    return new SqlViewEntry(
+      raw.origin,
+      raw.doc_id,
+      false,
+      raw.cat_key,
+      raw.sort_key,
+      parentEntry ? parentEntry.getLevel() + 1 : 0,
+      parentEntry ? parentEntry.getPosition() : [],
+      siblingIndex,
+      parent.childCount,
+      parentEntry ? parentEntry.getCategoryPath() : [],
+      null,
+      decodeViewValues(raw.cols),
+      {},
+      { childCategoryCount: 0, childDocumentCount: 0, descendantCategoryCount: 0, descendantDocumentCount: 0 },
+      raw.key_id ?? undefined,
+    );
+  }
+
+  private async parentNode(key: string, entry: SqlViewEntry | null): Promise<ParentNode> {
+    const row = (await this.sql.get(
+      `SELECT child_cat_count, child_doc_count FROM ${SQL_VIEW_TABLES.cat} WHERE view_id = ? AND cat_key = ?`,
+      [this.viewId, key],
+    )) as { child_cat_count: number; child_doc_count: number } | undefined;
+    const cats = Number(row?.child_cat_count ?? 0);
+    const docs = Number(row?.child_doc_count ?? 0);
+    return { key, entry, childrenAreCategories: cats > 0, childCount: cats + docs };
+  }
+
+  private async topNode(): Promise<ParentNode> {
+    if (!this.top) {
+      await this.index.init();
+      this.top = await this.parentNode("", null);
+    }
+    return this.top;
+  }
+
+  // ===== Child queries (keyset) =====
+
+  /** First (or last) child of `parent` after (or before) `from`, by key; `from` null = from the edge. */
+  private async step(parent: ParentNode, from: SqlViewEntry | null, forward: boolean): Promise<SqlViewEntry | null> {
+    const t = SQL_VIEW_TABLES;
+    const siblingIndex = from ? from.getSiblingIndex() + (forward ? 1 : -1) : forward ? 1 : parent.childCount;
+    if (parent.childrenAreCategories) {
+      const cmp = forward ? ">" : "<";
+      const order = forward ? "ASC" : "DESC";
+      const raw = (await this.sql.get(
+        `SELECT * FROM ${t.cat} WHERE view_id = ? AND parent_key = ? AND cat_key <> ''${from ? ` AND cat_key ${cmp} ?` : ""} ORDER BY cat_key ${order} LIMIT 1`,
+        from ? [this.viewId, parent.key, from.catKey] : [this.viewId, parent.key],
+      )) as RawCat | undefined;
+      return raw ? this.categoryEntry(raw, parent, siblingIndex) : null;
+    }
+    const cmp = forward ? ">" : "<";
+    const order = forward ? "ASC" : "DESC";
+    const raw = (await this.sql.get(
+      `SELECT cat_key, sort_key, origin, doc_id, cols, key_id FROM ${t.row} WHERE view_id = ? AND cat_key = ?${from ? ` AND sort_key ${cmp} ?` : ""} ORDER BY sort_key ${order} LIMIT 1`,
+      from ? [this.viewId, parent.key, from.sortKey] : [this.viewId, parent.key],
+    )) as RawDoc | undefined;
+    return raw ? this.documentEntry(raw, parent, siblingIndex) : null;
+  }
+
+  /** The child at a 1-based sibling index. */
+  private async childAt(parent: ParentNode, siblingIndex: number): Promise<SqlViewEntry | null> {
+    if (siblingIndex < 1 || siblingIndex > parent.childCount) return null;
+    const t = SQL_VIEW_TABLES;
+    if (parent.childrenAreCategories) {
+      const raw = (await this.sql.get(
+        `SELECT * FROM ${t.cat} WHERE view_id = ? AND parent_key = ? AND cat_key <> '' ORDER BY cat_key LIMIT 1 OFFSET ?`,
+        [this.viewId, parent.key, siblingIndex - 1],
+      )) as RawCat | undefined;
+      return raw ? this.categoryEntry(raw, parent, siblingIndex) : null;
+    }
+    const raw = (await this.sql.get(
+      `SELECT cat_key, sort_key, origin, doc_id, cols, key_id FROM ${t.row} WHERE view_id = ? AND cat_key = ? ORDER BY sort_key LIMIT 1 OFFSET ?`,
+      [this.viewId, parent.key, siblingIndex - 1],
+    )) as RawDoc | undefined;
+    return raw ? this.documentEntry(raw, parent, siblingIndex) : null;
+  }
+
+  private async allChildren(parent: ParentNode): Promise<SqlViewEntry[]> {
+    const t = SQL_VIEW_TABLES;
+    if (parent.childrenAreCategories) {
+      const rows = (await this.sql.all(
+        `SELECT * FROM ${t.cat} WHERE view_id = ? AND parent_key = ? AND cat_key <> '' ORDER BY cat_key`,
+        [this.viewId, parent.key],
+      )) as unknown as RawCat[];
+      return rows.map((raw, i) => this.categoryEntry(raw, parent, i + 1));
+    }
+    const rows = (await this.sql.all(
+      `SELECT cat_key, sort_key, origin, doc_id, cols, key_id FROM ${t.row} WHERE view_id = ? AND cat_key = ? ORDER BY sort_key`,
+      [this.viewId, parent.key],
+    )) as unknown as RawDoc[];
+    return rows.map((raw, i) => this.documentEntry(raw, parent, i + 1));
+  }
+
+  private async asParent(entry: SqlViewEntry): Promise<ParentNode> {
+    if (entry.isDocument()) return { key: "\u0000doc", entry, childrenAreCategories: false, childCount: 0 };
+    return {
+      key: entry.catKey,
+      entry,
+      childrenAreCategories: entry.getChildCategoryCount() > 0,
+      childCount: entry.getChildCount(),
+    };
+  }
+
+  // ===== Visibility, expansion, selection =====
+
+  private isVisibleRaw(entry: SqlViewEntry): boolean {
+    return !this.accessCheck || this.accessCheck.isVisible(entry);
+  }
+
+  private isVisible(entry: SqlViewEntry): boolean {
+    if (!this.isVisibleRaw(entry)) return false;
+    if (this.dontShowEmptyCategories && entry.isCategory() && entry.getDescendantDocumentCount() === 0) return false;
+    return true;
+  }
+
+  private matchesType(entry: SqlViewEntry): boolean {
+    return entry.isCategory() ? this.withCategories : this.withDocuments;
+  }
+
+  isExpanded(entry: ViewEntry): boolean {
+    if (this.expandLevel > 0 && entry.getLevel() <= this.expandLevel) return true;
+    return this.isExpandedByDocId(entry.origin, entry.docId);
+  }
+
+  isExpandedByDocId(origin: string, docId: string): boolean {
+    const key = scopedDocIdKey(createScopedDocId(origin, docId));
+    return this.expandAllByDefault ? !this.expandedOrCollapsedEntries.has(key) : this.expandedOrCollapsedEntries.has(key);
+  }
+
+  // ===== Stack helpers =====
+
+  private async ensureStack(): Promise<void> {
+    if (this.stack.length === 0) this.stack = [{ parent: await this.topNode(), current: null, atEnd: false }];
+    if (this.pendingParentSelections.length > 0) {
+      const pending = this.pendingParentSelections;
+      this.pendingParentSelections = [];
+      for (const [origin, docId] of pending) await this.selectParentCategoriesOf(origin, docId);
+    }
+  }
+
+  private currentRaw(): SqlViewEntry | null {
+    const level = this.stack[this.stack.length - 1];
+    return level ? level.current : null;
+  }
+
+  private currentFiltered(): SqlViewEntry | null {
+    const entry = this.currentRaw();
+    if (!entry || !this.isVisible(entry) || !this.matchesType(entry)) return null;
+    return entry;
+  }
+
+  /** Next sibling with `isVisibleRaw` (for gotoNext). */
+  private async nextSiblingRaw(): Promise<boolean> {
+    const level = this.stack[this.stack.length - 1];
+    if (!level || level.atEnd) return false;
+    let candidate = await this.step(level.parent, level.current, true);
+    while (candidate && !this.isVisibleRaw(candidate)) candidate = await this.step(level.parent, candidate, true);
+    if (!candidate) return false;
+    level.current = candidate;
+    return true;
+  }
+
+  private async siblingVisible(forward: boolean): Promise<boolean> {
+    const level = this.stack[this.stack.length - 1];
+    if (!level) return false;
+    if (forward && level.atEnd) return false;
+    if (!forward && !level.current) return false;
+    let candidate = await this.step(level.parent, level.current, forward);
+    while (candidate && !this.isVisible(candidate)) candidate = await this.step(level.parent, candidate, forward);
+    if (!candidate) return false;
+    level.current = candidate;
+    return true;
+  }
+
+  private async deepestExpandedDescendant(entry: SqlViewEntry): Promise<void> {
+    if (entry.getChildCount() > 0 && this.isExpanded(entry)) {
+      const parent = await this.asParent(entry);
+      let candidate = await this.step(parent, null, false);
+      while (candidate && !this.isVisible(candidate)) candidate = await this.step(parent, candidate, false);
+      if (candidate) {
+        this.stack.push({ parent, current: candidate, atEnd: false });
+        await this.deepestExpandedDescendant(candidate);
+      }
+    }
+  }
+
+  // ===== Navigation (the tree cursor's rules) =====
+
+  async getCurrentEntry(): Promise<ViewEntry | null> {
+    await this.ensureStack();
+    return this.currentFiltered();
+  }
+
+  async gotoFirst(): Promise<boolean> {
+    await this.ensureStack();
+    this.stack.length = 1;
+    const level = this.stack[0];
+    level.current = null;
+    level.atEnd = false;
+    let candidate = await this.step(level.parent, null, true);
+    while (candidate) {
+      level.current = candidate;
+      if (this.isVisibleRaw(candidate)) {
+        if (this.currentFiltered()) return true;
+        return this.gotoNext();
+      }
+      candidate = await this.step(level.parent, candidate, true);
+    }
+    return false;
+  }
+
+  async gotoLast(): Promise<boolean> {
+    await this.ensureStack();
+    this.stack.length = 1;
+    const level = this.stack[0];
+    level.atEnd = false;
+    let candidate = await this.step(level.parent, null, false);
+    while (candidate) {
+      level.current = candidate;
+      if (this.isVisible(candidate)) {
+        await this.deepestExpandedDescendant(candidate);
+        return true;
+      }
+      candidate = await this.step(level.parent, candidate, false);
+    }
+    return false;
+  }
+
+  async gotoNext(): Promise<boolean> {
+    await this.ensureStack();
+    // Iterative form of the tree cursor's recursion.
+    for (;;) {
+      const current = this.currentRaw();
+      if (!current) {
+        if (await this.siblingVisible(true)) {
+          if (this.currentFiltered()) return true;
+          continue;
+        }
+        return false;
+      }
+      if (this.isExpanded(current) && current.getChildCount() > 0) {
+        const parent = await this.asParent(current);
+        let child = await this.step(parent, null, true);
+        while (child && !this.isVisibleRaw(child)) child = await this.step(parent, child, true);
+        if (child) {
+          this.stack.push({ parent, current: child, atEnd: false });
+          if (this.currentFiltered()) return true;
+          continue;
+        }
+      }
+      if (await this.nextSiblingRaw()) {
+        if (this.currentFiltered()) return true;
+        continue;
+      }
+      let moved = false;
+      while (this.stack.length > 1) {
+        this.stack.pop();
+        if (await this.nextSiblingRaw()) {
+          moved = true;
+          break;
+        }
+      }
+      if (!moved) return false;
+      if (this.currentFiltered()) return true;
+    }
+  }
+
+  async gotoPrev(): Promise<boolean> {
+    await this.ensureStack();
+    if (!this.currentFiltered()) return false;
+    if (await this.siblingVisible(false)) {
+      const previous = this.currentFiltered();
+      if (previous) await this.deepestExpandedDescendant(previous as SqlViewEntry);
+      return true;
+    }
+    return this.gotoParent();
+  }
+
+  async gotoNextSibling(): Promise<boolean> {
+    await this.ensureStack();
+    return this.siblingVisible(true);
+  }
+
+  async gotoPrevSibling(): Promise<boolean> {
+    await this.ensureStack();
+    return this.siblingVisible(false);
+  }
+
+  async gotoParent(): Promise<boolean> {
+    await this.ensureStack();
+    if (this.stack.length > 1) {
+      this.stack.pop();
+      return true;
+    }
+    return false;
+  }
+
+  private async gotoChild(first: boolean): Promise<boolean> {
+    await this.ensureStack();
+    const current = this.currentFiltered();
+    if (!current) return false;
+    const parent = await this.asParent(current as SqlViewEntry);
+    if (parent.childCount === 0) return false;
+    let candidate = await this.step(parent, null, first);
+    while (candidate && !this.isVisible(candidate)) candidate = await this.step(parent, candidate, first);
+    if (!candidate) return false;
+    this.stack.push({ parent, current: candidate, atEnd: false });
+    return true;
+  }
+
+  async gotoFirstChild(): Promise<boolean> {
+    return this.gotoChild(true);
+  }
+
+  async gotoLastChild(): Promise<boolean> {
+    return this.gotoChild(false);
+  }
+
+  async gotoNextSelected(): Promise<boolean> {
+    while (await this.gotoNext()) {
+      const entry = this.currentFiltered();
+      if (entry && this.isSelected(entry.origin, entry.docId)) return true;
+    }
+    return false;
+  }
+
+  async gotoPrevSelected(): Promise<boolean> {
+    while (await this.gotoPrev()) {
+      const entry = this.currentFiltered();
+      if (entry && this.isSelected(entry.origin, entry.docId)) return true;
+    }
+    return false;
+  }
+
+  async gotoPos(posStr: string): Promise<boolean> {
+    return this.gotoPosArray(posStr.split(".").map((part) => parseInt(part, 10)));
+  }
+
+  async gotoPosArray(pos: number[]): Promise<boolean> {
+    this.stack = [{ parent: await this.topNode(), current: null, atEnd: false }];
+    let level = this.stack[0];
+    for (let i = 0; i < pos.length; i++) {
+      const child = await this.childAt(level.parent, pos[i]);
+      if (!child || !this.isVisible(child)) return false;
+      level.current = child;
+      if (i < pos.length - 1) {
+        const next: Level = { parent: await this.asParent(child), current: null, atEnd: false };
+        this.stack.push(next);
+        level = next;
+      }
+    }
+    return true;
+  }
+
+  async getPos(posStr: string): Promise<ViewEntry | null> {
+    return this.getPosArray(posStr.split(".").map((part) => parseInt(part, 10)));
+  }
+
+  async getPosArray(pos: number[]): Promise<ViewEntry | null> {
+    const saved = this.stack.map((level) => ({ ...level }));
+    const found = await this.gotoPosArray(pos);
+    const entry = found ? this.currentFiltered() : null;
+    this.stack = saved;
+    return entry;
+  }
+
+  async findCategoryEntry(category: string): Promise<ViewEntry | null> {
+    return this.findCategoryEntryByParts(category.split("\\"));
+  }
+
+  async findCategoryEntryByParts(categoryParts: unknown[]): Promise<ViewEntry | null> {
+    let parent = await this.topNode();
+    let found: SqlViewEntry | null = null;
+    for (const part of categoryParts) {
+      if (!parent.childrenAreCategories) return null;
+      // The tree compares String(part) with the category values (compareValues).
+      const text = String(part);
+      let match: SqlViewEntry | null = null;
+      for (const child of await this.allChildren(parent)) {
+        const value = child.getCategoryValue();
+        const both = [value, text].map((v) => viewCategoryComponent(v, false, this.index.layout.collation));
+        if (this.isVisible(child) && value !== null && value !== undefined && typeof value === "string" && both[0] === both[1]) {
+          match = child;
+          break;
+        }
+      }
+      if (!match) return null;
+      found = match;
+      parent = await this.asParent(match);
+    }
+    return found;
+  }
+
+  async readEntries(options: ReadEntriesOptions): Promise<ViewEntry[]> {
+    const out: ViewEntry[] = [];
+    if (options.count <= 0) return out;
+    const step = options.backwards
+      ? options.selectedOnly
+        ? () => this.gotoPrevSelected()
+        : () => this.gotoPrev()
+      : options.selectedOnly
+        ? () => this.gotoNextSelected()
+        : () => this.gotoNext();
+    const take = () => {
+      const entry = this.currentFiltered();
+      if (entry && (!options.selectedOnly || this.isSelected(entry.origin, entry.docId))) out.push(entry);
+    };
+    await this.ensureStack();
+    if (options.includeCurrent) take();
+    while (out.length < options.count && (await step())) take();
+    return out;
+  }
+
+  async *entriesForward(selectedOnly: SelectedOnly = SelectedOnly.NO): AsyncGenerator<ViewEntry> {
+    if (!(await this.gotoFirst())) return;
+    do {
+      const entry = this.currentFiltered();
+      if (entry && (selectedOnly === SelectedOnly.NO || this.isSelected(entry.origin, entry.docId))) yield entry;
+    } while (selectedOnly === SelectedOnly.YES ? await this.gotoNextSelected() : await this.gotoNext());
+  }
+
+  async *entriesBackward(selectedOnly: SelectedOnly = SelectedOnly.NO): AsyncGenerator<ViewEntry> {
+    if (!(await this.gotoLast())) return;
+    do {
+      const entry = this.currentFiltered();
+      if (entry && (selectedOnly === SelectedOnly.NO || this.isSelected(entry.origin, entry.docId))) yield entry;
+    } while (selectedOnly === SelectedOnly.YES ? await this.gotoPrevSelected() : await this.gotoPrev());
+  }
+
+  // ===== Children and documents in view order =====
+
+  private async parentFor(entry: ViewEntry | null): Promise<ParentNode> {
+    if (!entry) return this.topNode();
+    if (entry instanceof SqlViewEntry) return this.asParent(entry);
+    const found = await this.getPos(entry.getPositionStr());
+    if (!found) throw new Error(`View entry ${entry.getPositionStr()} is not in this view`);
+    return this.asParent(found as SqlViewEntry);
+  }
+
+  async childEntries(entry: ViewEntry | null, descending = false): Promise<ViewEntry[]> {
+    const children = (await this.allChildren(await this.parentFor(entry))).filter((child) => this.isVisible(child));
+    return descending ? children.reverse() : children;
+  }
+
+  async childDocuments(entry: ViewEntry | null, descending = false): Promise<ViewEntry[]> {
+    return (await this.childEntries(entry, descending)).filter((child) => child.isDocument());
+  }
+
+  async childCategories(entry: ViewEntry | null, descending = false): Promise<ViewEntry[]> {
+    return (await this.childEntries(entry, descending)).filter((child) => child.isCategory());
+  }
+
+  /** Rows of documents sorted by view position (category path, then sort key). */
+  async getSortedDocIdsScoped(scopedDocIds: Set<ScopedDocId>): Promise<ScopedDocId[]> {
+    const t = SQL_VIEW_TABLES;
+    const found: Array<{ catKey: string; sortKey: string; id: ScopedDocId }> = [];
+    for (const scoped of scopedDocIds) {
+      const rows = (await this.sql.all(
+        `SELECT cat_key, sort_key FROM ${t.row} WHERE view_id = ? AND origin = ? AND doc_id = ?`,
+        [this.viewId, scoped.origin, scoped.docId],
+      )) as unknown as Array<{ cat_key: string; sort_key: string }>;
+      for (const row of rows) found.push({ catKey: row.cat_key, sortKey: row.sort_key, id: scoped });
+    }
+    found.sort((a, b) =>
+      a.catKey < b.catKey ? -1 : a.catKey > b.catKey ? 1 : a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0,
+    );
+    const seen = new Set<string>();
+    const out: ScopedDocId[] = [];
+    for (const { id } of found) {
+      const key = scopedDocIdKey(id);
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({ origin: id.origin, docId: id.docId });
+      }
+    }
+    return out;
+  }
+
+  async getSortedDocIds(origin: string, docIds: Set<string>): Promise<string[]> {
+    const scoped = new Set([...docIds].map((docId) => ({ origin, docId })));
+    return (await this.getSortedDocIdsScoped(scoped)).map((id) => id.docId);
+  }
+
+  // ===== Selection =====
+
+  /**
+   * Selects an entry. With `selectParentCategories`, the categories above all
+   * rows of the document are selected too; they are looked up in SQLite
+   * before the next navigation call (selection is synchronous state).
+   */
+  select(origin: string, docId: string, selectParentCategories = false): this {
+    const key = scopedDocIdKey(createScopedDocId(origin, docId));
+    if (this.selectAll) this.selectedOrDeselectedEntries.delete(key);
+    else this.selectedOrDeselectedEntries.add(key);
+    if (selectParentCategories) this.pendingParentSelections.push([origin, docId]);
+    return this;
+  }
+
+  private async selectParentCategoriesOf(origin: string, docId: string): Promise<void> {
+    const rows = (await this.sql.all(
+      `SELECT DISTINCT cat_key FROM ${SQL_VIEW_TABLES.row} WHERE view_id = ? AND origin = ? AND doc_id = ?`,
+      [this.viewId, origin, docId],
+    )) as unknown as Array<{ cat_key: string }>;
+    for (const { cat_key } of rows) {
+      let key = cat_key;
+      while (key !== "") {
+        const category = (await this.sql.get(
+          `SELECT cat_id, parent_key FROM ${SQL_VIEW_TABLES.cat} WHERE view_id = ? AND cat_key = ?`,
+          [this.viewId, key],
+        )) as { cat_id: string; parent_key: string } | undefined;
+        if (!category) break;
+        this.select(ORIGIN_VIRTUALVIEW, category.cat_id);
+        key = category.parent_key;
+      }
+    }
+  }
+
+  deselect(origin: string, docId: string): this {
+    const key = scopedDocIdKey(createScopedDocId(origin, docId));
+    if (this.selectAll) this.selectedOrDeselectedEntries.add(key);
+    else this.selectedOrDeselectedEntries.delete(key);
+    return this;
+  }
+  selectAllEntries(): this {
+    this.selectedOrDeselectedEntries.clear();
+    this.selectAll = true;
+    return this;
+  }
+  deselectAllEntries(): this {
+    this.selectedOrDeselectedEntries.clear();
+    this.selectAll = false;
+    return this;
+  }
+  isSelected(origin: string, docId: string): boolean {
+    const key = scopedDocIdKey(createScopedDocId(origin, docId));
+    return this.selectAll ? !this.selectedOrDeselectedEntries.has(key) : this.selectedOrDeselectedEntries.has(key);
+  }
+  isSelectAllByDefault(): boolean {
+    return this.selectAll;
+  }
+  isDeselectAllByDefault(): boolean {
+    return !this.selectAll;
+  }
+  getSelectedOrDeselectedEntries(): Set<string> {
+    return new Set(this.selectedOrDeselectedEntries);
+  }
+  setSelectedOrDeselectedEntries(entries: Set<string>): this {
+    this.selectedOrDeselectedEntries = new Set(entries);
+    return this;
+  }
+
+  // ===== Expansion =====
+
+  expand(origin: string, docId: string): this {
+    const key = scopedDocIdKey(createScopedDocId(origin, docId));
+    if (!this.expandAllByDefault) this.expandedOrCollapsedEntries.add(key);
+    else this.expandedOrCollapsedEntries.delete(key);
+    return this;
+  }
+  collapse(origin: string, docId: string): this {
+    const key = scopedDocIdKey(createScopedDocId(origin, docId));
+    if (this.expandAllByDefault) this.expandedOrCollapsedEntries.add(key);
+    else this.expandedOrCollapsedEntries.delete(key);
+    return this;
+  }
+  collapseAll(): this {
+    this.expandedOrCollapsedEntries.clear();
+    this.expandAllByDefault = false;
+    return this;
+  }
+  expandAll(): this {
+    this.expandedOrCollapsedEntries.clear();
+    this.expandAllByDefault = true;
+    return this;
+  }
+  expandToLevel(level: number): this {
+    this.expandLevel = level;
+    return this;
+  }
+  isExpandAllByDefault(): boolean {
+    return this.expandAllByDefault;
+  }
+  isCollapseAllByDefault(): boolean {
+    return !this.expandAllByDefault;
+  }
+  getExpandLevel(): number {
+    return this.expandLevel;
+  }
+  getExpandedOrCollapsedEntries(): Set<string> {
+    return new Set(this.expandedOrCollapsedEntries);
+  }
+  setExpandedOrCollapsedEntries(entries: Set<string>): this {
+    this.expandedOrCollapsedEntries = new Set(entries);
+    return this;
+  }
+}
