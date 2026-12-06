@@ -808,6 +808,84 @@ export class DocumentSummaryStore implements ICacheable {
     return { ...current, entries, removedDocIds };
   }
 
+  /**
+   * {@link getChangesSince} for a summary whose rows may still be in the
+   * table (restored without reading them): the rows written after
+   * `position` come from the table, the entries written since the restore
+   * from memory. Nothing else is loaded.
+   */
+  async readChangesSince(position: SummaryStorePosition | null): Promise<SummaryStoreChanges | null> {
+    await this.ensureRestored();
+    const changes = this.getChangesSince(position);
+    if (!changes || !this.lazy || position!.seq >= this.updateSeq) return changes;
+    const table = this.getTable();
+    if (!table?.readEntriesBySeq) {
+      await this.ensureAllEntries();
+      return this.getChangesSince(position);
+    }
+    const prefix = this.getCachePrefix();
+    const fromTable: DocumentSummaryEntry[] = [];
+    // After every row of `position.seq` itself (document ids are below U+FFFF).
+    let after: { seq: number; docId: string } = { seq: position!.seq, docId: "\uffff" };
+    for (;;) {
+      const page = await table.readEntriesBySeq(prefix, after, TABLE_READ_PAGE);
+      if (!this.lazy) return this.getChangesSince(position);
+      for (const entry of page) {
+        // Entries written or removed since the restore are newer (and in `changes`).
+        if (!this.entries.has(entry.docId) && !this.lazyRemoved.has(entry.docId)) fromTable.push(entry);
+      }
+      if (page.length < TABLE_READ_PAGE) break;
+      const last = page[page.length - 1];
+      after = { seq: last.updateSeq!, docId: last.docId };
+    }
+    // Table rows are older than every entry written since the restore.
+    return { ...changes, entries: [...fromTable, ...changes.entries] };
+  }
+
+  /**
+   * Every entry in write order (ascending `updateSeq`), for a reader that
+   * looks at all of them once (a view's first run) without keeping them in
+   * memory: rows still in the table are read page by page. `null` when an
+   * entry has no sequence (written by an older version): such readers sort
+   * {@link getAllEntries} after {@link ensureAllEntries} instead.
+   */
+  async openEntriesInWriteOrder(): Promise<AsyncIterable<DocumentSummaryEntry> | null> {
+    await this.ensureRestored();
+    const table = this.lazy ? this.getTable() : null;
+    if (this.lazy && (!table?.readEntriesBySeq || !table.countWithoutSeq)) {
+      await this.ensureAllEntries();
+    }
+    const sortedInMemory = (): DocumentSummaryEntry[] | null => {
+      const entries = Array.from(this.entries.values());
+      for (const entry of entries) {
+        if (typeof entry.updateSeq !== "number") return null;
+      }
+      return entries.sort((a, b) => a.updateSeq! - b.updateSeq!);
+    };
+    if (!this.lazy) {
+      const entries = sortedInMemory();
+      return entries ? (async function* () { yield* entries; })() : null;
+    }
+    const prefix = this.getCachePrefix();
+    if ((await table!.countWithoutSeq!(prefix)) > 0 || !sortedInMemory()) return null;
+    const self = this;
+    return (async function* () {
+      let after: { seq: number; docId: string } | null = null;
+      for (;;) {
+        const page = await table!.readEntriesBySeq!(prefix, after, TABLE_READ_PAGE);
+        for (const entry of page) {
+          // Entries written or removed since the restore come below, in memory.
+          if (!self.entries.has(entry.docId) && !self.lazyRemoved.has(entry.docId)) yield entry;
+        }
+        if (page.length < TABLE_READ_PAGE) break;
+        const last = page[page.length - 1];
+        after = { seq: last.updateSeq!, docId: last.docId };
+      }
+      // Written since the restore: newer than every row read above.
+      yield* sortedInMemory() ?? [];
+    })();
+  }
+
   /** Drop stale log pairs once they make up more than half of the log. */
   private compactSeqLog(): void {
     if (this.seqLogSeqs.length <= 1024 || this.seqLogSeqs.length < this.entries.size * 2) {

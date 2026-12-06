@@ -134,7 +134,7 @@ INSERT INTO doc_state VALUES ('db', 'a', 1, 1, 0, 'default', NULL, 0);
       { component: "doc_state", version: 2, min_reader: 1 },
       { component: "fulltext", version: 1, min_reader: 1 },
       { component: "store", version: 1, min_reader: 1 },
-      { component: "summary", version: 1, min_reader: 1 },
+      { component: "summary", version: 2, min_reader: 1 },
     ]);
   });
 
