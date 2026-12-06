@@ -10,17 +10,45 @@ import {
   ORIGIN_VIRTUALVIEW,
   ScopedDocId,
   compareValues,
+  categoryPartMatchesNonString,
 } from "./types";
 
 /**
  * Traversal state for navigating within child entries of a parent
  */
-interface TraversalInfo {
-  parentEntry: VirtualViewEntryData;
-  withCategories: boolean;
-  withDocuments: boolean;
-  childEntries: VirtualViewEntryData[];
-  currentIndex: number;
+class TraversalInfo {
+  private index = -1;
+  /** The child at `currentIndex` when it was set (the children array changes in place). */
+  current: VirtualViewEntryData | null = null;
+  /**
+   * The current child left the view: no current entry; `currentIndex` is
+   * the index of the child after it (moving on continues from there).
+   */
+  removed = false;
+
+  constructor(
+    readonly parentEntry: VirtualViewEntryData,
+    readonly withCategories: boolean,
+    readonly withDocuments: boolean,
+    public childEntries: VirtualViewEntryData[],
+  ) {}
+
+  get currentIndex(): number {
+    return this.index;
+  }
+  set currentIndex(index: number) {
+    this.index = index;
+    this.current = this.childEntries[index] ?? null;
+    this.removed = false;
+  }
+
+  clone(): TraversalInfo {
+    const copy = new TraversalInfo(this.parentEntry, this.withCategories, this.withDocuments, this.childEntries);
+    copy.index = this.index;
+    copy.current = this.current;
+    copy.removed = this.removed;
+    return copy;
+  }
 }
 
 /**
@@ -41,6 +69,8 @@ export class VirtualViewTreeCursor {
 
   /** Stack of traversal states for navigation */
   private currentEntryStack: TraversalInfo[] = [];
+  /** The view's change generation the stack was read at (see syncWithView). */
+  private seenGeneration: number;
 
   /** Selection state - if selectAll is true, this is a deselection list */
   private selectedOrDeselectedEntries: Set<string> = new Set();
@@ -71,10 +101,12 @@ export class VirtualViewTreeCursor {
     }
 
     // Initialize traversal at top entry
+    this.seenGeneration = view.getChangeGeneration();
     this.initializeTraversal();
   }
 
   private initializeTraversal(): void {
+    this.seenGeneration = this.view.getChangeGeneration();
     this.currentEntryStack = [];
     if (this.topEntry) {
       this.currentEntryStack.push(this.createTraversalInfo(this.topEntry));
@@ -85,14 +117,55 @@ export class VirtualViewTreeCursor {
     // Always get all child entries for traversal purposes
     // Filtering happens when we return entries (getCurrentEntry)
     const childEntries = parentEntry.getChildEntries();
+    // Before the first entry
+    return new TraversalInfo(parentEntry, this.withCategories, this.withDocuments, childEntries);
+  }
 
-    return {
-      parentEntry,
-      withCategories: this.withCategories,
-      withDocuments: this.withDocuments,
-      childEntries,
-      currentIndex: -1, // Before first entry
-    };
+  /**
+   * After changes to the view: finds the entries of the path again (the
+   * children arrays change in place, so indexes move). An entry that left
+   * the view (or moved: its sort key changed) leaves a removed marker at its
+   * place, so moving on continues from there; levels below it are dropped.
+   */
+  private syncWithView(): void {
+    const generation = this.view.getChangeGeneration();
+    if (generation === this.seenGeneration) return;
+    this.seenGeneration = generation;
+    const old = this.currentEntryStack;
+    this.currentEntryStack = [];
+    let parent: VirtualViewEntryData | null = this.topEntry;
+    for (const level of old) {
+      if (!parent) break;
+      const info = this.createTraversalInfo(parent);
+      this.currentEntryStack.push(info);
+      parent = null;
+      if (level.removed) {
+        // Still removed: its place is where its sort key would go.
+        info.currentIndex = level.current ? info.parentEntry.findChildInsertIndex(level.current.getSortKey()) : level.currentIndex;
+        info.current = level.current;
+        info.removed = true;
+        break;
+      }
+      if (!level.current) {
+        // Before the first child, or after the last one
+        info.currentIndex = level.currentIndex < 0 ? -1 : info.childEntries.length;
+        break;
+      }
+      const found = info.parentEntry.findChildIndex(level.current.getSortKey());
+      if (found >= 0) {
+        info.currentIndex = found;
+        parent = info.childEntries[found];
+      } else {
+        info.currentIndex = info.parentEntry.findChildInsertIndex(level.current.getSortKey());
+        info.current = level.current;
+        info.removed = true;
+      }
+    }
+    if (this.currentEntryStack.length === 0) this.initializeTraversal();
+  }
+
+  private topInfo(): TraversalInfo | null {
+    return this.currentEntryStack[this.currentEntryStack.length - 1] ?? null;
   }
 
   getView(): VirtualView {
@@ -118,11 +191,12 @@ export class VirtualViewTreeCursor {
    * Get the current entry at the cursor position
    */
   getCurrentEntry(): VirtualViewEntryData | null {
+    this.syncWithView();
     if (this.currentEntryStack.length === 0) {
       return null;
     }
     const info = this.currentEntryStack[this.currentEntryStack.length - 1];
-    if (info.currentIndex < 0 || info.currentIndex >= info.childEntries.length) {
+    if (info.removed || info.currentIndex < 0 || info.currentIndex >= info.childEntries.length) {
       return null;
     }
     const entry = info.childEntries[info.currentIndex];
@@ -147,6 +221,7 @@ export class VirtualViewTreeCursor {
    * Move to the first entry
    */
   gotoFirst(): boolean {
+    this.syncWithView();
     // Reset to top level
     while (this.currentEntryStack.length > 1) {
       this.currentEntryStack.pop();
@@ -178,6 +253,7 @@ export class VirtualViewTreeCursor {
    * Move to the last entry (taking expansion into account)
    */
   gotoLast(): boolean {
+    this.syncWithView();
     // Reset to top level
     while (this.currentEntryStack.length > 1) {
       this.currentEntryStack.pop();
@@ -194,7 +270,8 @@ export class VirtualViewTreeCursor {
       if (this.isVisible(info.childEntries[i])) {
         // Navigate to deepest expanded descendant
         this.gotoDeepestExpandedDescendant(info.childEntries[i]);
-        return true;
+        // A hidden type (a document when only categories are shown): step back to a shown one.
+        return this.getCurrentEntry() !== null || this.gotoPrev();
       }
     }
     
@@ -205,6 +282,13 @@ export class VirtualViewTreeCursor {
    * Move to the next entry (respecting expand states)
    */
   gotoNext(): boolean {
+    this.syncWithView();
+    const removed = this.topInfo();
+    if (removed?.removed) {
+      // The current entry left the view: on from its place, not into anything.
+      removed.currentIndex = removed.currentIndex - 1;
+      return this.gotoNextAfterSubtree();
+    }
     const currEntry = this.getCurrentEntryRaw();
     if (!currEntry) {
       // No current entry - try to find one by moving through the tree
@@ -242,6 +326,11 @@ export class VirtualViewTreeCursor {
       }
     }
 
+    return this.gotoNextAfterSubtree();
+  }
+
+  /** The next entry after the current one and everything below it. */
+  private gotoNextAfterSubtree(): boolean {
     // Try next sibling
     if (this.gotoNextSiblingRaw()) {
       // Check if this entry matches our filter
@@ -277,7 +366,7 @@ export class VirtualViewTreeCursor {
       return null;
     }
     const info = this.currentEntryStack[this.currentEntryStack.length - 1];
-    if (info.currentIndex < 0 || info.currentIndex >= info.childEntries.length) {
+    if (info.removed || info.currentIndex < 0 || info.currentIndex >= info.childEntries.length) {
       return null;
     }
     return info.childEntries[info.currentIndex];
@@ -319,21 +408,38 @@ export class VirtualViewTreeCursor {
    * Move to the previous entry (respecting expand states)
    */
   gotoPrev(): boolean {
-    const currEntry = this.getCurrentEntry();
-    if (!currEntry) {
+    this.syncWithView();
+    const removed = this.topInfo()?.removed ?? false;
+    if (!removed && !this.getCurrentEntryRaw()) {
       return false;
     }
+    // Step back through the tree until an entry of a shown type (categories
+    // and/or documents); stay where we are if there is none.
+    const saved = this.currentEntryStack.map((info) => info.clone());
+    if (removed) {
+      // The current entry left the view: back from its place (the index of the entry after it).
+      const info = this.topInfo()!;
+      info.currentIndex = info.currentIndex;
+    }
+    while (this.gotoPrevInTree()) {
+      if (this.getCurrentEntry()) {
+        return true;
+      }
+    }
+    this.currentEntryStack = saved;
+    return false;
+  }
 
-    // Try previous sibling
+  /** One step back in tree order (expansion and visibility, not the type filter). */
+  private gotoPrevInTree(): boolean {
+    // Previous sibling, then its deepest expanded descendant
     if (this.gotoPrevSibling()) {
-      // Navigate to deepest expanded descendant of prev sibling
-      const prevEntry = this.getCurrentEntry();
+      const prevEntry = this.getCurrentEntryRaw();
       if (prevEntry) {
         this.gotoDeepestExpandedDescendant(prevEntry);
       }
       return true;
     }
-
     // Go up to parent
     return this.gotoParent();
   }
@@ -342,14 +448,15 @@ export class VirtualViewTreeCursor {
    * Move to the next sibling
    */
   gotoNextSibling(): boolean {
+    this.syncWithView();
     if (this.currentEntryStack.length === 0) {
       return false;
     }
     
     const info = this.currentEntryStack[this.currentEntryStack.length - 1];
     
-    // Find next visible entry
-    for (let i = info.currentIndex + 1; i < info.childEntries.length; i++) {
+    // Find next visible entry (after a removed entry: from its place on)
+    for (let i = info.removed ? info.currentIndex : info.currentIndex + 1; i < info.childEntries.length; i++) {
       if (this.isVisible(info.childEntries[i])) {
         info.currentIndex = i;
         return true;
@@ -363,6 +470,7 @@ export class VirtualViewTreeCursor {
    * Move to the previous sibling
    */
   gotoPrevSibling(): boolean {
+    this.syncWithView();
     if (this.currentEntryStack.length === 0) {
       return false;
     }
@@ -384,6 +492,7 @@ export class VirtualViewTreeCursor {
    * Move to the parent entry
    */
   gotoParent(): boolean {
+    this.syncWithView();
     if (this.currentEntryStack.length > 1) {
       this.currentEntryStack.pop();
       return true;
@@ -526,10 +635,7 @@ export class VirtualViewTreeCursor {
    */
   getPosArray(pos: number[]): VirtualViewEntryData | null {
     // Save current state
-    const savedStack = this.currentEntryStack.map(info => ({
-      ...info,
-      childEntries: info.childEntries,
-    }));
+    const savedStack = this.currentEntryStack.map((info) => info.clone());
 
     // Navigate to position
     const found = this.gotoPosArray(pos);
@@ -563,6 +669,9 @@ export class VirtualViewTreeCursor {
    * @returns The category entry or null if not found
    */
   findCategoryEntryByParts(categoryParts: unknown[]): VirtualViewEntryData | null {
+    if (categoryParts.length === 0) {
+      return null;
+    }
     let currentEntry: VirtualViewEntryData | null = this.topEntry;
 
     for (const part of categoryParts) {
@@ -570,9 +679,12 @@ export class VirtualViewTreeCursor {
         return null;
       }
 
-      // Find matching subcategory
-      const matchingCategory: VirtualViewEntryData | undefined = this.childCategoriesByKey(currentEntry, String(part), true, false)
-        .find(() => true); // Get first match
+      // Find matching subcategory: strings by the view's comparison, other values by value
+      const matchingCategory: VirtualViewEntryData | undefined = currentEntry.getChildCategories().find((category) => {
+        if (!this.isVisible(category)) return false;
+        const value = category.getCategoryValue();
+        return typeof value === "string" ? part !== null && part !== undefined && compareValues(value, String(part), false) === 0 : categoryPartMatchesNonString(value, part);
+      });
 
       if (!matchingCategory) {
         return null;
@@ -861,7 +973,7 @@ export class VirtualViewTreeCursor {
 
   private getEntryAtPos(posStr: string): VirtualViewEntryData | null {
     // Save current position
-    const savedStack = [...this.currentEntryStack];
+    const savedStack = this.currentEntryStack.map((info) => info.clone());
     
     const found = this.gotoPos(posStr);
     const entry = found ? this.getCurrentEntry() : null;

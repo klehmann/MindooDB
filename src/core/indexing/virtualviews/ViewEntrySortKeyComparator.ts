@@ -1,4 +1,5 @@
-import { ViewEntrySortKey } from "./ViewEntrySortKey";
+import { DESCENDING_CATEGORY_KEY, ViewEntrySortKey } from "./ViewEntrySortKey";
+import { viewCategoryComponent } from "./viewSortKeys";
 import {
   CategorizationStyle,
   LOW_SORTVAL,
@@ -78,6 +79,18 @@ export class ViewEntrySortKeyComparator {
     const catVal1 = values1.length > 0 ? values1[0] : null;
     const catVal2 = values2.length > 0 ? values2[0] : null;
 
+    // Each category sorts in the direction of its own column. Siblings of
+    // both directions (sub-categories of a backslash value next to the
+    // next column's categories) order as their keys in SQLite do.
+    const descending1 = o1.docId === DESCENDING_CATEGORY_KEY;
+    const descending2 = o2.docId === DESCENDING_CATEGORY_KEY;
+    if (descending1 !== descending2) {
+      const key1 = viewCategoryComponent(catVal1, descending1, "root") ?? "";
+      const key2 = viewCategoryComponent(catVal2, descending2, "root") ?? "";
+      return key1 < key2 ? -1 : key1 > key2 ? 1 : 0;
+    }
+    const categoryOrderDescending = descending1;
+
     // Handle special sentinel values
     if (catVal1 === LOW_SORTVAL) {
       return catVal2 === LOW_SORTVAL ? 0 : -1;
@@ -97,14 +110,14 @@ export class ViewEntrySortKeyComparator {
       if (catVal2 === null || catVal2 === undefined) {
         return this.compareOriginAndDocId(o1, o2);
       }
-      return this.categoryOrderDescending ? -1 : 1;
+      return categoryOrderDescending ? -1 : 1;
     }
     if (catVal2 === null || catVal2 === undefined) {
-      return this.categoryOrderDescending ? 1 : -1;
+      return categoryOrderDescending ? 1 : -1;
     }
 
     // Compare category values
-    const result = compareValues(catVal1, catVal2, this.categoryOrderDescending);
+    const result = compareValues(catVal1, catVal2, categoryOrderDescending);
     if (result !== 0) {
       return result;
     }

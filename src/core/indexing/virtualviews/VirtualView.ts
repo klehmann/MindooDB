@@ -1,7 +1,7 @@
 import { VirtualViewColumn } from "./VirtualViewColumn";
 import { VirtualViewEntryData } from "./VirtualViewEntryData";
 import { VirtualViewDataChange } from "./VirtualViewDataChange";
-import { ViewEntrySortKey } from "./ViewEntrySortKey";
+import { DESCENDING_CATEGORY_KEY, ViewEntrySortKey } from "./ViewEntrySortKey";
 import { ViewEntrySortKeyComparator } from "./ViewEntrySortKeyComparator";
 import type { IVirtualViewDataProvider, VirtualViewUpdateOptions } from "./IVirtualViewDataProvider";
 import {
@@ -188,6 +188,8 @@ export class VirtualView {
   
   /** Last index update timestamp */
   private lastIndexUpdateTime: number | null = null;
+  /** Moves on every change to the tree; cursors re-find their path when it moved. */
+  private changeGeneration = 0;
 
   // Local cache support
   private cacheManager: CacheManager | null = null;
@@ -583,6 +585,11 @@ export class VirtualView {
   /**
    * Get the root entry of the view
    */
+  /** Moves on every change to the tree (navigators find their place again when it moved). */
+  getChangeGeneration(): number {
+    return this.changeGeneration;
+  }
+
   getRoot(): VirtualViewEntryData {
     if (!this.rootEntry) {
       // Create root comparator
@@ -675,13 +682,13 @@ export class VirtualView {
           if (parentEntry && parentEntry.removeChildEntry(entry.getSortKey())) {
             indexChanged = true;
             
+            // Update descendant counts first: averages divide by them.
+            this.removeDocFromCountsOfParents(entry);
+
             // Update totals
             if (this.viewHasTotalColumns) {
               this.removeDocFromTotalsOfParents(entry);
             }
-            
-            // Update descendant counts
-            this.removeDocFromCountsOfParents(entry);
             
             // Mark for sibling index recalculation
             this.markEntryForSiblingIndexFlush(parentEntry);
@@ -736,6 +743,7 @@ export class VirtualView {
     this.processPendingSiblingIndexUpdates();
 
     if (indexChanged) {
+      this.changeGeneration++;
       this.lastIndexUpdateTime = Date.now();
       this.markViewDirty();
     }
@@ -998,7 +1006,7 @@ export class VirtualView {
             true,
             [subCatValue],
             ORIGIN_VIRTUALVIEW,
-            ""
+            currCategoryColumn.sorting === ColumnSorting.DESCENDING ? DESCENDING_CATEGORY_KEY : ""
           );
 
           let existingCategory = currentParent.getChildEntry(categorySortKey);
@@ -1057,7 +1065,7 @@ export class VirtualView {
           true,
           [categoryValue],
           ORIGIN_VIRTUALVIEW,
-          ""
+          currCategoryColumn.sorting === ColumnSorting.DESCENDING ? DESCENDING_CATEGORY_KEY : ""
         );
 
         let existingCategory = targetParent.getChildEntry(categorySortKey);
@@ -1429,7 +1437,7 @@ export class VirtualView {
   }
 
   /**
-   * Serialize the entire tree structure for caching (version 2).
+   * Serialize the entire tree structure for caching (version 3).
    * Each node stores its sort key, column values, counts, totals,
    * and children — so restoration is O(n) without re-sorting.
    */
@@ -1438,7 +1446,7 @@ export class VirtualView {
     const providerStates = this.exportProviderStates();
 
     const snapshot = {
-      version: 2,
+      version: 3,
       journalWriter: this.journalWriterId,
       journalBase,
       categoryIdCounter: this.categoryIdCounter,
@@ -1515,7 +1523,8 @@ export class VirtualView {
 
       const snapshot = JSON.parse(new TextDecoder().decode(bytes));
 
-      if (snapshot.version === 2) {
+      // Version 3: category sort keys carry their column's direction.
+      if (snapshot.version === 3) {
         if (!this.restoreFromTreeSnapshot(snapshot)) {
           return false;
         }
@@ -1633,6 +1642,7 @@ export class VirtualView {
     this.filingJoin?.importState(snapshot.filing as FilingJoinState | undefined);
 
     this.rootEntry = this.deserializeNode(treeData, null, docOrderDesc);
+    this.changeGeneration++;
     this.indexBuilt = true;
     return true;
   }

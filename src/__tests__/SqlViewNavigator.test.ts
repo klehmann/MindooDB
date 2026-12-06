@@ -13,7 +13,9 @@ import { RpcSqliteExecutor, SqlRpcServer, type SqlRpcClientTransport, type SqlRp
 import { VirtualViewFactory } from "../core/indexing/virtualviews/VirtualViewFactory";
 import { SqlViewMergedNavigator } from "../core/indexing/virtualviews/sql/SqlViewMergedNavigator";
 import type { ViewEntry } from "../core/indexing/virtualviews/ViewEntry";
+import { VirtualView } from "../core/indexing/virtualviews";
 import {
+  additionsByOrigin,
   buildConformanceView,
   CONFORMANCE_ORIGIN,
   conformanceColumns,
@@ -24,11 +26,12 @@ import {
 
 describe("SqlViewNavigator conformance", () => {
   let n = 0;
-  describeAsyncNavigatorConformance(async (docs, options) => {
+  describeAsyncNavigatorConformance(async (docs) => {
     const sql = createNodeSqliteExecutor(new DatabaseSync(":memory:"));
     const index = new SqlViewIndex(sql, `view${++n}`, viewRowLayout(conformanceColumns(), "root"));
-    await index.applyChanges({ origin: CONFORMANCE_ORIGIN, removals: [], additions: docs });
-    return new SqlViewNavigator(index, sql, options);
+    for (const change of additionsByOrigin(docs)) await index.applyChanges(change);
+    const view = await new VirtualView(conformanceColumns()).useSqlIndex(index);
+    return { view, apply: async (change) => void (await index.applyChanges(change)) };
   });
 });
 
