@@ -288,6 +288,33 @@ export class VirtualViewEntryData implements ViewEntry {
     return children.sortedChildrenCache;
   }
 
+  /** Index of the child with this sort key in {@link getChildEntries}, -1 if there is none. */
+  findChildIndex(sortKey: ViewEntrySortKey): number {
+    const sorted = this.getChildEntries();
+    const at = this.findChildInsertIndex(sortKey, true);
+    return at < sorted.length && this.childrenComparator.compare(sorted[at].sortKey, sortKey) === 0 ? at : -1;
+  }
+
+  /**
+   * Where a child with this sort key goes in {@link getChildEntries}: the
+   * index of the first child after it (`atOrAfter`: at or after it).
+   */
+  findChildInsertIndex(sortKey: ViewEntrySortKey, atOrAfter = false): number {
+    const sorted = this.getChildEntries();
+    let lo = 0;
+    let hi = sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const cmp = this.childrenComparator.compare(sorted[mid].sortKey, sortKey);
+      if (cmp < 0 || (cmp === 0 && !atOrAfter)) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
   /**
    * Get child entry by sort key
    */

@@ -3,6 +3,15 @@
  * VirtualView tree structure. It sorts category elements at the top followed by documents and
  * contains the values of the columns that are used for sorting, followed by the origin and doc id.
  */
+/**
+ * The document id of a category's sort key when its column sorts
+ * descending (else ""): siblings from columns of both directions (the
+ * sub-categories of a backslash value next to the categories of the next
+ * column) each keep their own direction, in the order of the SQLite view
+ * keys (see ViewEntrySortKeyComparator).
+ */
+export const DESCENDING_CATEGORY_KEY = "\u0001desc";
+
 export class ViewEntrySortKey {
   /** Whether this key represents a category entry */
   readonly isCategory: boolean;

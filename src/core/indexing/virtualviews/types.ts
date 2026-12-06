@@ -177,6 +177,22 @@ export const baseSensitivityCollator = new Intl.Collator(undefined, { sensitivit
 const defaultCollator = new Intl.Collator();
 
 /**
+ * Whether a part of a category path (findCategoryEntryByParts, or a piece of
+ * "A\\B" in findCategoryEntry) names a category whose value is not a
+ * string: numbers match numbers and their text ("2022"), dates match dates
+ * and their ISO text, `null` matches the category of empty values. Strings
+ * are compared by each view's collation.
+ */
+export function categoryPartMatchesNonString(value: unknown, part: unknown): boolean {
+  if (part === null || part === undefined) return value === null || value === undefined;
+  if (value === null || value === undefined) return false;
+  if (value instanceof Date) {
+    return part instanceof Date ? part.getTime() === value.getTime() : String(part) === value.toISOString();
+  }
+  return typeof part === typeof value ? part === value : String(part) === String(value);
+}
+
+/**
  * Compare two values for sorting, handling different types
  */
 export function compareValues(a: unknown, b: unknown, descending: boolean): number {

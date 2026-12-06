@@ -80,12 +80,23 @@ interface CategoryDelta {
 
 export class SqlViewIndex {
   private initialized = false;
+  /** Counts the changes made through this index (navigators re-read what they hold when it moves). */
+  private generation = 0;
 
   constructor(
     private readonly sql: SqliteExecutor,
     readonly viewId: string,
     readonly layout: ViewRowLayout,
   ) {}
+
+  /**
+   * Moves on every change made through this index: navigators over it
+   * compare it with the one they read their path at, and re-read the path.
+   * (Changes made through another index object or connection are not seen.)
+   */
+  getGeneration(): number {
+    return this.generation;
+  }
 
   /** The executor the index writes with (the navigator reads with it). */
   getExecutor(): SqliteExecutor {
@@ -132,6 +143,7 @@ export class SqlViewIndex {
     for (const table of Object.values(SQL_VIEW_TABLES)) {
       await this.sql.run(`DELETE FROM ${table} WHERE view_id = ?`, [this.viewId]);
     }
+    this.generation++;
     await this.ensureRoot();
   }
 
@@ -141,6 +153,7 @@ export class SqlViewIndex {
     for (const table of Object.values(SQL_VIEW_TABLES)) {
       await this.sql.run(`DELETE FROM ${table} WHERE view_id = ?`, [this.viewId]);
     }
+    this.generation++;
     this.initialized = false;
   }
 
@@ -280,6 +293,7 @@ export class SqlViewIndex {
       await this.sql.exec("ROLLBACK").catch(() => {});
       throw error;
     }
+    this.generation++;
     return { added, removed };
   }
 
