@@ -136,7 +136,7 @@ async function prepareTextIndex(
  * used to come back as an empty result set with `coverage: "full"`, which
  * reads exactly like a correct query over data that isn't there.
  */
-function parseQuery(query: MindooQuery): ParsedMindooQuery {
+export function parseQuery(query: MindooQuery): ParsedMindooQuery {
   return {
     ...query,
     filter: parseFilter(query.filter, "Query filter"),
@@ -417,38 +417,15 @@ async function selectWithSql(
 }
 
 /**
- * Execute an ad-hoc query against the document summary buffer.
- *
- * Ensures the summary is up to date (passing through progress/cancellation
- * options), verifies that every referenced field is covered by the summary
- * configuration, then filters/sorts/pages the in-memory summary entries.
- * Documents are never materialized on this path.
- *
- * A `text` clause additionally restricts matches through the full-text
- * index (which is brought up to date first) and provides the relevance
- * score for `{ special: "textScore" }` sorting — the default ordering
- * when a `text` clause is present without an explicit `sortBy`.
+ * The checks a query on a summary passes before it runs (expressions,
+ * include shapes, field coverage, id-prefix scope). Returns the query's
+ * normalized id prefixes.
  */
-export async function executeQuery(
-  db: MindooDB,
+export async function checkSummaryQuery(
   summary: DocumentSummaryStore,
-  input: MindooQuery,
-  options?: MindooQueryOptions
-): Promise<MindooQueryResult> {
-  const query = parseQuery(input);
-  const expressions = collectQueryExpressions(query);
-
-  if (options?.allowFullScan) {
-    if (query.include) {
-      throw new MindooQueryError(
-        `Queries cannot combine allowFullScan with include lookups: includes are answered from the ` +
-        `summary buffer of every involved database, which is exactly what allowFullScan bypasses.`
-      );
-    }
-    validateQueryExpressions(expressions, true);
-    return executeFullScanQuery(db, query, expressions, options);
-  }
-
+  query: ParsedMindooQuery,
+  expressions: MindooDBAppExpression[] = collectQueryExpressions(query)
+): Promise<string[] | undefined> {
   validateQueryExpressions(expressions, false);
   if (query.include) {
     validateQueryIncludes(query.include);
@@ -489,6 +466,44 @@ export async function executeQuery(
       `(or re-run with allowFullScan: true).`
     );
   }
+
+  return idPrefixes;
+}
+
+/**
+ * Execute an ad-hoc query against the document summary buffer.
+ *
+ * Ensures the summary is up to date (passing through progress/cancellation
+ * options), verifies that every referenced field is covered by the summary
+ * configuration, then filters/sorts/pages the in-memory summary entries.
+ * Documents are never materialized on this path.
+ *
+ * A `text` clause additionally restricts matches through the full-text
+ * index (which is brought up to date first) and provides the relevance
+ * score for `{ special: "textScore" }` sorting — the default ordering
+ * when a `text` clause is present without an explicit `sortBy`.
+ */
+export async function executeQuery(
+  db: MindooDB,
+  summary: DocumentSummaryStore,
+  input: MindooQuery,
+  options?: MindooQueryOptions
+): Promise<MindooQueryResult> {
+  const query = parseQuery(input);
+  const expressions = collectQueryExpressions(query);
+
+  if (options?.allowFullScan) {
+    if (query.include) {
+      throw new MindooQueryError(
+        `Queries cannot combine allowFullScan with include lookups: includes are answered from the ` +
+        `summary buffer of every involved database, which is exactly what allowFullScan bypasses.`
+      );
+    }
+    validateQueryExpressions(expressions, true);
+    return executeFullScanQuery(db, query, expressions, options);
+  }
+
+  const idPrefixes = await checkSummaryQuery(summary, query, expressions);
 
   const textIndex = await prepareTextIndex(db, query, options);
   if (options?.signal?.aborted) {

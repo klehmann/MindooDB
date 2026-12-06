@@ -429,6 +429,8 @@ export function compileAfter(
   keys: SqlSortKey[],
   position: { sortValues: unknown[]; docId: string },
   collation: CollationName,
+  /** Further tie-breakers after the document id (ascending), e.g. the source of a query across databases. */
+  tail: Array<{ column: string; value: SqliteValue }> = [],
 ): CompiledSqlCondition | null {
   const anchors: SqliteValue[] = [];
   for (let i = 0; i < keys.length; i++) {
@@ -450,6 +452,7 @@ export function compileAfter(
   }));
   terms.push({ column: "doc_key", descending: false, value: collationKey(position.docId, collation, 3) });
   terms.push({ column: "doc_id", descending: false, value: position.docId });
+  for (const term of tail) terms.push({ column: term.column, descending: false, value: term.value });
 
   const alternatives: string[] = [];
   const params: SqliteValue[] = [];

@@ -85,6 +85,12 @@ export interface SummaryTableSelect {
    * `fts_score`.
    */
   text?: { sql: string; params: SqliteValue[] };
+  /**
+   * Rows of several summaries of this table instead of the one the call
+   * names (queries across databases). `where` and `orderBy` may use the
+   * `summary_key` column; selectRows reports each row's summary.
+   */
+  summaryKeys?: readonly string[];
 }
 
 export interface SummaryTable {
@@ -105,7 +111,7 @@ export interface SummaryTable {
   /** Document ids of the rows matching `select`, in its order. */
   selectDocIds(summaryKey: string, select: SummaryTableSelect): Promise<string[]>;
   /** As selectDocIds, with each row's full-text score when `select.text` is given. */
-  selectRows?(summaryKey: string, select: SummaryTableSelect): Promise<Array<{ docId: string; score?: number }>>;
+  selectRows?(summaryKey: string, select: SummaryTableSelect): Promise<Array<{ docId: string; score?: number; summaryKey?: string }>>;
   /** Whether queries of this table see these tables (the same database), e.g. a full-text index's. */
   canJoin?(tables: readonly string[]): Promise<boolean>;
   /** Number of rows matching `select.where`. */
@@ -440,13 +446,16 @@ END;
     return (await this.selectRows(summaryKey, select)).map((row) => row.docId);
   }
 
-  async selectRows(summaryKey: string, select: SummaryTableSelect): Promise<Array<{ docId: string; score?: number }>> {
+  async selectRows(summaryKey: string, select: SummaryTableSelect): Promise<Array<{ docId: string; score?: number; summaryKey?: string }>> {
     await this.init();
     const { sql, params } = this.selectSql(summaryKey, select);
     const rows = await this.enqueue(() => this.executor.all(sql, params));
-    return select.text
-      ? rows.map((row) => ({ docId: String(row.doc_id), score: Number(row.fts_score) }))
-      : rows.map((row) => ({ docId: String(row.doc_id) }));
+    return rows.map((row) => {
+      const out: { docId: string; score?: number; summaryKey?: string } = { docId: String(row.doc_id) };
+      if (select.text) out.score = Number(row.fts_score);
+      if (select.summaryKeys) out.summaryKey = String(row.summary_key);
+      return out;
+    });
   }
 
   private readonly visibleTables = new Map<string, boolean>();
@@ -470,6 +479,13 @@ END;
 
   /** `FROM` and the condition of the rows of `summaryKey` (joined with the text matches, if any). */
   private fromSql(summaryKey: string, select: SummaryTableSelect): { sql: string; params: SqliteValue[] } {
+    if (select.summaryKeys) {
+      if (select.text) throw new Error("A select over several summaries cannot join full-text matches.");
+      return {
+        sql: `FROM ${this.rowTable} WHERE summary_key IN (${select.summaryKeys.map(() => "?").join(", ")})`,
+        params: [...select.summaryKeys],
+      };
+    }
     if (!select.text) {
       return { sql: `FROM ${this.rowTable} WHERE summary_key = ?`, params: [summaryKey] };
     }
@@ -482,7 +498,7 @@ END;
 
   private selectSql(summaryKey: string, select: SummaryTableSelect): { sql: string; params: SqliteValue[] } {
     const from = this.fromSql(summaryKey, select);
-    let sql = `SELECT doc_id${select.text ? ", fts_score" : ""} ${from.sql}`;
+    let sql = `SELECT doc_id${select.text ? ", fts_score" : ""}${select.summaryKeys ? ", summary_key" : ""} ${from.sql}`;
     const params: SqliteValue[] = [...from.params];
     if (select.where) {
       sql += ` AND (${select.where})`;
@@ -498,7 +514,7 @@ END;
 
   async count(summaryKey: string, select: SummaryTableSelect): Promise<number> {
     await this.init();
-    if (!select.where && !select.text) {
+    if (!select.where && !select.text && !select.summaryKeys) {
       // Kept by triggers: no index scan for "all rows".
       const counted = await this.enqueue(() =>
         this.executor.get(`SELECT n FROM ${this.prefix}summary_count WHERE summary_key = ?`, [summaryKey]),

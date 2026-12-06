@@ -682,6 +682,8 @@ export {
   EphemeralSummaryView,
   createEphemeralSummaryView,
   queryViewAcross,
+  queryAcross,
+  type MindooQueryAcrossSource,
   type EphemeralViewSource,
   type MindooQuerySubscription,
   type MindooQueryViewDefinition,

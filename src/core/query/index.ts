@@ -32,3 +32,4 @@ export {
   executeQueryLive,
   type MindooQuerySubscription,
 } from "./queryLive";
+export { queryAcross, type MindooQueryAcrossSource } from "./queryAcross";
