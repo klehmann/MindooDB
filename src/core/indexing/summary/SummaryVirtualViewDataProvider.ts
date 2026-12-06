@@ -268,8 +268,17 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
           }
         : options,
     );
-    // Views look at every entry (at least on their first run).
-    await this.summary.ensureAllEntries?.();
+    // Views look at every entry (at least on their first run). While the
+    // summary rows are still in its table, they are read from there (in
+    // write order, page by page) instead of loading every row into memory;
+    // runs driven by a folder look entries up by id in memory.
+    const fromTable =
+      !this.drivingFolderJoin() &&
+      typeof this.summary.canReadFromTable === "function" &&
+      (await this.summary.canReadFromTable());
+    if (!fromTable) {
+      await this.summary.ensureAllEntries?.();
+    }
     if (stopped || options?.signal?.aborted) {
       return;
     }
@@ -345,7 +354,11 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     // position (first run, summary rebuilt, too far behind) or when
     // everything must be re-checked, the run evaluates every entry.
     const position = this.summary.getPosition();
-    const storeDelta = filingAll ? null : this.summary.getChangesSince(this.appliedPosition);
+    const storeDelta = filingAll
+      ? null
+      : fromTable
+        ? await this.summary.getChangesSinceAsync(this.appliedPosition)
+        : this.summary.getChangesSince(this.appliedPosition);
     const delta = storeDelta
       ? { entries: storeDelta.entries, changed: new Set(storeDelta.entries.map((entry) => entry.docId)) }
       : null;
@@ -363,11 +376,13 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     // purges), sent with the first batch. Documents that merely stopped
     // matching the filter are re-evaluated below (their entry changed, or
     // they were forced).
-    const removalCandidates: Iterable<string> = storeDelta
+    const removalCandidates: string[] = storeDelta
       ? [...storeDelta.removedDocIds, ...forced]
       : Array.from(this.knownDocIds);
+    const present = fromTable ? await this.summary.getEntries(removalCandidates) : null;
     for (const docId of removalCandidates) {
-      if ((!this.trackKnownDocIds || this.knownDocIds.has(docId)) && !this.summary.getEntry(docId)) {
+      const exists = present ? present.has(docId) : this.summary.getEntry(docId) !== undefined;
+      if ((!this.trackKnownDocIds || this.knownDocIds.has(docId)) && !exists) {
         change.removeEntry(docId);
         this.knownDocIds.delete(docId);
       }
@@ -378,17 +393,47 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     // so an interrupted run (or a restart) continues with the entries
     // written after it, as an incremental run. Runs driven by a folder or
     // with forced documents stay one batch.
-    const ordered = forced.size === 0 && !this.drivingFolderJoin() ? this.entriesInWriteOrder(delta) : null;
-    const candidates: Iterable<DocumentSummaryEntry> = ordered ?? this.candidateEntries(forced, delta);
+    let ordered: boolean;
+    let candidates: Iterable<DocumentSummaryEntry> | AsyncIterable<DocumentSummaryEntry>;
+    let total: number;
+    if (fromTable) {
+      if (delta) {
+        // The changed entries in write order, then the forced ones.
+        const forcedOnly = [...forced].filter((docId) => !delta.changed.has(docId));
+        const forcedEntries = forcedOnly.length > 0 ? [...(await this.summary.getEntries(forcedOnly)).values()] : [];
+        ordered = forcedEntries.length === 0;
+        candidates = [...delta.entries, ...forcedEntries];
+        total = delta.entries.length + forcedEntries.length;
+      } else {
+        // Every row, in write order. A view that does not track its
+        // documents is rebuilt (resetOrigin): rows its filter cannot
+        // match are not read at all.
+        ordered = true;
+        candidates = this.summary.streamEntriesInWriteOrder(
+          this.trackKnownDocIds ? null : this.summary.tableCondition(this.filter, this.idPrefixes),
+        );
+        total = this.summary.getSize();
+      }
+    } else {
+      const inOrder = forced.size === 0 && !this.drivingFolderJoin() ? this.entriesInWriteOrder(delta) : null;
+      ordered = inOrder !== null;
+      candidates = inOrder ?? this.candidateEntries(forced, delta);
+      total = inOrder ? inOrder.length : 0;
+    }
     const batchSize = ordered ? Math.max(1, options?.applyBatchSize ?? DEFAULT_ROW_BATCH) : Infinity;
-    const total = ordered ? ordered.length : 0;
     let processed = 0;
     let inBatch = 0;
 
-    for (const entry of candidates) {
+    // Arrays and generators in memory step synchronously (no microtask per entry).
+    const asyncCandidates = Symbol.asyncIterator in candidates ? (candidates as AsyncIterable<DocumentSummaryEntry>)[Symbol.asyncIterator]() : null;
+    const syncCandidates = asyncCandidates ? null : (candidates as Iterable<DocumentSummaryEntry>)[Symbol.iterator]();
+    for (;;) {
+      const next = asyncCandidates ? await asyncCandidates.next() : syncCandidates!.next();
+      if (next.done) break;
+      const entry = next.value;
       this.evaluateEntry(entry, change, columns, textScores, textScoresRaw);
       processed++;
-      if (++inBatch < batchSize || processed === total) continue;
+      if (++inBatch < batchSize || processed === total || typeof entry.updateSeq !== "number") continue;
       // Batch boundary: apply, checkpoint, report, maybe stop.
       inBatch = 0;
       this.appliedPosition = { generation: position.generation, seq: entry.updateSeq! };
