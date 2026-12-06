@@ -119,3 +119,18 @@ export function mergeCoverage(
   }
   return "full";
 }
+
+/**
+ * Summaries with fewer entries are scanned in JavaScript: below this size a
+ * scan is faster than the SQL round trips.
+ */
+let summarySqlMinEntries = 2000;
+
+/** @internal For tests and benchmarks: summaries from this size on are queried in SQL. */
+export function setSummarySqlMinEntries(entries: number): void {
+  summarySqlMinEntries = entries;
+}
+
+export function getSummarySqlMinEntries(): number {
+  return summarySqlMinEntries;
+}

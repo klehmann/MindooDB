@@ -11,6 +11,8 @@ import {
 } from "../../expressions/evaluateExpression";
 import { MindooQueryError, type MindooQueryTextClause } from "../../query/types";
 import type { DocumentFullTextIndex } from "../fulltext/DocumentFullTextIndex";
+import type { FulltextSqlSource } from "../../cache/FulltextTable";
+import type { SqliteValue } from "../../appendonlystores/sqlite/SqliteDriver";
 import type { DocumentSummaryStore } from "./DocumentSummaryStore";
 import { buildSummaryEvaluationDoc, getSummaryFieldValue } from "./extractSummaryFields";
 import {
@@ -175,6 +177,7 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
   private *candidateEntries(
     forced: ReadonlySet<string>,
     delta: { entries: DocumentSummaryEntry[]; changed: ReadonlySet<string> } | null,
+    entryOf: (docId: string) => DocumentSummaryEntry | undefined,
   ): Iterable<DocumentSummaryEntry> {
     const join = this.view?.getFilingJoin();
     const driving = findDrivingFolder(this.filter);
@@ -186,7 +189,7 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
       yield* delta.entries;
       for (const docId of forced) {
         if (!delta.changed.has(docId)) {
-          const entry = this.summary.getEntry(docId);
+          const entry = entryOf(docId);
           if (entry) yield entry;
         }
       }
@@ -268,8 +271,12 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
           }
         : options,
     );
-    // Views look at every entry (at least on their first run).
-    await this.summary.ensureAllEntries?.();
+    // A summary restored from its table keeps the rows there: runs read the
+    // rows they need (the changes, or every row page by page on a full run)
+    // instead of loading all of them. Runs driven by a folder look entries
+    // up by id one by one and load them all.
+    const fromTable = !this.summary.hasAllEntries() && !this.drivingFolderJoin();
+    if (!fromTable) await this.summary.ensureAllEntries?.();
     if (stopped || options?.signal?.aborted) {
       return;
     }
@@ -345,7 +352,11 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     // position (first run, summary rebuilt, too far behind) or when
     // everything must be re-checked, the run evaluates every entry.
     const position = this.summary.getPosition();
-    const storeDelta = filingAll ? null : this.summary.getChangesSince(this.appliedPosition);
+    const storeDelta = filingAll
+      ? null
+      : fromTable
+        ? await this.summary.readChangesSince(this.appliedPosition)
+        : this.summary.getChangesSince(this.appliedPosition);
     const delta = storeDelta
       ? { entries: storeDelta.entries, changed: new Set(storeDelta.entries.map((entry) => entry.docId)) }
       : null;
@@ -363,11 +374,16 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     // purges), sent with the first batch. Documents that merely stopped
     // matching the filter are re-evaluated below (their entry changed, or
     // they were forced).
-    const removalCandidates: Iterable<string> = storeDelta
+    const removalCandidates: string[] = storeDelta
       ? [...storeDelta.removedDocIds, ...forced]
       : Array.from(this.knownDocIds);
+    // Entries of documents looked up by id (removal checks, forced re-checks).
+    const lookedUp = fromTable
+      ? await this.summary.getEntries([...new Set([...removalCandidates, ...forced])])
+      : null;
+    const entryOf = (docId: string) => (lookedUp ? lookedUp.get(docId) : this.summary.getEntry(docId));
     for (const docId of removalCandidates) {
-      if ((!this.trackKnownDocIds || this.knownDocIds.has(docId)) && !this.summary.getEntry(docId)) {
+      if ((!this.trackKnownDocIds || this.knownDocIds.has(docId)) && !entryOf(docId)) {
         change.removeEntry(docId);
         this.knownDocIds.delete(docId);
       }
@@ -378,14 +394,19 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     // so an interrupted run (or a restart) continues with the entries
     // written after it, as an incremental run. Runs driven by a folder or
     // with forced documents stay one batch.
-    const ordered = forced.size === 0 && !this.drivingFolderJoin() ? this.entriesInWriteOrder(delta) : null;
-    const candidates: Iterable<DocumentSummaryEntry> = ordered ?? this.candidateEntries(forced, delta);
+    const ordered = forced.size === 0 && !this.drivingFolderJoin() ? await this.entriesInWriteOrder(delta) : null;
+    if (!ordered && !delta && fromTable) {
+      // Every entry, but not in write order (rows of an older version).
+      await this.summary.ensureAllEntries?.();
+    }
+    const candidates: Iterable<DocumentSummaryEntry> | AsyncIterable<DocumentSummaryEntry> =
+      ordered?.entries ?? this.candidateEntries(forced, delta, entryOf);
     const batchSize = ordered ? Math.max(1, options?.applyBatchSize ?? DEFAULT_ROW_BATCH) : Infinity;
-    const total = ordered ? ordered.length : 0;
+    const total = ordered ? ordered.total : 0;
     let processed = 0;
     let inBatch = 0;
 
-    for (const entry of candidates) {
+    for await (const entry of candidates) {
       this.evaluateEntry(entry, change, columns, textScores, textScoresRaw);
       processed++;
       if (++inBatch < batchSize || processed === total) continue;
@@ -428,15 +449,40 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
    * delta's entries (already in that order), or every entry. `null` when an
    * entry has no sequence (restored from an old cache): no checkpoints then.
    */
-  private entriesInWriteOrder(
+  private async entriesInWriteOrder(
     delta: { entries: DocumentSummaryEntry[] } | null,
-  ): DocumentSummaryEntry[] | null {
-    const entries = delta ? delta.entries : Array.from(this.summary.getAllEntries());
-    for (const entry of entries) {
-      if (typeof entry.updateSeq !== "number") return null;
+  ): Promise<{ entries: Iterable<DocumentSummaryEntry> | AsyncIterable<DocumentSummaryEntry>; total: number } | null> {
+    if (delta) {
+      for (const entry of delta.entries) {
+        if (typeof entry.updateSeq !== "number") return null;
+      }
+      return { entries: delta.entries, total: delta.entries.length };
     }
-    if (!delta) entries.sort((a, b) => a.updateSeq! - b.updateSeq!);
-    return entries;
+    // Every entry: streamed from the summary table where the rows are there.
+    // A view that does not track its documents is rebuilt (resetOrigin):
+    // table rows its filter (and full-text clause) cannot match are not
+    // read at all.
+    const entries = await this.summary.openEntriesInWriteOrder(this.trackKnownDocIds ? null : await this.tableNarrowing());
+    return entries ? { entries, total: this.summary.getSize() } : null;
+  }
+
+  /** The SQL condition narrowing a full run read from the summary table (see DocumentSummaryStore.tableCondition). */
+  private async tableNarrowing(): Promise<{ sql: string; params: SqliteValue[] } | null> {
+    if (typeof this.summary.tableCondition !== "function") return null;
+    let text: FulltextSqlSource | null = null;
+    if (this.text && typeof this.text.index.sqlSource === "function") {
+      const clause = this.text.clause;
+      const source = await this.text.index.sqlSource(clause.query, {
+        fields: clause.fields,
+        prefix: clause.prefix,
+        fuzzy: clause.fuzzy,
+        combineWith: clause.combineWith,
+      });
+      // No match possible: nothing to read (the run still removes as usual).
+      if (source === "none") return { sql: "0", params: [] };
+      text = source;
+    }
+    return this.summary.tableCondition(this.filter, this.idPrefixes, text);
   }
 
   /** Adds (or removes) one summary entry's row to `change`. */

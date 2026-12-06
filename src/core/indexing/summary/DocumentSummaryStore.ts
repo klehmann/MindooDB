@@ -3,6 +3,11 @@ import type { LocalCacheStore } from "../../cache/LocalCacheStore";
 import { isPreEpochFeedCursor } from "../../utils/feedCursor";
 import type { CacheManager, ICacheable } from "../../cache/CacheManager";
 import { getSummaryTable, type SummaryTable } from "../../cache/SummaryTable";
+import type { FulltextSqlSource } from "../../cache/FulltextTable";
+import type { SqliteValue } from "../../appendonlystores/sqlite/SqliteDriver";
+import type { MindooDBAppExpression } from "../../expressions/types";
+import { getReferencedFields } from "../../expressions";
+import { compileIdPrefixes, compileSummaryFilter, type CompiledSqlCondition } from "./summarySql";
 import type { VirtualViewUpdateOptions } from "../virtualviews/IVirtualViewDataProvider";
 import type {
   DocumentSummaryEntry,
@@ -806,6 +811,121 @@ export class DocumentSummaryStore implements ICacheable {
       }
     }
     return { ...current, entries, removedDocIds };
+  }
+
+  /**
+   * {@link getChangesSince} for a summary whose rows may still be in the
+   * table (restored without reading them): the rows written after
+   * `position` come from the table, the entries written since the restore
+   * from memory. Nothing else is loaded.
+   */
+  async readChangesSince(position: SummaryStorePosition | null): Promise<SummaryStoreChanges | null> {
+    await this.ensureRestored();
+    const changes = this.getChangesSince(position);
+    if (!changes || !this.lazy || position!.seq >= this.updateSeq) return changes;
+    const table = this.getTable();
+    if (!table?.readEntriesBySeq) {
+      await this.ensureAllEntries();
+      return this.getChangesSince(position);
+    }
+    const prefix = this.getCachePrefix();
+    const fromTable: DocumentSummaryEntry[] = [];
+    // After every row of `position.seq` itself (document ids are below U+FFFF).
+    let after: { seq: number; docId: string } = { seq: position!.seq, docId: "\uffff" };
+    for (;;) {
+      const page = await table.readEntriesBySeq(prefix, after, TABLE_READ_PAGE);
+      if (!this.lazy) return this.getChangesSince(position);
+      for (const entry of page) {
+        // Entries written or removed since the restore are newer (and in `changes`).
+        if (!this.entries.has(entry.docId) && !this.lazyRemoved.has(entry.docId)) fromTable.push(entry);
+      }
+      if (page.length < TABLE_READ_PAGE) break;
+      const last = page[page.length - 1];
+      after = { seq: last.updateSeq!, docId: last.docId };
+    }
+    // Table rows are older than every entry written since the restore.
+    return { ...changes, entries: [...fromTable, ...changes.entries] };
+  }
+
+  /**
+   * Every entry in write order (ascending `updateSeq`), for a reader that
+   * looks at all of them once (a view's first run) without keeping them in
+   * memory: rows still in the table are read page by page. `null` when an
+   * entry has no sequence (written by an older version): such readers sort
+   * {@link getAllEntries} after {@link ensureAllEntries} instead.
+   */
+  /**
+   * An SQL condition over the summary table that holds for at least the
+   * entries `filter` and the id prefixes accept, to narrow
+   * {@link openEntriesInWriteOrder} (with `text`: only documents among the
+   * full-text matches, a subquery on the same database). `null` when there
+   * is no table or nothing to narrow. Filters reading the view's text
+   * pseudo-fields (`_textScore`) are not narrowed.
+   */
+  async tableCondition(
+    filter: MindooDBAppExpression | null,
+    idPrefixes: readonly string[] | undefined,
+    text?: FulltextSqlSource | null,
+  ): Promise<{ sql: string; params: SqliteValue[] } | null> {
+    const table = this.getTable();
+    if (!table) return null;
+    const conditions: CompiledSqlCondition[] = [];
+    if (idPrefixes) conditions.push(compileIdPrefixes(idPrefixes));
+    if (filter && !getReferencedFields(filter).some((path) => path === "_textScore" || path === "_textScoreRaw")) {
+      const config = this.getConfig();
+      const sortFields = new Set(this.getSortFields());
+      const compiled = compileSummaryFilter(filter, {
+        isPlainField: (path: string) => !config.include.some((included) => included.startsWith(`${path}.`)),
+        isSortField: (field: string) => sortFields.has(field),
+        collation: table.collation,
+      });
+      if (compiled.sql !== "1") conditions.push(compiled);
+    }
+    if (text && typeof table.canJoin === "function" && (await table.canJoin(text.tables))) {
+      conditions.push({ sql: `doc_id IN (SELECT fts_doc_id FROM (${text.sql}))`, params: text.params, exact: true });
+    }
+    if (conditions.length === 0) return null;
+    return { sql: conditions.map((c) => `(${c.sql})`).join(" AND "), params: conditions.flatMap((c) => c.params) };
+  }
+
+  async openEntriesInWriteOrder(
+    /** Only table rows matching this (see {@link tableCondition}); entries in memory are all yielded. */
+    where?: { sql: string; params: SqliteValue[] } | null,
+  ): Promise<AsyncIterable<DocumentSummaryEntry> | null> {
+    await this.ensureRestored();
+    const table = this.lazy ? this.getTable() : null;
+    if (this.lazy && (!table?.readEntriesBySeq || !table.countWithoutSeq)) {
+      await this.ensureAllEntries();
+    }
+    const sortedInMemory = (): DocumentSummaryEntry[] | null => {
+      const entries = Array.from(this.entries.values());
+      for (const entry of entries) {
+        if (typeof entry.updateSeq !== "number") return null;
+      }
+      return entries.sort((a, b) => a.updateSeq! - b.updateSeq!);
+    };
+    if (!this.lazy) {
+      const entries = sortedInMemory();
+      return entries ? (async function* () { yield* entries; })() : null;
+    }
+    const prefix = this.getCachePrefix();
+    if ((await table!.countWithoutSeq!(prefix)) > 0 || !sortedInMemory()) return null;
+    const self = this;
+    return (async function* () {
+      let after: { seq: number; docId: string } | null = null;
+      for (;;) {
+        const page = await table!.readEntriesBySeq!(prefix, after, TABLE_READ_PAGE, where);
+        for (const entry of page) {
+          // Entries written or removed since the restore come below, in memory.
+          if (!self.entries.has(entry.docId) && !self.lazyRemoved.has(entry.docId)) yield entry;
+        }
+        if (page.length < TABLE_READ_PAGE) break;
+        const last = page[page.length - 1];
+        after = { seq: last.updateSeq!, docId: last.docId };
+      }
+      // Written since the restore: newer than every row read above.
+      yield* sortedInMemory() ?? [];
+    })();
   }
 
   /** Drop stale log pairs once they make up more than half of the log. */

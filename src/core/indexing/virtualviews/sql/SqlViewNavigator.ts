@@ -69,17 +69,38 @@ export class SqlViewEntry implements ViewEntry {
     private readonly decryptionKeyId?: string,
   ) {}
 
+  /**
+   * The entry left the view after the navigator stood on it: the navigator
+   * keeps it only as the place to move on from (its sibling index is the
+   * one the next sibling has), and reports no current entry.
+   */
+  removed = false;
+
   /** The constructor's arguments, to send the entry elsewhere (see fromArgs). */
   toArgs(): unknown[] {
     return [
       this.origin, this.docId, this.category, this.catKey, this.sortKey, this.level, this.parentPosition,
       this.siblingIndex, this.siblingCount, this.categoryPath, this.categoryValue, this.columnValues,
-      this.totals, this.counts, this.decryptionKeyId,
+      this.totals, this.counts, this.decryptionKeyId, this.removed,
     ];
   }
 
   static fromArgs(args: unknown[]): SqlViewEntry {
-    return new (SqlViewEntry as unknown as new (...a: unknown[]) => SqlViewEntry)(...args);
+    const entry = new (SqlViewEntry as unknown as new (...a: unknown[]) => SqlViewEntry)(...args.slice(0, 15));
+    entry.removed = args[15] === true;
+    return entry;
+  }
+
+  /** A stand-in for an entry that left the view: no children, `siblingIndex` = its next sibling's index. */
+  asRemoved(siblingIndex: number, siblingCount: number): SqlViewEntry {
+    const entry = new SqlViewEntry(
+      this.origin, this.docId, this.category, this.catKey, this.sortKey, this.level, this.parentPosition,
+      siblingIndex, siblingCount, this.categoryPath, this.categoryValue, this.columnValues, {},
+      { childCategoryCount: 0, childDocumentCount: 0, descendantCategoryCount: 0, descendantDocumentCount: 0 },
+      this.decryptionKeyId,
+    );
+    entry.removed = true;
+    return entry;
   }
 
   isCategory() {
@@ -220,6 +241,8 @@ export class SqlViewNavigator implements ViewNavigator {
   private readonly rootEntry: ViewEntry | null;
   private stack: Level[] = [];
   private top: ParentNode | null = null;
+  /** The index generation the path (top, stack) was read at; see syncWithIndex. */
+  private seenGeneration = -1;
   /** Documents selected with their parent categories, resolved before the next read (see select). */
   private pendingParentSelections: Array<[origin: string, docId: string]> = [];
 
@@ -330,12 +353,15 @@ export class SqlViewNavigator implements ViewNavigator {
   }
 
   private async topNode(): Promise<ParentNode> {
+    await this.syncWithIndex();
     if (!this.top) {
       await this.index.init();
       const root = await this.parentNode("", null);
       if (this.rootEntry) {
         const entry =
-          this.rootEntry instanceof SqlViewEntry ? this.rootEntry : await this.entryAtPosition(root, this.rootEntry.getPosition());
+          this.rootEntry instanceof SqlViewEntry
+            ? await this.rereadInPlace(this.rootEntry)
+            : await this.entryAtPosition(root, this.rootEntry.getPosition());
         if (!entry) throw new Error(`View entry ${this.rootEntry.getPositionStr()} is not in this view`);
         this.top = await this.asParent(entry);
       } else if (this.rootCategoryParts) {
@@ -409,7 +435,9 @@ export class SqlViewNavigator implements ViewNavigator {
 
   /** Up to `limit` children of `parent` after (or before) `from`, in that direction. */
   private async fetchSiblings(parent: ParentNode, from: SqlViewEntry | null, forward: boolean, limit: number): Promise<SqlViewEntry[]> {
-    return this.fetchSiblingsAfter(parent, from ? { key: this.siblingKey(parent, from), index: from.getSiblingIndex() } : null, forward, limit);
+    // A removed stand-in carries the index of the sibling after it.
+    const index = from ? (from.removed && forward ? from.getSiblingIndex() - 1 : from.getSiblingIndex()) : 0;
+    return this.fetchSiblingsAfter(parent, from ? { key: this.siblingKey(parent, from), index } : null, forward, limit);
   }
 
   /**
@@ -462,7 +490,7 @@ export class SqlViewNavigator implements ViewNavigator {
 
   /** The child at a 1-based sibling index. */
   private async childAt(parent: ParentNode, siblingIndex: number): Promise<SqlViewEntry | null> {
-    if (siblingIndex < 1 || siblingIndex > parent.childCount) return null;
+    if (!Number.isInteger(siblingIndex) || siblingIndex < 1 || siblingIndex > parent.childCount) return null;
     const t = SQL_VIEW_TABLES;
     if (parent.childrenAreCategories) {
       const raw = (await this.sql.get(
@@ -532,7 +560,90 @@ export class SqlViewNavigator implements ViewNavigator {
 
   // ===== Stack helpers =====
 
+  /**
+   * After changes to the index: re-reads the path (counts, sibling indexes,
+   * the entries the navigator stands on). An entry that left the view stays
+   * as a removed stand-in at its sort position, so moving on continues from
+   * there; levels below it are dropped.
+   */
+  private async syncWithIndex(): Promise<void> {
+    const generation = this.index.getGeneration();
+    if (generation === this.seenGeneration) return;
+    this.seenGeneration = generation;
+    if (!this.top) return;
+    this.top = null;
+    const old = this.stack;
+    this.stack = [];
+    if (old.length === 0) return;
+    let parent = await this.topNode();
+    for (let i = 0; i < old.length; i++) {
+      const level = old[i];
+      const current = level.current ? await this.reread(parent, level.current) : null;
+      this.stack.push({ parent, current, atEnd: level.atEnd });
+      if (!current || current.removed || i === old.length - 1) break;
+      parent = await this.asParent(current);
+    }
+  }
+
+  /** `entry` as it is now among the children of `parent`, or a removed stand-in at its place. */
+  private async reread(parent: ParentNode, entry: SqlViewEntry): Promise<SqlViewEntry> {
+    const t = SQL_VIEW_TABLES;
+    if (entry.isCategory()) {
+      const raw = parent.childrenAreCategories
+        ? ((await this.sql.get(`SELECT * FROM ${t.cat} WHERE view_id = ? AND parent_key = ? AND cat_key = ?`, [
+            this.viewId,
+            parent.key,
+            entry.catKey,
+          ])) as RawCat | undefined)
+        : undefined;
+      const before = (await this.sql.get(
+        `SELECT COUNT(*) AS n FROM ${t.cat} WHERE view_id = ? AND parent_key = ? AND cat_key <> '' AND cat_key < ?`,
+        [this.viewId, parent.key, entry.catKey],
+      )) as { n: number };
+      const index = Number(before.n) + 1;
+      return raw ? this.categoryEntry(raw, parent, index) : entry.asRemoved(index, parent.childCount);
+    }
+    const raw =
+      !parent.childrenAreCategories && parent.key === entry.catKey
+        ? ((await this.sql.get(
+            `SELECT cat_key, sort_key, origin, doc_id, cols, key_id FROM ${t.row} WHERE view_id = ? AND cat_key = ? AND sort_key = ?`,
+            [this.viewId, entry.catKey, entry.sortKey],
+          )) as RawDoc | undefined)
+        : undefined;
+    const before = (await this.sql.get(`SELECT COUNT(*) AS n FROM ${t.row} WHERE view_id = ? AND cat_key = ? AND sort_key < ?`, [
+      this.viewId,
+      parent.key,
+      entry.sortKey,
+    ])) as { n: number };
+    const index = Number(before.n) + 1;
+    return raw ? this.documentEntry(raw, parent, index) : entry.asRemoved(index, parent.childCount);
+  }
+
+  /** A category entry with fresh counts and totals, at the same place (for the top entry). */
+  private async rereadInPlace(entry: SqlViewEntry): Promise<SqlViewEntry> {
+    if (!entry.isCategory()) return entry;
+    const raw = (await this.sql.get(`SELECT * FROM ${SQL_VIEW_TABLES.cat} WHERE view_id = ? AND cat_key = ?`, [this.viewId, entry.catKey])) as
+      | RawCat
+      | undefined;
+    if (!raw) return entry.asRemoved(entry.getSiblingIndex(), entry.getSiblingCount());
+    const holder: ParentNode = { key: "", entry: null, childrenAreCategories: true, childCount: entry.getSiblingCount() };
+    const fresh = this.categoryEntry(raw, holder, entry.getSiblingIndex());
+    // Keep the position of the original entry.
+    return new SqlViewEntry(
+      fresh.origin, fresh.docId, true, fresh.catKey, "", entry.getLevel(), entry.getPosition().slice(0, -1),
+      entry.getSiblingIndex(), entry.getSiblingCount(), entry.getCategoryPath(), entry.getCategoryValue(),
+      fresh.getColumnValues(), fresh.getTotalValues(),
+      {
+        childCategoryCount: fresh.getChildCategoryCount(),
+        childDocumentCount: fresh.getChildDocumentCount(),
+        descendantCategoryCount: fresh.getDescendantCategoryCount(),
+        descendantDocumentCount: fresh.getDescendantDocumentCount(),
+      },
+    );
+  }
+
   private async ensureStack(): Promise<void> {
+    await this.syncWithIndex();
     if (this.stack.length === 0) this.stack = [{ parent: await this.topNode(), current: null, atEnd: false }];
     if (this.pendingParentSelections.length > 0) {
       const pending = this.pendingParentSelections;
@@ -548,7 +659,7 @@ export class SqlViewNavigator implements ViewNavigator {
 
   private currentFiltered(): SqlViewEntry | null {
     const entry = this.currentRaw();
-    if (!entry || !this.isVisible(entry) || !this.matchesType(entry)) return null;
+    if (!entry || entry.removed || !this.isVisible(entry) || !this.matchesType(entry)) return null;
     return entry;
   }
 
@@ -622,7 +733,8 @@ export class SqlViewNavigator implements ViewNavigator {
       level.current = candidate;
       if (this.isVisible(candidate)) {
         await this.deepestExpandedDescendant(candidate);
-        return true;
+        // A hidden type (a document when only categories are shown): step back to a shown one.
+        return this.currentFiltered() !== null || this.gotoPrev();
       }
       candidate = await this.step(level.parent, candidate, false);
     }
@@ -670,10 +782,22 @@ export class SqlViewNavigator implements ViewNavigator {
 
   async gotoPrev(): Promise<boolean> {
     await this.ensureStack();
-    if (!this.currentFiltered()) return false;
+    if (!this.currentRaw()) return false;
+    // Step back through the tree until an entry of a shown type; stay if there is none.
+    const saved = this.stack.map((level) => ({ ...level }));
+    while (await this.prevInTree()) {
+      if (this.currentFiltered()) return true;
+    }
+    this.stack = saved;
+    return false;
+  }
+
+  /** One step back in tree order (expansion and visibility, not the type filter). */
+  private async prevInTree(): Promise<boolean> {
+    if (!this.currentRaw()) return false;
     if (await this.siblingVisible(false)) {
-      const previous = this.currentFiltered();
-      if (previous) await this.deepestExpandedDescendant(previous as SqlViewEntry);
+      const previous = this.currentRaw();
+      if (previous) await this.deepestExpandedDescendant(previous);
       return true;
     }
     return this.gotoParent();
@@ -776,22 +900,57 @@ export class SqlViewNavigator implements ViewNavigator {
     let found: SqlViewEntry | null = null;
     for (const part of categoryParts) {
       if (!parent.childrenAreCategories) return null;
-      // The tree compares String(part) with the category values (compareValues).
-      const text = String(part);
-      let match: SqlViewEntry | null = null;
-      for (const child of await this.allChildren(parent)) {
-        const value = child.getCategoryValue();
-        const both = [value, text].map((v) => viewCategoryComponent(v, false, this.index.layout.collation));
-        if (this.isVisible(child) && value !== null && value !== undefined && typeof value === "string" && both[0] === both[1]) {
-          match = child;
-          break;
-        }
-      }
+      const match = await this.childCategoryNamed(parent, part);
       if (!match) return null;
       found = match;
       parent = await this.asParent(match);
     }
     return found;
+  }
+
+  /**
+   * The first visible child category of `parent` that `part` names, looked
+   * up by key in the index (not by reading the siblings): strings match by
+   * the view's collation, other values by value or by their text
+   * (categoryPartMatchesNonString), as in the tree.
+   */
+  private async childCategoryNamed(parent: ParentNode, part: unknown): Promise<SqlViewEntry | null> {
+    const values: unknown[] = [];
+    if (part === null || part === undefined) {
+      values.push(null);
+    } else {
+      values.push(String(part));
+      if (typeof part !== "string") values.push(part);
+      else {
+        const number = Number(part);
+        if (part.trim() !== "" && Number.isFinite(number) && String(number) === part) values.push(number);
+        if (part === "true" || part === "false") values.push(part === "true");
+        const date = new Date(part);
+        if (!Number.isNaN(date.getTime()) && date.toISOString() === part) values.push(date);
+      }
+    }
+    const keys = new Set<string>();
+    for (const value of values) {
+      // A level may hold categories of two columns (backslash sub-categories next to the next column).
+      for (const descending of [false, true]) {
+        const component = viewCategoryComponent(value, descending, this.index.layout.collation);
+        if (component !== null) keys.add(parent.key + component);
+      }
+    }
+    const t = SQL_VIEW_TABLES;
+    const rows = (await this.sql.all(
+      `SELECT * FROM ${t.cat} WHERE view_id = ? AND parent_key = ? AND cat_key IN (${[...keys].map(() => "?").join(", ")}) ORDER BY cat_key`,
+      [this.viewId, parent.key, ...keys],
+    )) as unknown as RawCat[];
+    for (const raw of rows) {
+      const before = (await this.sql.get(
+        `SELECT COUNT(*) AS n FROM ${t.cat} WHERE view_id = ? AND parent_key = ? AND cat_key <> '' AND cat_key < ?`,
+        [this.viewId, parent.key, raw.cat_key],
+      )) as { n: number };
+      const entry = this.categoryEntry(raw, parent, Number(before.n) + 1);
+      if (this.isVisible(entry)) return entry;
+    }
+    return null;
   }
 
   async readEntries(options: ReadEntriesOptions): Promise<ViewEntry[]> {
@@ -896,6 +1055,8 @@ export class SqlViewNavigator implements ViewNavigator {
       await this.sql.callProcedure!(SQL_VIEW_READ_ENTRIES, encodeViewValues({ request })),
     ) as { state: NavigatorState; entries: unknown[][] };
     this.importState(reply.state);
+    // The server read the path anew (its navigator starts unsynced).
+    this.seenGeneration = this.index.getGeneration();
     return reply.entries.map((args) => SqlViewEntry.fromArgs(args));
   }
 

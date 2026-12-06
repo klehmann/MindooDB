@@ -78,6 +78,19 @@ export interface SummaryTableSelect {
   orderBy: string | null;
   limit?: number;
   offset?: number;
+  /**
+   * Only the rows of documents in this subquery (columns `fts_doc_id`,
+   * `fts_score`: the matches of a full-text search, see
+   * FulltextTable.sqlSource). `where` and `orderBy` may then use
+   * `fts_score`.
+   */
+  text?: { sql: string; params: SqliteValue[] };
+  /**
+   * Rows of several summaries of this table instead of the one the call
+   * names (queries across databases). `where` and `orderBy` may use the
+   * `summary_key` column; selectRows reports each row's summary.
+   */
+  summaryKeys?: readonly string[];
 }
 
 export interface SummaryTable {
@@ -94,9 +107,39 @@ export interface SummaryTable {
   readEntries(summaryKey: string, afterDocId: string | null, limit: number): Promise<DocumentSummaryEntry[]>;
   /** The entries of those `docIds` that have a row (in no particular order). */
   readEntriesByIds(summaryKey: string, docIds: readonly string[]): Promise<DocumentSummaryEntry[]>;
+  /**
+   * Up to `limit` entries in write order (`updateSeq`, then document id),
+   * after the position `after` (`null` = from the start). Rows without a
+   * sequence are left out (see {@link countWithoutSeq}).
+   */
+  readEntriesBySeq?(
+    summaryKey: string,
+    after: { seq: number; docId: string } | null,
+    limit: number,
+    /** Only rows matching this condition (SQL over the row table, see summarySql.ts). */
+    where?: { sql: string; params: SqliteValue[] } | null,
+  ): Promise<DocumentSummaryEntry[]>;
+  /** Number of rows without a write sequence (written by an older version). */
+  countWithoutSeq?(summaryKey: string): Promise<number>;
+  /** Keys of the summaries stored here that start with `prefix`. */
+  listKeys?(prefix: string): Promise<string[]>;
   write(summaryKey: string, change: SummaryTableWrite): Promise<void>;
   /** Document ids of the rows matching `select`, in its order. */
   selectDocIds(summaryKey: string, select: SummaryTableSelect): Promise<string[]>;
+  /** As selectDocIds, with each row's full-text score when `select.text` is given. */
+  selectRows?(summaryKey: string, select: SummaryTableSelect): Promise<Array<{ docId: string; score?: number; summaryKey?: string }>>;
+  /**
+   * Groups of the rows matching `where` (see summarySql
+   * compileAggregateFields): per group its key parts (JSON type and value
+   * per group source), the number of documents and, per total expression,
+   * its sum, minimum, maximum and count of non-NULL values.
+   */
+  aggregate?(
+    summaryKey: string,
+    select: { where: string | null; params: SqliteValue[]; sources: string[]; totals: string[] },
+  ): Promise<Array<{ key: Array<{ type: string; value: unknown }>; count: number; totals: Array<{ sum: number | null; min: number | null; max: number | null; n: number }> }>>;
+  /** Whether queries of this table see these tables (the same database), e.g. a full-text index's. */
+  canJoin?(tables: readonly string[]): Promise<boolean>;
   /** Number of rows matching `select.where`. */
   count(summaryKey: string, select: SummaryTableSelect): Promise<number>;
   clear(summaryKey: string): Promise<void>;
@@ -256,6 +299,15 @@ END;
             }
           },
         },
+        {
+          version: 2,
+          run: async (executor) => {
+            // Write-order reads of views (readEntriesBySeq).
+            await executor.exec(
+              `CREATE INDEX IF NOT EXISTS ${p}summary_row_seq ON ${p}summary_row (summary_key, update_seq, doc_id)`,
+            );
+          },
+        },
       ],
     });
   }
@@ -294,6 +346,44 @@ END;
       ),
     );
     return rows.map((row) => decodeEntry(row));
+  }
+
+  async readEntriesBySeq(
+    summaryKey: string,
+    after: { seq: number; docId: string } | null,
+    limit: number,
+    where?: { sql: string; params: SqliteValue[] } | null,
+  ): Promise<DocumentSummaryEntry[]> {
+    await this.init();
+    const rows = await this.enqueue(() =>
+      this.executor.all(
+        `SELECT doc_id, change_seq, update_seq, last_modified, key_id, fields FROM ${this.rowTable} ` +
+          // A row value: a range on the (summary_key, update_seq, doc_id) index.
+          `WHERE summary_key = ? AND update_seq IS NOT NULL AND (update_seq, doc_id) > (?, ?)${where ? ` AND (${where.sql})` : ""} ` +
+          `ORDER BY update_seq, doc_id LIMIT ?`,
+        [summaryKey, after?.seq ?? -1, after?.docId ?? "", ...(where ? where.params : []), limit],
+      ),
+    );
+    return rows.map((row) => decodeEntry(row));
+  }
+
+  async countWithoutSeq(summaryKey: string): Promise<number> {
+    await this.init();
+    const row = await this.enqueue(() =>
+      this.executor.get(`SELECT count(*) AS n FROM ${this.rowTable} WHERE summary_key = ? AND update_seq IS NULL`, [summaryKey]),
+    );
+    return Number(row?.n ?? 0);
+  }
+
+  async listKeys(prefix: string): Promise<string[]> {
+    await this.init();
+    const rows = await this.enqueue(() =>
+      this.executor.all(
+        `SELECT summary_key FROM ${this.prefix}summary_meta WHERE summary_key >= ? AND summary_key < ? ORDER BY summary_key`,
+        [prefix, `${prefix}\uffff`],
+      ),
+    );
+    return rows.map((row) => String(row.summary_key));
   }
 
   async readEntriesByIds(summaryKey: string, docIds: readonly string[]): Promise<DocumentSummaryEntry[]> {
@@ -426,15 +516,92 @@ END;
   }
 
   async selectDocIds(summaryKey: string, select: SummaryTableSelect): Promise<string[]> {
+    return (await this.selectRows(summaryKey, select)).map((row) => row.docId);
+  }
+
+  async selectRows(summaryKey: string, select: SummaryTableSelect): Promise<Array<{ docId: string; score?: number; summaryKey?: string }>> {
     await this.init();
     const { sql, params } = this.selectSql(summaryKey, select);
     const rows = await this.enqueue(() => this.executor.all(sql, params));
-    return rows.map((row) => String(row.doc_id));
+    return rows.map((row) => {
+      const out: { docId: string; score?: number; summaryKey?: string } = { docId: String(row.doc_id) };
+      if (select.text) out.score = Number(row.fts_score);
+      if (select.summaryKeys) out.summaryKey = String(row.summary_key);
+      return out;
+    });
+  }
+
+  async aggregate(
+    summaryKey: string,
+    select: { where: string | null; params: SqliteValue[]; sources: string[]; totals: string[] },
+  ): Promise<Array<{ key: Array<{ type: string; value: unknown }>; count: number; totals: Array<{ sum: number | null; min: number | null; max: number | null; n: number }> }>> {
+    await this.init();
+    const keys = select.sources.map((_, i) => `g${i}.type AS t${i}, g${i}.value AS v${i}`);
+    const values = select.totals.map((expression, i) => `${expression} AS x${i}`);
+    // One row per document and group (a list with a value twice counts once).
+    const inner =
+      `SELECT DISTINCT ${[`${this.rowTable}.doc_id AS d`, ...keys, ...values].join(", ")} ` +
+      `FROM ${this.rowTable}${select.sources.map((source, i) => `, ${source} AS g${i}`).join("")} ` +
+      `WHERE summary_key = ?${select.where ? ` AND (${select.where})` : ""}`;
+    const groupBy = select.sources.flatMap((_, i) => [`t${i}`, `v${i}`]);
+    const sql =
+      `SELECT ${[...groupBy, "count(*) AS n", ...select.totals.flatMap((_, i) => [`sum(x${i}) AS s${i}`, `min(x${i}) AS lo${i}`, `max(x${i}) AS hi${i}`, `count(x${i}) AS c${i}`])].join(", ")} ` +
+      `FROM (${inner}) GROUP BY ${groupBy.join(", ")}`;
+    const rows = await this.enqueue(() => this.executor.all(sql, [summaryKey, ...select.params]));
+    return rows.map((row) => ({
+      key: select.sources.map((_, i) => ({ type: String(row[`t${i}`]), value: row[`v${i}`] })),
+      count: Number(row.n),
+      totals: select.totals.map((_, i) => ({
+        sum: row[`s${i}`] === null || row[`s${i}`] === undefined ? null : Number(row[`s${i}`]),
+        min: row[`lo${i}`] === null || row[`lo${i}`] === undefined ? null : Number(row[`lo${i}`]),
+        max: row[`hi${i}`] === null || row[`hi${i}`] === undefined ? null : Number(row[`hi${i}`]),
+        n: Number(row[`c${i}`]),
+      })),
+    }));
+  }
+
+  private readonly visibleTables = new Map<string, boolean>();
+
+  async canJoin(tables: readonly string[]): Promise<boolean> {
+    await this.init();
+    for (const table of tables) {
+      let visible = this.visibleTables.get(table);
+      if (visible === undefined) {
+        const row = await this.enqueue(() =>
+          this.executor.get(`SELECT 1 AS present FROM sqlite_master WHERE name = ?`, [table]),
+        );
+        visible = row !== undefined && row !== null;
+        // Only "seen" is kept: a table created later becomes visible.
+        if (visible) this.visibleTables.set(table, true);
+      }
+      if (!visible) return false;
+    }
+    return true;
+  }
+
+  /** `FROM` and the condition of the rows of `summaryKey` (joined with the text matches, if any). */
+  private fromSql(summaryKey: string, select: SummaryTableSelect): { sql: string; params: SqliteValue[] } {
+    if (select.summaryKeys) {
+      if (select.text) throw new Error("A select over several summaries cannot join full-text matches.");
+      return {
+        sql: `FROM ${this.rowTable} WHERE summary_key IN (${select.summaryKeys.map(() => "?").join(", ")})`,
+        params: [...select.summaryKeys],
+      };
+    }
+    if (!select.text) {
+      return { sql: `FROM ${this.rowTable} WHERE summary_key = ?`, params: [summaryKey] };
+    }
+    // The matches drive the join: FTS5 finds them, the unique (summary_key, doc_id) index the rows.
+    return {
+      sql: `FROM (${select.text.sql}) AS fts CROSS JOIN ${this.rowTable} ON doc_id = fts_doc_id WHERE summary_key = ?`,
+      params: [...select.text.params, summaryKey],
+    };
   }
 
   private selectSql(summaryKey: string, select: SummaryTableSelect): { sql: string; params: SqliteValue[] } {
-    let sql = `SELECT doc_id FROM ${this.rowTable} WHERE summary_key = ?`;
-    const params: SqliteValue[] = [summaryKey];
+    const from = this.fromSql(summaryKey, select);
+    let sql = `SELECT doc_id${select.text ? ", fts_score" : ""}${select.summaryKeys ? ", summary_key" : ""} ${from.sql}`;
+    const params: SqliteValue[] = [...from.params];
     if (select.where) {
       sql += ` AND (${select.where})`;
       params.push(...select.params);
@@ -449,15 +616,16 @@ END;
 
   async count(summaryKey: string, select: SummaryTableSelect): Promise<number> {
     await this.init();
-    if (!select.where) {
+    if (!select.where && !select.text && !select.summaryKeys) {
       // Kept by triggers: no index scan for "all rows".
       const counted = await this.enqueue(() =>
         this.executor.get(`SELECT n FROM ${this.prefix}summary_count WHERE summary_key = ?`, [summaryKey]),
       );
       return Number(counted?.n ?? 0);
     }
-    let sql = `SELECT count(*) AS n FROM ${this.rowTable} WHERE summary_key = ?`;
-    const params: SqliteValue[] = [summaryKey];
+    const from = this.fromSql(summaryKey, select);
+    let sql = `SELECT count(*) AS n ${from.sql}`;
+    const params: SqliteValue[] = [...from.params];
     if (select.where) {
       sql += ` AND (${select.where})`;
       params.push(...select.params);

@@ -3,7 +3,7 @@
  * comparator, so a view kept in SQLite sorts like the view in memory.
  */
 import { CategorizationStyle } from "../core/indexing/virtualviews/types";
-import { ViewEntrySortKey } from "../core/indexing/virtualviews/ViewEntrySortKey";
+import { DESCENDING_CATEGORY_KEY, ViewEntrySortKey } from "../core/indexing/virtualviews/ViewEntrySortKey";
 import { ViewEntrySortKeyComparator } from "../core/indexing/virtualviews/ViewEntrySortKeyComparator";
 import {
   viewCategoryKey,
@@ -86,7 +86,11 @@ describe("view sort keys", () => {
         const a = pick(VALUES);
         const b = pick(VALUES);
         let expected = sign(
-          comparator.compare(ViewEntrySortKey.createSortKey(true, [a], "o", "c"), ViewEntrySortKey.createSortKey(true, [b], "o", "c")),
+          // A category's sort key carries its column's direction.
+          comparator.compare(
+            ViewEntrySortKey.createSortKey(true, [a], "o", descending ? DESCENDING_CATEGORY_KEY : ""),
+            ViewEntrySortKey.createSortKey(true, [b], "o", descending ? DESCENDING_CATEGORY_KEY : ""),
+          ),
         );
         const ka = viewCategoryKey([a], [descending], "root")!;
         const kb = viewCategoryKey([b], [descending], "root")!;

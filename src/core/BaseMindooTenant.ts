@@ -93,6 +93,7 @@ import {
 import { InMemoryLocalCacheStore, type LocalCacheStore } from "./cache/LocalCacheStore";
 import { EncryptedLocalCacheStore } from "./cache/EncryptedLocalCacheStore";
 import { CacheManager } from "./cache/CacheManager";
+import { getSummaryTable } from "./cache/SummaryTable";
 import { validateDatabaseId } from "./databaseIdValidation";
 import { BackgroundTaskTracker } from "./BackgroundTaskTracker";
 import { SingleFlight } from "./utils/singleFlight";
@@ -2536,6 +2537,17 @@ export class BaseMindooTenant implements MindooTenant {
         }
       }
     }
+    // Summaries of snapshots keep their rows in the summary table (keyed `.../tt/<ms>/summary`).
+    try {
+      for (const key of (await getSummaryTable(cacheStore)?.listKeys?.(ttPrefix)) ?? []) {
+        const cutoff = Number(key.slice(ttPrefix.length).split("/", 1)[0]);
+        if (Number.isInteger(cutoff) && cutoff > 0) {
+          cutoffs.add(cutoff);
+        }
+      }
+    } catch (error) {
+      this.logger.warn(`listTimeTravelCacheDates: listing summary table keys failed: ${error}`);
+    }
     return Array.from(cutoffs).sort((a, b) => a - b);
   }
 
@@ -2639,6 +2651,14 @@ export class BaseMindooTenant implements MindooTenant {
           );
         }
       }
+    }
+    const summaryTable = getSummaryTable(cacheStore);
+    try {
+      for (const key of (await summaryTable?.listKeys?.(`${cachePrefix}/`)) ?? []) {
+        await summaryTable!.clear(key);
+      }
+    } catch (error) {
+      this.logger.warn(`purgeTimeTravelCache: clearing summary table rows under "${cachePrefix}" failed: ${error}`);
     }
     this.logger.info(
       `Purged time-travel cache for db "${validDbId}" at cutoff ${normalized} (prefix ${cachePrefix})`,

@@ -42,6 +42,8 @@ export interface SummarySqlContext {
   isSortField(field: string): boolean;
   /** Collation of the stored sort keys. */
   collation: CollationName;
+  /** The rows are joined with full-text matches: `{ special: "textScore" }` sorts by `fts_score`. */
+  textScore?: boolean;
 }
 
 const TRUE: CompiledSqlCondition = { sql: "1", params: [], exact: false };
@@ -348,7 +350,66 @@ export function compileIdPrefixes(prefixes: readonly string[]): CompiledSqlCondi
   return { sql: parts.join(" OR "), params, exact: true };
 }
 
-/** A sort key the SQL order can follow: a plain field or `_lastModified`. */
+/**
+ * Conditions that find the rows whose field `key` holds one of `values`,
+ * or a list containing one (an include's join, see executeQueryInclude):
+ * the first looks the values up (an index on the field's value answers
+ * it), the second finds lists. Rows may match more than the join (true for
+ * 1); the caller checks them. `null` when a value has no SQL form.
+ */
+export function compileJoinKeyConditions(key: string, values: readonly unknown[]): CompiledSqlCondition[] | null {
+  if (!isAddressableKey(key)) return null;
+  const params: SqliteValue[] = [];
+  for (const value of values) {
+    if (typeof value === "string") params.push(value);
+    else if (typeof value === "number" && Number.isFinite(value)) params.push(value);
+    else if (typeof value === "boolean") params.push(value ? 1 : 0);
+    else return null;
+  }
+  if (params.length === 0) return [{ sql: "0", params: [], exact: true }];
+  const path = jsonPath(key);
+  const list = params.map(() => "?").join(", ");
+  return [
+    { sql: `${summaryValueColumn(key)} IN (${list})`, params, exact: false },
+    {
+      sql: `json_type(fields, '${path}') = 'array' AND EXISTS (SELECT 1 FROM json_each(fields, '${path}') WHERE value IN (${list}))`,
+      params,
+      exact: false,
+    },
+  ];
+}
+
+/**
+ * SQL pieces of an aggregation over the row table: per group field a
+ * `json_each` source yielding every value (a list's elements, else the
+ * value; booleans and objects kept as JSON), and per total its expression.
+ * `null` when a field cannot be addressed (nested paths).
+ */
+export function compileAggregateFields(
+  groupBy: readonly string[],
+  totals: ReadonlyArray<{ op: string; field: string }>,
+): { sources: string[]; totals: string[] } | null {
+  if (!groupBy.every(isAddressableKey) || !totals.every((total) => isAddressableKey(total.field))) return null;
+  const sources = groupBy.map((key) => {
+    const p = jsonPath(key);
+    return (
+      `json_each(CASE json_type(fields, '${p}') ` +
+      `WHEN 'array' THEN json_extract(fields, '${p}') ` +
+      `WHEN 'true' THEN '[true]' WHEN 'false' THEN '[false]' ` +
+      `WHEN 'object' THEN json_array(json(json_extract(fields, '${p}'))) ` +
+      `ELSE json_array(json_extract(fields, '${p}')) END)`
+    );
+  });
+  const expressions = totals.map(({ op, field }) => {
+    const p = jsonPath(field);
+    return op === "count"
+      ? `CASE WHEN json_type(fields, '${p}') IS NULL OR json_type(fields, '${p}') = 'null' OR (json_type(fields, '${p}') = 'text' AND json_extract(fields, '${p}') = '') THEN NULL ELSE 1 END`
+      : `CASE WHEN json_type(fields, '${p}') IN ('integer', 'real') THEN json_extract(fields, '${p}') END`;
+  });
+  return { sources, totals: expressions };
+}
+
+/** A sort key the SQL order can follow: a plain field, `_lastModified` or `_textScore` (see SummarySqlContext.textScore). */
 export interface SqlSortKey {
   key: string;
   descending: boolean;
@@ -356,8 +417,11 @@ export interface SqlSortKey {
 
 /** SQL expression of a row's sort key for `key` (the index expression). */
 function sortKeyColumn(key: string): string {
-  return summaryIndexColumn(key);
+  return key === TEXT_SCORE_KEY ? "fts_score" : summaryIndexColumn(key);
 }
+
+/** Sort key of the full-text score (a key no field can have: fields do not start with "\u0000"). */
+const TEXT_SCORE_KEY = "\u0000textScore";
 
 /**
  * The SQL sort keys of a query's `sortBy`, or `null` when an order cannot be
@@ -369,6 +433,10 @@ export function toSqlSortKeys(
 ): SqlSortKey[] | null {
   const keys: SqlSortKey[] = [];
   for (const sortKey of sortBy) {
+    if (sortKey.special === "textScore" && context.textScore && !sortKey.expression) {
+      keys.push({ key: TEXT_SCORE_KEY, descending: sortKey.direction === "descending" });
+      continue;
+    }
     if (sortKey.expression || sortKey.special || !sortKey.field || !isAddressableKey(sortKey.field)) return null;
     if (sortKey.field !== "_lastModified" && (!context.isPlainField(sortKey.field) || !context.isSortField(sortKey.field))) {
       return null;
@@ -391,11 +459,13 @@ export function compileAfter(
   keys: SqlSortKey[],
   position: { sortValues: unknown[]; docId: string },
   collation: CollationName,
+  /** Further tie-breakers after the document id (ascending), e.g. the source of a query across databases. */
+  tail: Array<{ column: string; value: SqliteValue }> = [],
 ): CompiledSqlCondition | null {
   const anchors: SqliteValue[] = [];
   for (let i = 0; i < keys.length; i++) {
     const value = position.sortValues[i];
-    if (keys[i].key === "_lastModified") {
+    if (keys[i].key === "_lastModified" || keys[i].key === TEXT_SCORE_KEY) {
       // The column holds the number itself.
       if (typeof value !== "number" || !Number.isFinite(value)) return null;
       anchors.push(value);
@@ -412,6 +482,7 @@ export function compileAfter(
   }));
   terms.push({ column: "doc_key", descending: false, value: collationKey(position.docId, collation, 3) });
   terms.push({ column: "doc_id", descending: false, value: position.docId });
+  for (const term of tail) terms.push({ column: term.column, descending: false, value: term.value });
 
   const alternatives: string[] = [];
   const params: SqliteValue[] = [];

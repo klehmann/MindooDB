@@ -28,6 +28,7 @@ import { StoreKind, type ContentAddressedStoreFactory, type CreateStoreResult, t
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 import { createViewLanguage } from "../core/expressions";
 import { setSummarySqlMinEntries } from "../core/query/executeQuery";
+import { ColumnSorting, VirtualViewColumn, VirtualViewFactory, type ViewNavigator } from "../core/indexing/virtualviews";
 
 /** Client and server in one process, like the native bridge: JSON requests, a blob map. */
 function inProcess(): {
@@ -335,6 +336,92 @@ describe("a tenant's cache in SQLite over RPC", () => {
     }
   }, 60000);
 
+  it("flushes the dirty state of its start while documents keep changing, and keeps the rest for the next flush", async () => {
+    const { transport } = inProcess();
+    const cacheStore = createSqliteCacheStore(
+      (connection) => new RpcSqliteExecutor(transport, { scope: "tenant-f", connection, key: "abcd" }),
+      { encryptedAtRest: true },
+    );
+    const factory = new BaseMindooTenantFactory(new PersistentInMemoryStoreFactory(), new NodeCryptoAdapter(), undefined, cacheStore);
+    const tenant = (
+      await factory.createTenant({
+        tenantId: "rpc-tenant-f",
+        adminName: "CN=admin/O=test",
+        adminPassword: "adminpw",
+        userName: "CN=user/O=test",
+        userPassword: "userpw",
+      })
+    ).tenant as any;
+    try {
+      const db = (await tenant.openDB("busy", { autoIndexing: false })) as any;
+      const docs = await db.createDocuments(Array.from({ length: 5 }, (_, i) => ({ initialValues: { n: i } })));
+      await tenant.cacheManager.flush();
+      expect(db.hasDirtyState()).toBe(false);
+      const change = async (doc: any, n: number) =>
+        db.changeDoc(await db.getDocument(doc.getId()), (d: any) => {
+          d.getData().n = n;
+        });
+      await change(docs[0], 100);
+      await change(docs[1], 101);
+      expect(db.dirtyDocIds.size).toBe(2);
+      // Writes go on while the flush runs, as during a bulk import: a change
+      // while the documents are written, a new document while the metadata is.
+      const flushDoc = db.flushDirtyDocToCache.bind(db);
+      let changedDuring = false;
+      db.flushDirtyDocToCache = async (...args: unknown[]) => {
+        if (!changedDuring) {
+          changedDuring = true;
+          await change(docs[2], 102);
+        }
+        return flushDoc(...args);
+      };
+      // And a new document while the cursor walks over the local writes.
+      const store = db.store;
+      const scan = store.scanEntriesSince.bind(store);
+      let walkedDuring: string | null = null;
+      let walking = false;
+      const advance = db.advanceCursorPastLocalWrites.bind(db);
+      db.advanceCursorPastLocalWrites = () => {
+        walking = true;
+        return advance().finally(() => {
+          walking = false;
+        });
+      };
+      store.scanEntriesSince = async (...args: unknown[]) => {
+        if (walking && !walkedDuring) {
+          const [doc] = await db.createDocuments([{ initialValues: { n: -2 } }]);
+          walkedDuring = doc.getId();
+        }
+        return scan(...args);
+      };
+      const flushDocState = db.flushDocState.bind(db);
+      let createdDuring: string | null = null;
+      db.flushDocState = async (...args: unknown[]) => {
+        await flushDocState(...args);
+        if (!createdDuring) {
+          const [doc] = await db.createDocuments([{ initialValues: { n: -1 } }]);
+          createdDuring = doc.getId();
+        }
+      };
+      await tenant.cacheManager.flush();
+      // What changed meanwhile waits for the next flush.
+      expect([...db.dirtyDocIds]).toEqual([docs[2].getId()]);
+      expect(db.docStateDirty.has(createdDuring)).toBe(true);
+      expect(walkedDuring).not.toBeNull();
+      // Both new documents wait for the next walk.
+      expect(db.locallyIndexedEntryIds.size).toBe(2);
+      expect(db.hasDirtyState()).toBe(true);
+      store.scanEntriesSince = scan;
+      await tenant.cacheManager.flush();
+      expect(db.hasDirtyState()).toBe(false);
+      expect(db.docStateDirty.size).toBe(0);
+      const lastEntry = (await db.getStore().scanEntriesSince(null, 100000)).entries.at(-1);
+      expect(db.processedEntryCursor?.id).toBe(lastEntry.id);
+    } finally {
+      await tenant.disposeCacheManager?.();
+    }
+  }, 60000);
+
   it("keeps index, summary, full text and documents across a restart", async () => {
     const { transport, calls } = inProcess();
     const cacheStore = createSqliteCacheStore(
@@ -385,6 +472,168 @@ describe("a tenant's cache in SQLite over RPC", () => {
     expect(await reopened.query({ filter: v.eq(v.field("folder"), "Inbox"), sortBy: [{ field: "folder" }], limit: 5 })).toEqual(before);
     expect((await reopened.getFullTextIndex().search("dogs")).hits).toHaveLength(15);
     expect((await reopened.getDocument("m_7")).getData().subject).toBe("Mail number 7 about cats");
+    await tenant.disposeCacheManager?.();
+  }, 60000);
+
+  it("keeps a restored summary in its table while views over it update and build", async () => {
+    const { transport } = inProcess();
+    const cacheStore = createSqliteCacheStore(
+      (connection) => new RpcSqliteExecutor(transport, { scope: "tenant-v", connection, key: "abcd" }),
+      { collation: "root", encryptedAtRest: true },
+    );
+    const factory = new BaseMindooTenantFactory(new PersistentInMemoryStoreFactory(), new NodeCryptoAdapter(), undefined, cacheStore);
+    const tenant = (
+      await factory.createTenant({
+        tenantId: "rpc-tenant-v",
+        adminName: "CN=admin/O=test",
+        adminPassword: "adminpw",
+        userName: "CN=user/O=test",
+        userPassword: "userpw",
+      })
+    ).tenant as any;
+    const replaceCacheManager = () => {
+      const old = tenant.cacheManager;
+      if (old.timer) clearTimeout(old.timer);
+      old.disposed = true;
+      tenant.cacheManager = new CacheManager(old.getStore(), { flushIntervalMs: 60000 });
+    };
+    replaceCacheManager();
+    const viewSql = createNodeSqliteExecutor(new DatabaseSync(":memory:"));
+    const openView = async (db: any, id: string) => {
+      const builder = VirtualViewFactory.createView();
+      builder.addColumn(VirtualViewColumn.category("folder", { sorting: ColumnSorting.ASCENDING }));
+      builder.addColumn(VirtualViewColumn.sorted("subject", ColumnSorting.ASCENDING));
+      const view = await builder.withDB("main", db).build();
+      await view.useSqlStorage(viewSql, id, "v1");
+      let added = 0;
+      view.onDidUpdate((stats: { addedCount: number }) => {
+        added += stats.addedCount;
+      });
+      await view.update({ applyBatchSize: 7 });
+      await view.sqlSettled();
+      return { view, added: () => added };
+    };
+    const listing = async (nav: ViewNavigator) => {
+      nav.expandAll();
+      const out: string[] = [];
+      if (await nav.gotoFirst()) {
+        for (const entry of await nav.readEntries({ count: 1000, includeCurrent: true })) {
+          out.push(entry.isCategory() ? `[${String(entry.getCategoryValue())}] ${entry.getDescendantDocumentCount()}` : String(entry.getColumnValue("subject")));
+        }
+      }
+      return out;
+    };
+    const expected = (subjects: Map<string, { folder: string; subject: string }>) => {
+      const byFolder = new Map<string, string[]>();
+      for (const { folder, subject } of subjects.values()) byFolder.set(folder, [...(byFolder.get(folder) ?? []), subject]);
+      return [...byFolder.keys()].sort().flatMap((folder) => [`[${folder}] ${byFolder.get(folder)!.length}`, ...byFolder.get(folder)!.sort()]);
+    };
+
+    const db = await tenant.openDB("mail");
+    db.getSummaryStore({ include: ["folder", "subject"] });
+    const docs = new Map<string, { folder: string; subject: string }>();
+    await db.createDocuments(
+      Array.from({ length: 30 }, (_, i) => {
+        const values = { folder: i % 3 === 0 ? "Inbox" : "Sent", subject: `Mail ${String(i).padStart(2, "0")}` };
+        docs.set(`m_${i}`, values);
+        return { id: `m_${i}`, initialValues: values };
+      }),
+    );
+    const first = await openView(db, "folders");
+    expect(first.added()).toBe(30);
+    await tenant.cacheManager.flush();
+
+    // Restart: the summary comes back from its table without reading the rows.
+    replaceCacheManager();
+    tenant.databaseCache.clear();
+    const reopened = await tenant.openDB("mail");
+    const summary = reopened.getSummaryStore({ include: ["folder", "subject"] });
+    await reopened.changeDoc(await reopened.getDocument("m_1"), (d: any) => {
+      d.getData().subject = "Mail 01 (edited)";
+    });
+    docs.set("m_1", { folder: "Sent", subject: "Mail 01 (edited)" });
+    await reopened.changeDoc(await reopened.getDocument("m_2"), (d: any) => {
+      d.getData().folder = "Archive";
+    });
+    docs.set("m_2", { folder: "Archive", subject: "Mail 02" });
+    await reopened.deleteDocument("m_3");
+    docs.delete("m_3");
+    await reopened.createDocuments([{ id: "m_new", initialValues: { folder: "Inbox", subject: "Mail new" } }]);
+    docs.set("m_new", { folder: "Inbox", subject: "Mail new" });
+
+    // The stored view reads only what changed, from the table.
+    const resumed = await openView(reopened, "folders");
+    expect(summary.hasAllEntries()).toBe(false);
+    expect(resumed.added()).toBe(3);
+    expect(await listing(VirtualViewFactory.createNavigator(resumed.view).buildNavigator())).toEqual(expected(docs));
+
+    // A new view reads every row once, page by page, without loading them all.
+    const built = await openView(reopened, "folders-2");
+    expect(summary.hasAllEntries()).toBe(false);
+    expect(built.added()).toBe(30);
+    expect(await listing(VirtualViewFactory.createNavigator(built.view).buildNavigator())).toEqual(expected(docs));
+    await tenant.disposeCacheManager?.();
+  }, 60000);
+
+  it("keeps the summary of a persisted time-travel snapshot in the table, lists and purges it", async () => {
+    const { transport } = inProcess();
+    const cacheStore = createSqliteCacheStore(
+      (connection) => new RpcSqliteExecutor(transport, { scope: "tenant-tt", connection, key: "abcd" }),
+      { collation: "root", encryptedAtRest: true },
+    );
+    const factory = new BaseMindooTenantFactory(new PersistentInMemoryStoreFactory(), new NodeCryptoAdapter(), undefined, cacheStore);
+    const tenant = (
+      await factory.createTenant({
+        tenantId: "rpc-tenant-tt",
+        adminName: "CN=admin/O=test",
+        adminPassword: "adminpw",
+        userName: "CN=user/O=test",
+        userPassword: "userpw",
+      })
+    ).tenant as any;
+    const replaceCacheManager = () => {
+      const old = tenant.cacheManager;
+      if (old.timer) clearTimeout(old.timer);
+      old.disposed = true;
+      tenant.cacheManager = new CacheManager(old.getStore(), { flushIntervalMs: 60000 });
+    };
+    replaceCacheManager();
+    const summaryTable = cacheStore.getSummaryTable()!;
+    const v = createViewLanguage<Record<string, unknown>>();
+    // Queries go to SQL from the first row (not only for large summaries).
+    setSummarySqlMinEntries(0);
+
+    const db = await tenant.openDB("mail");
+    await db.createDocuments(Array.from({ length: 12 }, (_, i) => ({ id: `m_${i}`, initialValues: { folder: i % 3 === 0 ? "Inbox" : "Sent" } })));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const cutoff = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await db.createDocuments([{ id: "m_late", initialValues: { folder: "Inbox" } }]);
+
+    const snapshot = await tenant.openDB("mail", { timeTravelDate: cutoff, persistTimeTravelCache: true });
+    const prefix = snapshot.getCachePrefix();
+    await snapshot.getSummaryStore({ indexes: ["folder"] }).update();
+    expect(snapshot.getSummaryStore().getSize()).toBe(12);
+    await tenant.cacheManager.flush();
+    expect(await summaryTable.listKeys!(`${prefix}/`)).toEqual([`${prefix}/summary`]);
+    expect(await summaryTable.count(`${prefix}/summary`, { where: null, params: [], orderBy: null })).toBe(12);
+    expect(await tenant.listTimeTravelCacheDates("mail")).toEqual([cutoff]);
+
+    // After a restart the snapshot's summary comes back from the table, rows left there.
+    replaceCacheManager();
+    tenant.databaseCache.clear();
+    const reopened = await tenant.openDB("mail", { timeTravelDate: cutoff, persistTimeTravelCache: true });
+    const summary = reopened.getSummaryStore({ indexes: ["folder"] });
+    const inbox = await reopened.query({ filter: v.eq(v.field("folder"), "Inbox") });
+    expect(inbox.total).toBe(4);
+    const view = await reopened.queryView({ columns: [{ name: "folder", isCategory: true, sorting: "ascending" }] });
+    expect(summary.hasAllEntries()).toBe(false);
+    view.dispose();
+
+    // Purging the cutoff removes its rows.
+    await tenant.purgeTimeTravelCache("mail", cutoff);
+    expect(await summaryTable.listKeys!(`${prefix}/`)).toEqual([]);
+    expect(await tenant.listTimeTravelCacheDates("mail")).toEqual([]);
     await tenant.disposeCacheManager?.();
   }, 60000);
 });

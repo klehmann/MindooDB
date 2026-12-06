@@ -13,7 +13,12 @@ export {
   type MindooQueryRow,
   type MindooQueryCoverage,
   type MindooQueryResult,
+  type MindooAggregateRequest,
+  type MindooAggregateTotal,
+  type MindooAggregateGroup,
+  type MindooAggregateResult,
 } from "./types";
+export { executeAggregate } from "./executeAggregate";
 export { executeQuery } from "./executeQuery";
 export {
   extractJoinKey,
@@ -32,3 +37,4 @@ export {
   executeQueryLive,
   type MindooQuerySubscription,
 } from "./queryLive";
+export { queryAcross, type MindooQueryAcrossSource } from "./queryAcross";

@@ -29,6 +29,8 @@ import {
 } from "../indexing/summary/summarySql";
 import { buildSummaryEvaluationDoc } from "../indexing/summary/extractSummaryFields";
 import type { DocumentFullTextIndex } from "../indexing/fulltext/DocumentFullTextIndex";
+import type { FulltextSqlSource } from "../cache/FulltextTable";
+import type { SummaryTableSelect } from "../cache/SummaryTable";
 import {
   MindooQueryError,
   type MindooQuery,
@@ -48,6 +50,7 @@ import {
   projectFields,
   queryOrigin,
   type CandidateRow,
+  getSummarySqlMinEntries,
 } from "./queryInternals";
 import {
   hydrateQueryIncludes,
@@ -68,6 +71,39 @@ async function resolveTextClauseScores(
   query: ParsedMindooQuery,
   options?: MindooQueryOptions
 ): Promise<{ scores: Map<string, number>; index: DocumentFullTextIndex } | null> {
+  const index = await prepareTextIndex(db, query, options);
+  if (!index) {
+    return null;
+  }
+  return { scores: await searchTextScores(index, query), index };
+}
+
+/** The docId→score map of every match of the query's text clause. */
+async function searchTextScores(index: DocumentFullTextIndex, query: ParsedMindooQuery): Promise<Map<string, number>> {
+  const text = query.text!;
+  const hits = await index.searchHits(text.query, textSearchOptions(query));
+  const scores = new Map<string, number>();
+  for (const hit of hits) {
+    scores.set(hit.docId, hit.score);
+  }
+  return scores;
+}
+
+function textSearchOptions(query: ParsedMindooQuery) {
+  const text = query.text!;
+  return { fields: text.fields, prefix: text.prefix, fuzzy: text.fuzzy, combineWith: text.combineWith };
+}
+
+/**
+ * The full-text index for a query with a `text` clause, brought up to
+ * date; `null` without a text clause. Fails with `fulltext-not-enabled`
+ * when the database has no enabled full-text index.
+ */
+async function prepareTextIndex(
+  db: MindooDB,
+  query: ParsedMindooQuery,
+  options?: MindooQueryOptions
+): Promise<DocumentFullTextIndex | null> {
   const text = query.text;
   if (!text) {
     return null;
@@ -87,17 +123,7 @@ async function resolveTextClauseScores(
       "fulltext-not-enabled"
     );
   }
-  const hits = await index.searchHits(text.query, {
-    fields: text.fields,
-    prefix: text.prefix,
-    fuzzy: text.fuzzy,
-    combineWith: text.combineWith,
-  });
-  const scores = new Map<string, number>();
-  for (const hit of hits) {
-    scores.set(hit.docId, hit.score);
-  }
-  return { scores, index };
+  return index;
 }
 
 /**
@@ -110,7 +136,7 @@ async function resolveTextClauseScores(
  * used to come back as an empty result set with `coverage: "full"`, which
  * reads exactly like a correct query over data that isn't there.
  */
-function parseQuery(query: MindooQuery): ParsedMindooQuery {
+export function parseQuery(query: MindooQuery): ParsedMindooQuery {
   return {
     ...query,
     filter: parseFilter(query.filter, "Query filter"),
@@ -265,16 +291,7 @@ function sortAndPage(
   };
 }
 
-/**
- * Summaries with fewer entries are scanned in JavaScript: below this size a
- * scan is faster than the SQL round trips.
- */
-let summarySqlMinEntries = 2000;
-
-/** @internal For tests and benchmarks: summaries from this size on are queried in SQL. */
-export function setSummarySqlMinEntries(entries: number): void {
-  summarySqlMinEntries = entries;
-}
+export { setSummarySqlMinEntries } from "./queryInternals";
 
 type QueryPage = { rows: MindooQueryRow[]; total: number; paged: CandidateRow[]; nextCursor?: string };
 
@@ -299,15 +316,25 @@ async function selectWithSql(
   query: ParsedMindooQuery,
   sortKeys: MindooQuerySortKey[],
   idPrefixes: string[] | undefined,
-  toCandidate: (entry: DocumentSummaryEntry) => CandidateRow | null
+  toCandidate: (entry: DocumentSummaryEntry, textScore?: number) => CandidateRow | null,
+  text: FulltextSqlSource | null = null
 ): Promise<QueryPage | null> {
-  if (summary.getSize() < summarySqlMinEntries || typeof summary.syncTable !== "function") {
+  if (summary.getSize() < getSummarySqlMinEntries() || typeof summary.syncTable !== "function") {
     return null;
   }
   const table = await summary.syncTable();
   if (!table) {
     return null;
   }
+  // A text clause: the full-text matches join the rows in the same query,
+  // when the summary's connection sees the full-text tables.
+  if (text && (typeof table.selectRows !== "function" || typeof table.canJoin !== "function" || !(await table.canJoin(text.tables)))) {
+    return null;
+  }
+  const selectRows = async (select: SummaryTableSelect): Promise<Array<{ docId: string; score?: number }>> =>
+    text
+      ? table.selectRows!(key, { ...select, text })
+      : (await table.selectDocIds(key, select)).map((docId) => ({ docId }));
   const config = summary.getConfig();
   const sortFields = new Set(summary.getSortFields());
   const sqlContext = {
@@ -315,6 +342,7 @@ async function selectWithSql(
     isPlainField: (path: string) => !config.include.some((included) => included.startsWith(`${path}.`)),
     isSortField: (field: string) => sortFields.has(field),
     collation: table.collation,
+    textScore: text !== null,
   };
   const conditions: CompiledSqlCondition[] = [];
   if (idPrefixes) {
@@ -331,6 +359,7 @@ async function selectWithSql(
   // slower than the scan of the entries in memory.
   const leadingFields = new Set(config.indexes.map((index) => index[0]));
   const indexed =
+    text !== null ||
     idPrefixes !== undefined ||
     (filter?.pinned ?? []).some((field) => leadingFields.has(field)) ||
     (filterExact && sqlSortKeys !== null && sqlSortKeys.length > 0 && leadingFields.has(sqlSortKeys[0].key));
@@ -342,15 +371,15 @@ async function selectWithSql(
   const where = conditions.length > 0 ? conditions.map((c) => `(${c.sql})`).join(" AND ") : null;
   const params: SqliteValue[] = conditions.flatMap((c) => c.params);
 
-  const pageFromIds = async (ids: string[]): Promise<CandidateRow[]> => {
+  const pageFromIds = async (selected: Array<{ docId: string; score?: number }>): Promise<CandidateRow[]> => {
     // From memory, or from the table after a restore that left the rows there.
-    const entries = await summary.getEntries(ids);
+    const entries = await summary.getEntries(selected.map((row) => row.docId));
     const rows: CandidateRow[] = [];
-    for (const docId of ids) {
+    for (const { docId, score } of selected) {
       const entry = entries.get(docId);
       // Re-checked in JavaScript: a document that changed after the table
       // write is judged by its current entry.
-      const candidate = entry ? toCandidate(entry) : null;
+      const candidate = entry ? toCandidate(entry, score) : null;
       if (candidate) rows.push(candidate);
     }
     return rows;
@@ -361,12 +390,12 @@ async function selectWithSql(
       ? compileAfter(sqlSortKeys, decodeQueryCursor(query.after, sortKeys), table.collation)
       : null;
     if (query.after === undefined || after) {
-      const total = await table.count(key, { where, params, orderBy: null });
+      const total = await table.count(key, { where, params, orderBy: null, ...(text ? { text } : {}) });
       const offset = Math.max(0, query.offset ?? 0);
       const limit = query.limit === undefined ? undefined : Math.max(0, query.limit);
       const pageWhere = after ? (where ? `${where} AND (${after.sql})` : after.sql) : where;
       const pageParams = after ? [...params, ...after.params] : params;
-      const ids = await table.selectDocIds(key, {
+      const ids = await selectRows({
         where: pageWhere,
         params: pageParams,
         orderBy: compileOrderBy(sqlSortKeys),
@@ -384,43 +413,19 @@ async function selectWithSql(
     }
   }
 
-  const ids = await table.selectDocIds(key, { where, params, orderBy: null });
-  return sortAndPage(await pageFromIds(ids), query, sortKeys);
+  return sortAndPage(await pageFromIds(await selectRows({ where, params, orderBy: null })), query, sortKeys);
 }
 
 /**
- * Execute an ad-hoc query against the document summary buffer.
- *
- * Ensures the summary is up to date (passing through progress/cancellation
- * options), verifies that every referenced field is covered by the summary
- * configuration, then filters/sorts/pages the in-memory summary entries.
- * Documents are never materialized on this path.
- *
- * A `text` clause additionally restricts matches through the full-text
- * index (which is brought up to date first) and provides the relevance
- * score for `{ special: "textScore" }` sorting — the default ordering
- * when a `text` clause is present without an explicit `sortBy`.
+ * The checks a query on a summary passes before it runs (expressions,
+ * include shapes, field coverage, id-prefix scope). Returns the query's
+ * normalized id prefixes.
  */
-export async function executeQuery(
-  db: MindooDB,
+export async function checkSummaryQuery(
   summary: DocumentSummaryStore,
-  input: MindooQuery,
-  options?: MindooQueryOptions
-): Promise<MindooQueryResult> {
-  const query = parseQuery(input);
-  const expressions = collectQueryExpressions(query);
-
-  if (options?.allowFullScan) {
-    if (query.include) {
-      throw new MindooQueryError(
-        `Queries cannot combine allowFullScan with include lookups: includes are answered from the ` +
-        `summary buffer of every involved database, which is exactly what allowFullScan bypasses.`
-      );
-    }
-    validateQueryExpressions(expressions, true);
-    return executeFullScanQuery(db, query, expressions, options);
-  }
-
+  query: ParsedMindooQuery,
+  expressions: MindooDBAppExpression[] = collectQueryExpressions(query)
+): Promise<string[] | undefined> {
   validateQueryExpressions(expressions, false);
   if (query.include) {
     validateQueryIncludes(query.include);
@@ -462,7 +467,45 @@ export async function executeQuery(
     );
   }
 
-  const textMatch = await resolveTextClauseScores(db, query, options);
+  return idPrefixes;
+}
+
+/**
+ * Execute an ad-hoc query against the document summary buffer.
+ *
+ * Ensures the summary is up to date (passing through progress/cancellation
+ * options), verifies that every referenced field is covered by the summary
+ * configuration, then filters/sorts/pages the in-memory summary entries.
+ * Documents are never materialized on this path.
+ *
+ * A `text` clause additionally restricts matches through the full-text
+ * index (which is brought up to date first) and provides the relevance
+ * score for `{ special: "textScore" }` sorting — the default ordering
+ * when a `text` clause is present without an explicit `sortBy`.
+ */
+export async function executeQuery(
+  db: MindooDB,
+  summary: DocumentSummaryStore,
+  input: MindooQuery,
+  options?: MindooQueryOptions
+): Promise<MindooQueryResult> {
+  const query = parseQuery(input);
+  const expressions = collectQueryExpressions(query);
+
+  if (options?.allowFullScan) {
+    if (query.include) {
+      throw new MindooQueryError(
+        `Queries cannot combine allowFullScan with include lookups: includes are answered from the ` +
+        `summary buffer of every involved database, which is exactly what allowFullScan bypasses.`
+      );
+    }
+    validateQueryExpressions(expressions, true);
+    return executeFullScanQuery(db, query, expressions, options);
+  }
+
+  const idPrefixes = await checkSummaryQuery(summary, query, expressions);
+
+  const textIndex = await prepareTextIndex(db, query, options);
   if (options?.signal?.aborted) {
     throw new MindooQueryError("Query aborted while updating the full-text index.");
   }
@@ -475,14 +518,21 @@ export async function executeQuery(
   const origin = queryOrigin(db);
   const sortKeys = effectiveSortKeys(query);
 
-  /** The entry as a result candidate, or `null` when the query does not select it. */
-  const toCandidate = (entry: DocumentSummaryEntry): CandidateRow | null => {
+  /** Full-text scores of the matches, when they were searched apart from SQL. */
+  let textScores: Map<string, number> | null = null;
+
+  /**
+   * The entry as a result candidate, or `null` when the query does not
+   * select it. `sqlTextScore`: the entry's score from a query that joined
+   * the full-text matches in SQL.
+   */
+  const toCandidate = (entry: DocumentSummaryEntry, sqlTextScore?: number): CandidateRow | null => {
     if (idPrefixes && !matchesAnyDocIdPrefix(entry.docId, idPrefixes)) {
       return null;
     }
     let textScore: number | undefined;
-    if (textMatch) {
-      textScore = textMatch.scores.get(entry.docId);
+    if (textIndex) {
+      textScore = sqlTextScore ?? textScores?.get(entry.docId);
       if (textScore === undefined) {
         return null;
       }
@@ -513,7 +563,23 @@ export async function executeQuery(
     };
   };
 
-  let page = textMatch ? null : await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate);
+  let page: QueryPage | null;
+  if (!textIndex) {
+    page = await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate);
+  } else {
+    // Full-text matches, filter, order (also by score) and page in one SQL
+    // query when the index and the summary are tables of one database.
+    const source = await textIndex.sqlSource(query.text!.query, textSearchOptions(query));
+    page =
+      source === "none"
+        ? { rows: [], total: 0, paged: [] }
+        : source
+          ? await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, source)
+          : null;
+    if (!page) {
+      textScores = await searchTextScores(textIndex, query);
+    }
+  }
   if (!page) {
     await summary.ensureAllEntries?.();
     const candidates: CandidateRow[] = [];
@@ -527,7 +593,7 @@ export async function executeQuery(
   // Coverage is the minimum of the summary and full-text coverage: while
   // either side is still backfilling, results may be incomplete.
   let coverage: MindooQueryResult["coverage"] =
-    textMatch && textMatch.index.getCoverage() === "rebuilding"
+    textIndex && textIndex.getCoverage() === "rebuilding"
       ? "rebuilding"
       : summary.getCoverage();
 
