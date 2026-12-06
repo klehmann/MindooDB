@@ -335,6 +335,92 @@ describe("a tenant's cache in SQLite over RPC", () => {
     }
   }, 60000);
 
+  it("flushes the dirty state of its start while documents keep changing, and keeps the rest for the next flush", async () => {
+    const { transport } = inProcess();
+    const cacheStore = createSqliteCacheStore(
+      (connection) => new RpcSqliteExecutor(transport, { scope: "tenant-f", connection, key: "abcd" }),
+      { encryptedAtRest: true },
+    );
+    const factory = new BaseMindooTenantFactory(new PersistentInMemoryStoreFactory(), new NodeCryptoAdapter(), undefined, cacheStore);
+    const tenant = (
+      await factory.createTenant({
+        tenantId: "rpc-tenant-f",
+        adminName: "CN=admin/O=test",
+        adminPassword: "adminpw",
+        userName: "CN=user/O=test",
+        userPassword: "userpw",
+      })
+    ).tenant as any;
+    try {
+      const db = (await tenant.openDB("busy", { autoIndexing: false })) as any;
+      const docs = await db.createDocuments(Array.from({ length: 5 }, (_, i) => ({ initialValues: { n: i } })));
+      await tenant.cacheManager.flush();
+      expect(db.hasDirtyState()).toBe(false);
+      const change = async (doc: any, n: number) =>
+        db.changeDoc(await db.getDocument(doc.getId()), (d: any) => {
+          d.getData().n = n;
+        });
+      await change(docs[0], 100);
+      await change(docs[1], 101);
+      expect(db.dirtyDocIds.size).toBe(2);
+      // Writes go on while the flush runs, as during a bulk import: a change
+      // while the documents are written, a new document while the metadata is.
+      const flushDoc = db.flushDirtyDocToCache.bind(db);
+      let changedDuring = false;
+      db.flushDirtyDocToCache = async (...args: unknown[]) => {
+        if (!changedDuring) {
+          changedDuring = true;
+          await change(docs[2], 102);
+        }
+        return flushDoc(...args);
+      };
+      // And a new document while the cursor walks over the local writes.
+      const store = db.store;
+      const scan = store.scanEntriesSince.bind(store);
+      let walkedDuring: string | null = null;
+      let walking = false;
+      const advance = db.advanceCursorPastLocalWrites.bind(db);
+      db.advanceCursorPastLocalWrites = () => {
+        walking = true;
+        return advance().finally(() => {
+          walking = false;
+        });
+      };
+      store.scanEntriesSince = async (...args: unknown[]) => {
+        if (walking && !walkedDuring) {
+          const [doc] = await db.createDocuments([{ initialValues: { n: -2 } }]);
+          walkedDuring = doc.getId();
+        }
+        return scan(...args);
+      };
+      const flushDocState = db.flushDocState.bind(db);
+      let createdDuring: string | null = null;
+      db.flushDocState = async (...args: unknown[]) => {
+        await flushDocState(...args);
+        if (!createdDuring) {
+          const [doc] = await db.createDocuments([{ initialValues: { n: -1 } }]);
+          createdDuring = doc.getId();
+        }
+      };
+      await tenant.cacheManager.flush();
+      // What changed meanwhile waits for the next flush.
+      expect([...db.dirtyDocIds]).toEqual([docs[2].getId()]);
+      expect(db.docStateDirty.has(createdDuring)).toBe(true);
+      expect(walkedDuring).not.toBeNull();
+      // Both new documents wait for the next walk.
+      expect(db.locallyIndexedEntryIds.size).toBe(2);
+      expect(db.hasDirtyState()).toBe(true);
+      store.scanEntriesSince = scan;
+      await tenant.cacheManager.flush();
+      expect(db.hasDirtyState()).toBe(false);
+      expect(db.docStateDirty.size).toBe(0);
+      const lastEntry = (await db.getStore().scanEntriesSince(null, 100000)).entries.at(-1);
+      expect(db.processedEntryCursor?.id).toBe(lastEntry.id);
+    } finally {
+      await tenant.disposeCacheManager?.();
+    }
+  }, 60000);
+
   it("keeps index, summary, full text and documents across a restart", async () => {
     const { transport, calls } = inProcess();
     const cacheStore = createSqliteCacheStore(

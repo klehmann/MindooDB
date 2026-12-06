@@ -339,6 +339,12 @@ const ATTACHMENT_WRITE_BATCH_BYTES = 16 * 1024 * 1024;
 const ATTACHMENT_WRITE_RETRY_DELAYS_MS = [50, 250, 1000];
 const DEFAULT_ATTACHMENT_STREAM_BATCH_SIZE = 4;
 const DEFAULT_SNAPSHOT_MIN_CHANGES = 100;
+/**
+ * Entries per store read of the cursor walk over local writes: their
+ * metadata only, and few round trips, which wait behind the writes of a bulk
+ * import.
+ */
+const CURSOR_WALK_PAGE = 5000;
 const DEFAULT_SNAPSHOT_COOLDOWN_MS = 10 * 60 * 1000;
 const DEFAULT_MAX_CACHED_DOCS = 128;
 /**
@@ -1170,6 +1176,14 @@ export class BaseMindooDB implements MindooDB {
   /** Whether the setup document was already probed for FTS auto-activation. */
   private fulltextSetupProbed: boolean = false;
   private dirtyDocIds: Set<string> = new Set();
+  /**
+   * The dirty documents a running {@link flushToCache} took over, until it
+   * has written them (see there). Documents changed meanwhile go into a new
+   * {@link dirtyDocIds} for the next flush.
+   */
+  private flushingDocIds: Set<string> | null = null;
+  /** Set by {@link flushToCache}: the following clearDirty keeps what got dirty during the flush. */
+  private flushHandledDirty = false;
   /**
    * Per-document counter bumped by {@link updateIndex}, i.e. whenever new
    * entries of a document are indexed. A materialization compares it before
@@ -2677,10 +2691,15 @@ export class BaseMindooDB implements MindooDB {
   }
 
   clearDirty(): void {
-    this.dirtyDocIds.clear();
-    this.cacheMetaDirty = false;
-    // Safe to use the sync eviction here: a successful flush has just
-    // drained `dirtyDocIds`, so there is nothing left to flush-before-evict.
+    if (this.flushHandledDirty) {
+      // Follow-up of a flush that took its snapshot of the dirty state:
+      // anything dirty now changed during the flush and must stay dirty.
+      this.flushHandledDirty = false;
+    } else {
+      this.dirtyDocIds.clear();
+      this.cacheMetaDirty = false;
+    }
+    // The sync eviction skips documents that are still dirty.
     this.evictCleanCachedDocsIfNeeded();
   }
 
@@ -2769,7 +2788,7 @@ export class BaseMindooDB implements MindooDB {
         continue;
       }
 
-      if (store && prefix && this.dirtyDocIds.has(docId)) {
+      if (store && prefix && (this.dirtyDocIds.has(docId) || this.flushingDocIds?.has(docId))) {
         const internal = this.docCache.get(docId);
         if (internal) {
           try {
@@ -2784,13 +2803,14 @@ export class BaseMindooDB implements MindooDB {
 
       this.docCache.delete(docId);
       this.dirtyDocIds.delete(docId);
+      this.flushingDocIds?.delete(docId);
     }
   }
 
   /**
-   * Synchronous eviction variant used after the periodic flush has
-   * already drained `dirtyDocIds`. No L2 work is required because there
-   * are no dirty docs left to persist.
+   * Synchronous eviction variant used after the periodic flush. It does no
+   * L2 work, so documents that are still dirty (changed during that flush)
+   * stay cached for the next one.
    */
   private evictCleanCachedDocsIfNeeded(protectedDocIds?: Set<string>): void {
     if (this.docCache.size <= this.maxCachedDocs) {
@@ -2801,11 +2821,10 @@ export class BaseMindooDB implements MindooDB {
       if (this.docCache.size <= this.maxCachedDocs) {
         break;
       }
-      if (protectedDocIds?.has(docId)) {
+      if (protectedDocIds?.has(docId) || this.dirtyDocIds.has(docId) || this.flushingDocIds?.has(docId)) {
         continue;
       }
       this.docCache.delete(docId);
-      this.dirtyDocIds.delete(docId);
     }
   }
 
@@ -2816,27 +2835,50 @@ export class BaseMindooDB implements MindooDB {
     const prefix = this.getCachePrefix();
     let written = 0;
 
-    for (const docId of this.dirtyDocIds) {
-      const internal = this.docCache.get(docId);
-      if (!internal) continue;
+    // Take the dirty state as it is now. Documents that change while this
+    // flush runs are the next flush's: iterating the live set instead would
+    // follow a bulk import and reach the metadata (and the cursor) only once
+    // the writes pause.
+    const docIds = this.dirtyDocIds;
+    this.dirtyDocIds = new Set();
+    this.flushingDocIds = docIds;
+    this.flushHandledDirty = true;
+    try {
+      for (const docId of docIds) {
+        const internal = this.docCache.get(docId);
+        if (!internal) continue;
 
-      await this.flushDirtyDocToCache(store, prefix, docId, internal);
+        await this.flushDirtyDocToCache(store, prefix, docId, internal);
+        written++;
+      }
+
+      await this.advanceCursorPastLocalWrites();
+
+      // Write metadata: rows of changed documents when the cache store has a
+      // doc-state table, otherwise the whole checkpoint. Both take the state
+      // as it is before their first await, so what changes from here on is
+      // the next flush's.
+      this.cacheMetaDirty = false;
+      const docStateTable = this.getDocStateTableFor(store);
+      if (docStateTable) {
+        await this.flushDocState(store, docStateTable, prefix);
+      } else {
+        const meta = this.exportMetadataCheckpoint();
+        await store.put("db-meta", prefix, meta);
+        this.docStateDirty.clear();
+      }
       written++;
+    } catch (error) {
+      // Written again by the next flush.
+      for (const docId of docIds) {
+        if (this.docCache.has(docId)) this.dirtyDocIds.add(docId);
+      }
+      this.cacheMetaDirty = true;
+      this.flushHandledDirty = false;
+      throw error;
+    } finally {
+      this.flushingDocIds = null;
     }
-
-    await this.advanceCursorPastLocalWrites();
-
-    // Write metadata: rows of changed documents when the cache store has a
-    // doc-state table, otherwise the whole checkpoint.
-    const docStateTable = this.getDocStateTableFor(store);
-    if (docStateTable) {
-      await this.flushDocState(store, docStateTable, prefix);
-    } else {
-      const meta = this.exportMetadataCheckpoint();
-      await store.put("db-meta", prefix, meta);
-      this.docStateDirty.clear();
-    }
-    written++;
 
     return written;
   }
@@ -2868,10 +2910,13 @@ export class BaseMindooDB implements MindooDB {
       return;
     }
     const run = (async () => {
+      // At most the entries written before this walk: during a bulk import
+      // the writer keeps adding more, and a walk that followed it would hold
+      // the flush (and the cursor) until the writes pause.
+      let budget = this.locallyIndexedEntryIds.size;
       let cursor = this.processedEntryCursor;
-      let advanced = false;
-      while (this.locallyIndexedEntryIds.size > 0) {
-        const page = await this.store.scanEntriesSince!(cursor, 1000);
+      while (budget > 0) {
+        const page = await this.store.scanEntriesSince!(cursor, Math.min(CURSOR_WALK_PAGE, budget));
         let blocked = false;
         for (const entry of page.entries) {
           if (!this.isIndexedLocalEntry(entry) || entry.receiptOrder === undefined) {
@@ -2881,15 +2926,16 @@ export class BaseMindooDB implements MindooDB {
           this.locallyIndexedEntryIds.delete(entry.id);
           this.locallyAppliedEntryIds.delete(entry.id);
           cursor = { receiptOrder: entry.receiptOrder, id: entry.id };
-          advanced = true;
+          budget--;
+        }
+        if (cursor !== this.processedEntryCursor) {
+          // Kept page by page, so a long walk shows its progress.
+          this.processedEntryCursor = cursor;
+          this.cacheMetaDirty = true;
         }
         if (blocked || !page.hasMore || page.entries.length === 0) {
           break;
         }
-      }
-      if (advanced) {
-        this.processedEntryCursor = cursor;
-        this.cacheMetaDirty = true;
       }
     })();
     this.syncStoreChangesInFlight = run.finally(() => {
