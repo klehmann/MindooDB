@@ -21,6 +21,7 @@ import { SqliteLocalCacheStore } from "../core/cache/SqliteLocalCacheStore";
 import type { SqliteExecutor } from "../core/appendonlystores/sqlite/SqliteDriver";
 import { createSqliteCacheStore } from "../core/cache/createSqliteCacheStore";
 import { BaseMindooTenantFactory } from "../core/BaseMindooTenantFactory";
+import { BaseMindooDB } from "../core/BaseMindooDB";
 import { InMemoryContentAddressedStore } from "../core/appendonlystores/InMemoryContentAddressedStore";
 import { CacheManager } from "../core/cache/CacheManager";
 import { StoreKind, type ContentAddressedStoreFactory, type CreateStoreResult, type OpenStoreOptions } from "../core/types";
@@ -278,6 +279,60 @@ describe("a tenant's cache in SQLite over RPC", () => {
     await third.update();
     expect(third.getSize()).toBe(built);
     await tenant.disposeCacheManager?.();
+  }, 60000);
+
+  it("keeps only a bounded automerge-hash lookup and loads evicted documents from the store", async () => {
+    const { transport } = inProcess();
+    const cacheStore = createSqliteCacheStore(
+      (connection) => new RpcSqliteExecutor(transport, { scope: "tenant-z", connection, key: "abcd" }),
+      { encryptedAtRest: true },
+    );
+    const factory = new BaseMindooTenantFactory(new PersistentInMemoryStoreFactory(), new NodeCryptoAdapter(), undefined, cacheStore);
+    const tenant = (
+      await factory.createTenant({
+        tenantId: "rpc-tenant-z",
+        adminName: "CN=admin/O=test",
+        adminPassword: "adminpw",
+        userName: "CN=user/O=test",
+        userPassword: "userpw",
+      })
+    ).tenant as any;
+    const DB = BaseMindooDB as any;
+    const limit = DB.HASH_LOOKUP_DOC_LIMIT;
+    DB.HASH_LOOKUP_DOC_LIMIT = 8;
+    try {
+      const db = await tenant.openDB("bounded", { autoIndexing: false });
+      const docs = await db.createDocuments(Array.from({ length: 40 }, (_, i) => ({ initialValues: { n: i } })));
+      // Trimmed on flush, after the cursor moved past the local writes.
+      await tenant.cacheManager.flush();
+      expect((db as any).locallyIndexedEntryIds.size).toBe(0);
+      expect((db as any).automergeHashToEntryId.size).toBeLessThanOrEqual(8);
+      // Changing documents whose lookup was dropped: their parents come from the store.
+      for (const doc of docs.slice(0, 20)) {
+        await db.changeDoc(await db.getDocument(doc.getId()), (d: any) => {
+          d.getData().n = d.getData().n + 1000;
+        });
+      }
+      await tenant.cacheManager.flush();
+      expect((db as any).locallyIndexedEntryIds.size).toBe(0);
+      expect((db as any).automergeHashToEntryId.size).toBeLessThanOrEqual(8);
+      for (const [i, doc] of docs.entries()) {
+        const loaded = await db.getDocument(doc.getId());
+        expect(loaded.getData().n).toBe(i < 20 ? i + 1000 : i);
+      }
+      // The store cursor moved past all local writes, so a reopen reads nothing again.
+      const cursor = (db as any).processedEntryCursor;
+      const lastEntry = (await db.getStore().scanEntriesSince(null, 100000)).entries.at(-1);
+      expect(cursor?.id).toBe(lastEntry.id);
+      // Each changed document has its create entry as the parent of the change.
+      const entries = await db.getStore().findNewEntriesForDoc([], docs[0].getId());
+      const change = entries.find((entry: any) => entry.entryType === "doc_change");
+      const create = entries.find((entry: any) => entry.entryType === "doc_create");
+      expect(change.dependencyIds).toEqual([create.id]);
+    } finally {
+      DB.HASH_LOOKUP_DOC_LIMIT = limit;
+      await tenant.disposeCacheManager?.();
+    }
   }, 60000);
 
   it("keeps index, summary, full text and documents across a restart", async () => {

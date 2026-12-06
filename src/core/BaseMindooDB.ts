@@ -1010,6 +1010,27 @@ export class BaseMindooDB implements MindooDB {
   // Index: automergeHash -> entryId for each document
   // Used for resolving Automerge dependency hashes to entry IDs
   private automergeHashToEntryId: Map<string, Map<string, string>> = new Map(); // Map<docId, Map<automergeHash, entryId>>
+  /**
+   * Documents whose automerge-hash lookup stays in memory when the cache keeps
+   * document state as rows: the lookup is then not part of the checkpoint and
+   * comes back per document from the store (ensureAutomergeDepsResolved).
+   * Without a bound it held every document written or read (~350 bytes
+   * each, 350 MB at 1M documents).
+   */
+  private static HASH_LOOKUP_DOC_LIMIT = 4096;
+  /**
+   * Entries of {@link locallyIndexedEntryIds} whose change is in the
+   * materialized document (its hash was registered for it): what
+   * isIndexedLocalEntry needs, kept apart from the bounded lookup.
+   */
+  private locallyAppliedEntryIds = new Set<string>();
+  /**
+   * Entries registered in the lookup since the last local write: a local
+   * write may register its change before the entry is written (and the
+   * lookup may drop the document in between). Cleared on every local write
+   * and after sync runs.
+   */
+  private registeredSinceLocalWrite = new Set<string>();
   private logger: Logger;
   private performanceCallback?: PerformanceCallback;
 
@@ -2858,6 +2879,7 @@ export class BaseMindooDB implements MindooDB {
             break;
           }
           this.locallyIndexedEntryIds.delete(entry.id);
+          this.locallyAppliedEntryIds.delete(entry.id);
           cursor = { receiptOrder: entry.receiptOrder, id: entry.id };
           advanced = true;
         }
@@ -2887,8 +2909,7 @@ export class BaseMindooDB implements MindooDB {
     if (!this.isDocumentReplayEntry(entry)) {
       return true;
     }
-    const parsed = parseDocEntryId(entry.id);
-    return parsed !== null && this.getEntryIdForAutomergeHash(entry.docId, parsed.automergeHash) === entry.id;
+    return this.locallyAppliedEntryIds.has(entry.id);
   }
 
   /**
@@ -3422,6 +3443,7 @@ export class BaseMindooDB implements MindooDB {
       if (checkpoint.processedEntryIds) {
         this.processedEntryIds = checkpoint.processedEntryIds;
       }
+      this.locallyAppliedEntryIds.clear();
       this.locallyIndexedEntryIds = new Set(
         Array.isArray(checkpoint.locallyIndexedEntryIds)
           ? checkpoint.locallyIndexedEntryIds.filter(
@@ -3624,6 +3646,13 @@ export class BaseMindooDB implements MindooDB {
             docId,
             new Map(Object.entries(inner)),
           );
+        }
+      }
+      // Local writes the restored lookup shows as applied (see isIndexedLocalEntry).
+      for (const entryId of this.locallyIndexedEntryIds) {
+        const parsed = parseDocEntryId(entryId);
+        if (parsed && this.automergeHashToEntryId.get(parsed.docId)?.get(parsed.automergeHash) === entryId) {
+          this.locallyAppliedEntryIds.add(entryId);
         }
       }
 
@@ -4300,7 +4329,12 @@ export class BaseMindooDB implements MindooDB {
     await this.store.putEntries(entries);
     for (const entry of entries) {
       this.locallyIndexedEntryIds.add(entry.id);
+      // The change may be registered before the entry is written.
+      if (this.registeredSinceLocalWrite.has(entry.id)) {
+        this.locallyAppliedEntryIds.add(entry.id);
+      }
     }
+    this.registeredSinceLocalWrite.clear();
   }
 
   /**
@@ -4312,10 +4346,46 @@ export class BaseMindooDB implements MindooDB {
     automergeHash: string,
     entryId: string,
   ): void {
-    if (!this.automergeHashToEntryId.has(docId)) {
-      this.automergeHashToEntryId.set(docId, new Map());
+    let docIndex = this.automergeHashToEntryId.get(docId);
+    if (!docIndex) {
+      docIndex = new Map();
+      this.automergeHashToEntryId.set(docId, docIndex);
+      if (this.automergeHashToEntryId.size > BaseMindooDB.HASH_LOOKUP_DOC_LIMIT && this.hashLookupIsBounded()) {
+        // Least recently used first (see getEntryIdForAutomergeHash).
+        this.automergeHashToEntryId.delete(this.automergeHashToEntryId.keys().next().value!);
+      }
     }
-    this.automergeHashToEntryId.get(docId)!.set(automergeHash, entryId);
+    docIndex.set(automergeHash, entryId);
+    if (this.locallyIndexedEntryIds.has(entryId)) {
+      this.locallyAppliedEntryIds.add(entryId);
+    } else {
+      this.registeredSinceLocalWrite.add(entryId);
+    }
+  }
+
+  /**
+   * Whether the automerge-hash lookup may drop documents: only when the
+   * cache keeps document state as rows, so the lookup is not persisted in
+   * the checkpoint and is loaded per document from the store on demand.
+   */
+  private hashLookupIsBounded(): boolean {
+    const cacheStore = this.cacheManager?.getStore();
+    return cacheStore ? this.getDocStateTableFor(cacheStore) !== null : false;
+  }
+
+  /** Loads the automerge-hash lookup of `docId` from the store if it is not in memory. */
+  private async ensureHashLookupLoaded(docId: string): Promise<void> {
+    if (!this.automergeHashToEntryId.has(docId)) {
+      await this.hydrateAutomergeHashMappingsFromStore(docId);
+    }
+  }
+
+  /** Forgets the locally written entries of a document (purge, reset). */
+  private forgetLocalEntriesOf(docId: string): void {
+    const prefix = `${docId}_`;
+    for (const entryId of this.locallyAppliedEntryIds) {
+      if (entryId.startsWith(prefix)) this.locallyAppliedEntryIds.delete(entryId);
+    }
   }
 
   private registerAutomergeHashMappingIfAbsent(
@@ -4354,6 +4424,11 @@ export class BaseMindooDB implements MindooDB {
   ): string | null {
     const docIndex = this.automergeHashToEntryId.get(docId);
     if (docIndex) {
+      if (this.automergeHashToEntryId.size > 64) {
+        // Recently used documents stay longest (see registerAutomergeHashMapping).
+        this.automergeHashToEntryId.delete(docId);
+        this.automergeHashToEntryId.set(docId, docIndex);
+      }
       return docIndex.get(automergeHash) || null;
     }
     return null;
@@ -4372,7 +4447,7 @@ export class BaseMindooDB implements MindooDB {
       const entryId = this.getEntryIdForAutomergeHash(docId, hash);
       if (entryId) {
         entryIds.push(entryId);
-      } else {
+      } else if (this.automergeHashToEntryId.has(docId)) {
         this.logger.warn(
           `Could not resolve automerge hash ${hash} to entry ID for doc ${docId}`,
         );
@@ -4937,6 +5012,7 @@ export class BaseMindooDB implements MindooDB {
     this.dirtyDocIds.delete(docId);
     this.forgetL2Record(docId);
     this.automergeHashToEntryId.delete(docId);
+    this.forgetLocalEntriesOf(docId);
     this.forgetScannedEntryMetadata(docId);
     // Plaintext summary values must not outlive the purge either.
     this.summaryStore?.removeDocument(docId);
@@ -5525,6 +5601,7 @@ export class BaseMindooDB implements MindooDB {
     this.processedEntryIds = [];
     this.processedEntryCursor = null;
     this.locallyIndexedEntryIds.clear();
+    this.locallyAppliedEntryIds.clear();
     this.nextChangeSeq = 1;
     // A new numbering: cursors of the old one start over (see changeFeedEpoch).
     this.changeFeedEpoch = generateRandomUuid();
@@ -6020,7 +6097,9 @@ export class BaseMindooDB implements MindooDB {
     }
     for (const entryMeta of newEntryMetadata) {
       this.locallyIndexedEntryIds.delete(entryMeta.id);
+      this.locallyAppliedEntryIds.delete(entryMeta.id);
     }
+    this.registeredSinceLocalWrite.clear();
     this.processedEntryCursor = nextCursor;
     this.cacheMetaDirty = true;
     this.cacheManager?.markDirty();
@@ -12874,6 +12953,8 @@ export class BaseMindooDB implements MindooDB {
     const incomingChanges = patch.changes.map(
       (change) => new Uint8Array(change),
     );
+    // Which changes are stored already: the lookup must be in memory for that.
+    await this.ensureHashLookupLoaded(docId);
     const changesToPersist = incomingChanges.filter((changeBytes) => {
       const hash = Automerge.decodeChange(changeBytes).hash;
       return this.getEntryIdForAutomergeHash(docId, hash) === null;
