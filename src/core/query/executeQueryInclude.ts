@@ -12,6 +12,9 @@ import {
 } from "../expressions";
 import type { DocumentSummaryStore } from "../indexing/summary/DocumentSummaryStore";
 import { buildSummaryEvaluationDoc, getSummaryFieldValue } from "../indexing/summary/extractSummaryFields";
+import type { DocumentSummaryEntry } from "../indexing/summary/types";
+import { compileJoinKeyConditions, compileSummaryFilter } from "../indexing/summary/summarySql";
+import type { SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
 import {
   MindooQueryError,
   DEFAULT_INCLUDE_LIMIT,
@@ -25,6 +28,7 @@ import {
 import {
   compareCandidates,
   computeSortValues,
+  getSummarySqlMinEntries,
   mergeCoverage,
   projectFields,
   queryOrigin,
@@ -487,8 +491,6 @@ export async function hydrateQueryIncludes(params: {
     }
 
     await childSummary.update(options);
-    // The lookup scans every entry of the child summary.
-    await childSummary.ensureAllEntries?.();
     assertNotAborted(options, label);
     coverage = mergeCoverage(coverage, childSummary.getCoverage());
 
@@ -511,7 +513,20 @@ export async function hydrateQueryIncludes(params: {
       const origin = queryOrigin(childDb);
       const sortKeys = includeSortKeys(include);
 
-      for (const entry of childSummary.getAllEntries()) {
+      // The children the keys can reach: looked up (by id, or in the
+      // summary table), or else every entry of the child summary.
+      let entries: Iterable<DocumentSummaryEntry> | null = await lookUpIncludeChildren(
+        childSummary,
+        plan,
+        [...parentsByKey.keys()]
+      );
+      if (!entries) {
+        await childSummary.ensureAllEntries?.();
+        entries = childSummary.getAllEntries();
+      }
+      assertNotAborted(options, label);
+
+      for (const entry of entries) {
         const evaluationDoc = buildSummaryEvaluationDoc(entry.fields, entry.lastModified);
         const matchedKeys = joinValuesOf(
           readChildJoinValue(entry.docId, evaluationDoc, plan.child)
@@ -569,6 +584,64 @@ export async function hydrateQueryIncludes(params: {
   }
 
   return coverage;
+}
+
+/**
+ * The child entries the join keys can reach, without reading every entry:
+ * by document id, or with SQL on the summary table for a field (the keys,
+ * also inside lists, plus what SQL can tell of the residual filter). The
+ * entries may include more than the join matches; the caller checks each.
+ * `null` when only a scan answers it (no table, a small summary, a nested
+ * field or keys SQL cannot express).
+ */
+async function lookUpIncludeChildren(
+  childSummary: DocumentSummaryStore,
+  plan: JoinKeyPlan,
+  keys: unknown[]
+): Promise<DocumentSummaryEntry[] | null> {
+  if (typeof childSummary.getEntries !== "function") {
+    return null;
+  }
+  if (plan.child.kind === "docId") {
+    const ids = keys.filter((key): key is string => typeof key === "string");
+    return [...(await childSummary.getEntries(ids)).values()];
+  }
+  if (typeof childSummary.syncTable !== "function" || childSummary.getSize() < getSummarySqlMinEntries()) {
+    return null;
+  }
+  const config = childSummary.getConfig();
+  const path = plan.child.path;
+  // A configured nested path below the field builds an object there.
+  if (config.include.some((included) => included.startsWith(`${path}.`))) {
+    return null;
+  }
+  const lookups = compileJoinKeyConditions(path, keys);
+  if (!lookups) {
+    return null;
+  }
+  const table = await childSummary.syncTable();
+  if (!table) {
+    return null;
+  }
+  const sortFields = new Set(childSummary.getSortFields());
+  const residual = plan.residualFilter
+    ? compileSummaryFilter(plan.residualFilter, {
+        isPlainField: (field: string) => !config.include.some((included) => included.startsWith(`${field}.`)),
+        isSortField: (field: string) => sortFields.has(field),
+        collation: table.collation,
+      })
+    : null;
+  const narrowing = residual && residual.sql !== "1" ? residual : null;
+  const key = childSummary.getCachePrefix();
+  const ids = new Set<string>();
+  for (const lookup of lookups) {
+    const where = narrowing ? `(${lookup.sql}) AND (${narrowing.sql})` : lookup.sql;
+    const params: SqliteValue[] = narrowing ? [...lookup.params, ...narrowing.params] : lookup.params;
+    for (const docId of await table.selectDocIds(key, { where, params, orderBy: null })) {
+      ids.add(docId);
+    }
+  }
+  return [...(await childSummary.getEntries([...ids])).values()];
 }
 
 /**
