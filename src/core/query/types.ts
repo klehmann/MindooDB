@@ -221,6 +221,12 @@ export interface MindooQueryRow<TIncludes extends MindooQueryIncludeSlots = Mind
    */
   textScore?: number;
   /**
+   * The source a row comes from, in a query across several databases
+   * (`queryAcross`): the source's `origin`. Absent in single-database
+   * queries.
+   */
+  origin?: string;
+  /**
    * Related rows from the query's {@link MindooQuery.include} lookups.
    * Absent when the query had no `include`, so results of plain queries
    * keep exactly the shape they always had.
