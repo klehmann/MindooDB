@@ -131,6 +131,12 @@ export function withDocStateTable(
 const SNAPSHOT_MIN_ROWS = 2000;
 /** Rows written since the snapshot before a new one is taken (at least; or 10 %). */
 const SNAPSHOT_MIN_CHANGED = 1000;
+/**
+ * At most this many rows written since the snapshot: an open reads them one
+ * by one after the snapshot (about 25 µs each in the browser on OPFS), so
+ * 10 % of a million documents cost 2.5 s on every open.
+ */
+const SNAPSHOT_MAX_CHANGED = 25000;
 
 function decodeRow(row: Record<string, unknown>): DocStateRow {
   const flags = Number(row.flags);
@@ -266,6 +272,8 @@ export interface SqliteDocStateTableOptions {
   snapshotMinRows?: number;
   /** Rows written since the snapshot before a new one is taken: at least this many (default 1000) and 10 %. */
   snapshotMinChanged?: number;
+  /** ... but at most this many (default 25000): rows newer than the snapshot cost every open. */
+  snapshotMaxChanged?: number;
 }
 
 /**
@@ -291,10 +299,12 @@ export class SqliteDocStateTable implements DocStateTable {
     this.insertBatchRows = Math.max(1, options.insertBatchRows ?? 50);
     this.snapshotMinRows = options.snapshotMinRows ?? SNAPSHOT_MIN_ROWS;
     this.snapshotMinChanged = options.snapshotMinChanged ?? SNAPSHOT_MIN_CHANGED;
+    this.snapshotMaxChanged = options.snapshotMaxChanged ?? SNAPSHOT_MAX_CHANGED;
   }
 
   private readonly snapshotMinRows: number;
   private readonly snapshotMinChanged: number;
+  private readonly snapshotMaxChanged: number;
 
   private init(): Promise<void> {
     if (!this.initialized) {
@@ -363,7 +373,7 @@ CREATE TABLE IF NOT EXISTS ${p}doc_state_pack_changes (
   wantsSnapshot(dbKey: string, rowCount: number): boolean {
     if (rowCount < this.snapshotMinRows) return false;
     const state = this.packState.get(dbKey);
-    return !state || state.changed > Math.max(this.snapshotMinChanged, rowCount * 0.1);
+    return !state || state.changed > Math.max(this.snapshotMinChanged, Math.min(rowCount * 0.1, this.snapshotMaxChanged));
   }
 
   async readSnapshot(dbKey: string): Promise<DocStateRow[] | null> {

@@ -3395,6 +3395,13 @@ export class BaseMindooDB implements MindooDB {
           (await this.readAllDocStateRows(docStateTable!, prefix));
         this.docStateReplaceAll = false;
         this.docStateLegacyMetaPresent = false;
+        if (docStateTable!.wantsSnapshot?.(prefix, docStateRows.length)) {
+          // Many rows were written since the packed snapshot (or there is
+          // none): every open reads them one by one. Flush soon, which packs
+          // them, instead of waiting for the next change.
+          this.cacheMetaDirty = true;
+          this.cacheManager?.markDirty();
+        }
       }
       this.docStateDirty.clear();
       if (checkpoint.version !== 2) {
