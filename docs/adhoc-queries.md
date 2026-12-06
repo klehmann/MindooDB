@@ -17,6 +17,7 @@ iterateChangesSince (cursor, tombstones)
 DocumentSummaryStore          ← per-document map of queryable field values,
         │                       encrypted persistence, resumable backfill
         ├────────────► db.query()        ad-hoc filter/sort/paging
+        ├────────────► db.aggregate()    facets and totals per group
         ├────────────► db.queryView()    ephemeral VirtualViews, dynamic re-sort
         └────────────► db.queryLive()    live queries (reactive)
 db.addChangeListener()        ← coalesced change events feeding live views/queries
@@ -647,6 +648,91 @@ the tenant KeyBag during the scan — but costs a full document scan plus per-do
 decryption — **expensive by design**, intended for one-off/administrative queries,
 not for UI code paths.
 
+### Facets and totals: `db.aggregate()`
+
+For filter bars with counts ("Open 12 · Done 40"), dashboards or "revenue per
+region", building a view only to read its category totals is overkill.
+`db.aggregate()` groups the matching documents by the values of one or more
+fields — like SQL `GROUP BY` — and returns the document count plus named
+totals per group:
+
+```typescript
+const { groups, total, coverage } = await db.aggregate({
+  filter: v.eq(v.field("type"), "deal"),     // as in db.query(); formula text works too
+  groupBy: ["region"],
+  totals: {
+    revenue: { op: "sum", field: "amount" },
+    average: { op: "avg", field: "amount" },
+    withAmount: { op: "count", field: "amount" },
+  },
+  orderBy: "count",            // or "key" (default)
+  direction: "descending",
+  limit: 10,                   // first 10 groups after ordering
+});
+// groups: [{ key: ["Nord"], count: 120, totals: { revenue: 5400, average: 45, withAmount: 120 } }, …]
+// total:  matching documents, each counted once
+```
+
+- **`groupBy`**: one or more summary fields; `key` holds one value per field.
+  A **list** value puts the document into one group per *distinct* element
+  (an empty list into none) — `groupBy: ["tags"]` counts documents per tag.
+  A missing or `null` value groups under `null`. Values are compared by type
+  and value: `1`, `"1"` and `true` are three groups.
+- **`totals`**: `sum`, `avg`, `min`, `max` consider only numbers (`avg`
+  divides by the number of documents that have one; a group without any
+  number reports `null`). `count` counts documents whose field has a value
+  (not missing, `null` or `""`).
+- `filter`, `text` and `idPrefix` work as in `db.query()`, with the same
+  coverage checks and errors; `allowFullScan` is not supported.
+- **How it runs**: with the summary kept in SQLite (a `SqliteSummaryTable`,
+  e.g. Haven desktop/mobile), a filter that compiles exactly to SQL and
+  top-level fields, one `GROUP BY` query over `json_each` answers it (each
+  document counted once per group). Otherwise — a `text` clause, a filter
+  SQL cannot express exactly, nested fields, or a summary in memory — the
+  matching entries are selected like `db.query()` selects them and grouped
+  in JavaScript. Both paths return the same groups.
+
+Hosted apps reach it as `db.documents.aggregate()` (SDK) → `documents.aggregate`
+RPC → `db.aggregate()`; the host caps `limit` at 1000 groups, `groupBy` at 4
+fields and `totals` at 16.
+
+### Several databases in one result: `queryAcross()`
+
+`queryAcross()` runs one ad-hoc query over several databases — also of
+different tenants — and returns their rows in **one** order, counted and
+paged together. Each row carries the `origin` of its source:
+
+```typescript
+import { queryAcross } from "mindoodb";
+
+const page = await queryAcross(
+  [
+    { db: salesDb },                                         // origin "<tenantId>/<dbId>"
+    { db: archiveDb, filter: v.eq(v.field("year"), 2025), origin: "archive" },
+  ],
+  {
+    filter: v.eq(v.field("type"), "deal"),   // per-source filter replaces it
+    sortBy: [{ field: "amount", direction: "descending" }],
+    limit: 50,
+  }
+);
+for (const row of page.rows) console.log(row.origin, row.docId, row.fields.amount);
+// next page: queryAcross(sources, { ...query, after: page.nextCursor })
+```
+
+- Per source, `filter`, `idPrefix` and `text` can replace the query's.
+- Rows with equal sort values are ordered by document id, then by origin, so
+  the same document id in two databases yields two rows. `total` counts the
+  rows of all sources; `after`/`nextCursor` keyset paging works across them.
+- `include` and `allowFullScan` are not supported (query a source with
+  `db.query()` for related documents).
+- **How it runs**: when the sources' summaries are rows of the same SQLite
+  table (their databases share a local cache), every source filter compiles
+  exactly to SQL and the order is plain fields, one SQL statement selects,
+  counts, orders and pages across all sources. Otherwise each source is
+  queried and the rows are merged and paged in JavaScript — with the same
+  rows, totals and cursors.
+
 ## Ephemeral views: `db.queryView()`
 
 For UI grids that need categories, totals and **dynamic re-sorting**, an ephemeral
@@ -816,6 +902,10 @@ bridge — they never call `db.query()` directly:
   (`fulltext-not-enabled` keeps its own code so apps can hide search UI).
   Full-text `text` clauses pass through unchanged (query strings are capped
   host-side).
+- **`db.documents.aggregate(request)`** (SDK) → `documents.aggregate` RPC →
+  `db.aggregate()` on the host, with the same error mapping as
+  `documents.query`; the host caps `limit` (1000 groups), `groupBy` (4 fields)
+  and `totals` (16).
 - **`db.documents.liveQuery(query, onResult)`** (SDK) → `documents.liveQuery.*`
   RPCs → `db.queryLive()` on the host. Fingerprinted results are pushed to the
   app as `query-result` port messages — the coalescing and single-flight
