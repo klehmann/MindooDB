@@ -59,7 +59,7 @@ import type {
 } from "./indexing/fulltext/types";
 import type { DocumentFullTextIndex } from "./indexing/fulltext/DocumentFullTextIndex";
 import type { ExtractionConfig } from "./extraction/types";
-import type { MindooQuery, MindooQueryOptions, MindooQueryResult } from "./query/types";
+import type { MindooAggregateRequest, MindooAggregateResult, MindooQuery, MindooQueryOptions, MindooQueryResult } from "./query/types";
 import type { EphemeralSummaryView, MindooQueryViewDefinition } from "./query/queryView";
 import type { MindooQuerySubscription } from "./query/queryLive";
 import type { VirtualViewUpdateOptions } from "./indexing/virtualviews/IVirtualViewDataProvider";
@@ -6888,6 +6888,13 @@ export interface MindooDB {
    * `options.allowFullScan` is set.
    */
   query?(query: MindooQuery, options?: MindooQueryOptions): Promise<MindooQueryResult>;
+
+  /**
+   * Facets and totals per group of the matching documents (like
+   * `GROUP BY`), answered from the summary buffer: see
+   * {@link MindooAggregateRequest}.
+   */
+  aggregate?(request: MindooAggregateRequest, options?: MindooQueryOptions): Promise<MindooAggregateResult>;
 
   /**
    * Build an ephemeral, summary-backed VirtualView (categories, sorting,

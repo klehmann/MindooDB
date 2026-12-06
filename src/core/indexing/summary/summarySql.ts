@@ -379,6 +379,36 @@ export function compileJoinKeyConditions(key: string, values: readonly unknown[]
   ];
 }
 
+/**
+ * SQL pieces of an aggregation over the row table: per group field a
+ * `json_each` source yielding every value (a list's elements, else the
+ * value; booleans and objects kept as JSON), and per total its expression.
+ * `null` when a field cannot be addressed (nested paths).
+ */
+export function compileAggregateFields(
+  groupBy: readonly string[],
+  totals: ReadonlyArray<{ op: string; field: string }>,
+): { sources: string[]; totals: string[] } | null {
+  if (!groupBy.every(isAddressableKey) || !totals.every((total) => isAddressableKey(total.field))) return null;
+  const sources = groupBy.map((key) => {
+    const p = jsonPath(key);
+    return (
+      `json_each(CASE json_type(fields, '${p}') ` +
+      `WHEN 'array' THEN json_extract(fields, '${p}') ` +
+      `WHEN 'true' THEN '[true]' WHEN 'false' THEN '[false]' ` +
+      `WHEN 'object' THEN json_array(json(json_extract(fields, '${p}'))) ` +
+      `ELSE json_array(json_extract(fields, '${p}')) END)`
+    );
+  });
+  const expressions = totals.map(({ op, field }) => {
+    const p = jsonPath(field);
+    return op === "count"
+      ? `CASE WHEN json_type(fields, '${p}') IS NULL OR json_type(fields, '${p}') = 'null' OR (json_type(fields, '${p}') = 'text' AND json_extract(fields, '${p}') = '') THEN NULL ELSE 1 END`
+      : `CASE WHEN json_type(fields, '${p}') IN ('integer', 'real') THEN json_extract(fields, '${p}') END`;
+  });
+  return { sources, totals: expressions };
+}
+
 /** A sort key the SQL order can follow: a plain field, `_lastModified` or `_textScore` (see SummarySqlContext.textScore). */
 export interface SqlSortKey {
   key: string;

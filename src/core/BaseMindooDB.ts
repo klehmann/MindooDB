@@ -309,7 +309,10 @@ import {
   ExtractionConfig,
 } from "./extraction/types";
 import { executeQuery } from "./query/executeQuery";
+import { executeAggregate } from "./query/executeAggregate";
 import type {
+  MindooAggregateRequest,
+  MindooAggregateResult,
   MindooQuery,
   MindooQueryOptions,
   MindooQueryResult,
@@ -2642,6 +2645,17 @@ export class BaseMindooDB implements MindooDB {
       query,
       options,
     );
+  }
+
+  /**
+   * Facets and totals per group of the matching documents (like
+   * `GROUP BY`), from the summary buffer; see MindooAggregateRequest.
+   */
+  async aggregate(
+    request: MindooAggregateRequest,
+    options?: MindooQueryOptions,
+  ): Promise<MindooAggregateResult> {
+    return executeAggregate(this as unknown as MindooDB, this.getSummaryStore(), request, options);
   }
 
   /**
