@@ -574,4 +574,66 @@ describe("a tenant's cache in SQLite over RPC", () => {
     expect(await listing(VirtualViewFactory.createNavigator(built.view).buildNavigator())).toEqual(expected(docs));
     await tenant.disposeCacheManager?.();
   }, 60000);
+
+  it("keeps the summary of a persisted time-travel snapshot in the table, lists and purges it", async () => {
+    const { transport } = inProcess();
+    const cacheStore = createSqliteCacheStore(
+      (connection) => new RpcSqliteExecutor(transport, { scope: "tenant-tt", connection, key: "abcd" }),
+      { collation: "root", encryptedAtRest: true },
+    );
+    const factory = new BaseMindooTenantFactory(new PersistentInMemoryStoreFactory(), new NodeCryptoAdapter(), undefined, cacheStore);
+    const tenant = (
+      await factory.createTenant({
+        tenantId: "rpc-tenant-tt",
+        adminName: "CN=admin/O=test",
+        adminPassword: "adminpw",
+        userName: "CN=user/O=test",
+        userPassword: "userpw",
+      })
+    ).tenant as any;
+    const replaceCacheManager = () => {
+      const old = tenant.cacheManager;
+      if (old.timer) clearTimeout(old.timer);
+      old.disposed = true;
+      tenant.cacheManager = new CacheManager(old.getStore(), { flushIntervalMs: 60000 });
+    };
+    replaceCacheManager();
+    const summaryTable = cacheStore.getSummaryTable()!;
+    const v = createViewLanguage<Record<string, unknown>>();
+    // Queries go to SQL from the first row (not only for large summaries).
+    setSummarySqlMinEntries(0);
+
+    const db = await tenant.openDB("mail");
+    await db.createDocuments(Array.from({ length: 12 }, (_, i) => ({ id: `m_${i}`, initialValues: { folder: i % 3 === 0 ? "Inbox" : "Sent" } })));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const cutoff = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await db.createDocuments([{ id: "m_late", initialValues: { folder: "Inbox" } }]);
+
+    const snapshot = await tenant.openDB("mail", { timeTravelDate: cutoff, persistTimeTravelCache: true });
+    const prefix = snapshot.getCachePrefix();
+    await snapshot.getSummaryStore({ indexes: ["folder"] }).update();
+    expect(snapshot.getSummaryStore().getSize()).toBe(12);
+    await tenant.cacheManager.flush();
+    expect(await summaryTable.listKeys!(`${prefix}/`)).toEqual([`${prefix}/summary`]);
+    expect(await summaryTable.count(`${prefix}/summary`, { where: null, params: [], orderBy: null })).toBe(12);
+    expect(await tenant.listTimeTravelCacheDates("mail")).toEqual([cutoff]);
+
+    // After a restart the snapshot's summary comes back from the table, rows left there.
+    replaceCacheManager();
+    tenant.databaseCache.clear();
+    const reopened = await tenant.openDB("mail", { timeTravelDate: cutoff, persistTimeTravelCache: true });
+    const summary = reopened.getSummaryStore({ indexes: ["folder"] });
+    const inbox = await reopened.query({ filter: v.eq(v.field("folder"), "Inbox") });
+    expect(inbox.total).toBe(4);
+    const view = await reopened.queryView({ columns: [{ name: "folder", isCategory: true, sorting: "ascending" }] });
+    expect(summary.hasAllEntries()).toBe(false);
+    view.dispose();
+
+    // Purging the cutoff removes its rows.
+    await tenant.purgeTimeTravelCache("mail", cutoff);
+    expect(await summaryTable.listKeys!(`${prefix}/`)).toEqual([]);
+    expect(await tenant.listTimeTravelCacheDates("mail")).toEqual([]);
+    await tenant.disposeCacheManager?.();
+  }, 60000);
 });
