@@ -116,6 +116,8 @@ export interface SummaryTable {
     summaryKey: string,
     after: { seq: number; docId: string } | null,
     limit: number,
+    /** Only rows matching this condition (SQL over the row table, see summarySql.ts). */
+    where?: { sql: string; params: SqliteValue[] } | null,
   ): Promise<DocumentSummaryEntry[]>;
   /** Number of rows without a write sequence (written by an older version). */
   countWithoutSeq?(summaryKey: string): Promise<number>;
@@ -350,15 +352,16 @@ END;
     summaryKey: string,
     after: { seq: number; docId: string } | null,
     limit: number,
+    where?: { sql: string; params: SqliteValue[] } | null,
   ): Promise<DocumentSummaryEntry[]> {
     await this.init();
     const rows = await this.enqueue(() =>
       this.executor.all(
         `SELECT doc_id, change_seq, update_seq, last_modified, key_id, fields FROM ${this.rowTable} ` +
           // A row value: a range on the (summary_key, update_seq, doc_id) index.
-          `WHERE summary_key = ? AND update_seq IS NOT NULL AND (update_seq, doc_id) > (?, ?) ` +
+          `WHERE summary_key = ? AND update_seq IS NOT NULL AND (update_seq, doc_id) > (?, ?)${where ? ` AND (${where.sql})` : ""} ` +
           `ORDER BY update_seq, doc_id LIMIT ?`,
-        [summaryKey, after?.seq ?? -1, after?.docId ?? "", limit],
+        [summaryKey, after?.seq ?? -1, after?.docId ?? "", ...(where ? where.params : []), limit],
       ),
     );
     return rows.map((row) => decodeEntry(row));

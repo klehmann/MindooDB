@@ -11,6 +11,8 @@ import {
 } from "../../expressions/evaluateExpression";
 import { MindooQueryError, type MindooQueryTextClause } from "../../query/types";
 import type { DocumentFullTextIndex } from "../fulltext/DocumentFullTextIndex";
+import type { FulltextSqlSource } from "../../cache/FulltextTable";
+import type { SqliteValue } from "../../appendonlystores/sqlite/SqliteDriver";
 import type { DocumentSummaryStore } from "./DocumentSummaryStore";
 import { buildSummaryEvaluationDoc, getSummaryFieldValue } from "./extractSummaryFields";
 import {
@@ -457,8 +459,30 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
       return { entries: delta.entries, total: delta.entries.length };
     }
     // Every entry: streamed from the summary table where the rows are there.
-    const entries = await this.summary.openEntriesInWriteOrder();
+    // A view that does not track its documents is rebuilt (resetOrigin):
+    // table rows its filter (and full-text clause) cannot match are not
+    // read at all.
+    const entries = await this.summary.openEntriesInWriteOrder(this.trackKnownDocIds ? null : await this.tableNarrowing());
     return entries ? { entries, total: this.summary.getSize() } : null;
+  }
+
+  /** The SQL condition narrowing a full run read from the summary table (see DocumentSummaryStore.tableCondition). */
+  private async tableNarrowing(): Promise<{ sql: string; params: SqliteValue[] } | null> {
+    if (typeof this.summary.tableCondition !== "function") return null;
+    let text: FulltextSqlSource | null = null;
+    if (this.text && typeof this.text.index.sqlSource === "function") {
+      const clause = this.text.clause;
+      const source = await this.text.index.sqlSource(clause.query, {
+        fields: clause.fields,
+        prefix: clause.prefix,
+        fuzzy: clause.fuzzy,
+        combineWith: clause.combineWith,
+      });
+      // No match possible: nothing to read (the run still removes as usual).
+      if (source === "none") return { sql: "0", params: [] };
+      text = source;
+    }
+    return this.summary.tableCondition(this.filter, this.idPrefixes, text);
   }
 
   /** Adds (or removes) one summary entry's row to `change`. */

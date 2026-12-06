@@ -3,6 +3,11 @@ import type { LocalCacheStore } from "../../cache/LocalCacheStore";
 import { isPreEpochFeedCursor } from "../../utils/feedCursor";
 import type { CacheManager, ICacheable } from "../../cache/CacheManager";
 import { getSummaryTable, type SummaryTable } from "../../cache/SummaryTable";
+import type { FulltextSqlSource } from "../../cache/FulltextTable";
+import type { SqliteValue } from "../../appendonlystores/sqlite/SqliteDriver";
+import type { MindooDBAppExpression } from "../../expressions/types";
+import { getReferencedFields } from "../../expressions";
+import { compileIdPrefixes, compileSummaryFilter, type CompiledSqlCondition } from "./summarySql";
 import type { VirtualViewUpdateOptions } from "../virtualviews/IVirtualViewDataProvider";
 import type {
   DocumentSummaryEntry,
@@ -849,7 +854,44 @@ export class DocumentSummaryStore implements ICacheable {
    * entry has no sequence (written by an older version): such readers sort
    * {@link getAllEntries} after {@link ensureAllEntries} instead.
    */
-  async openEntriesInWriteOrder(): Promise<AsyncIterable<DocumentSummaryEntry> | null> {
+  /**
+   * An SQL condition over the summary table that holds for at least the
+   * entries `filter` and the id prefixes accept, to narrow
+   * {@link openEntriesInWriteOrder} (with `text`: only documents among the
+   * full-text matches, a subquery on the same database). `null` when there
+   * is no table or nothing to narrow. Filters reading the view's text
+   * pseudo-fields (`_textScore`) are not narrowed.
+   */
+  async tableCondition(
+    filter: MindooDBAppExpression | null,
+    idPrefixes: readonly string[] | undefined,
+    text?: FulltextSqlSource | null,
+  ): Promise<{ sql: string; params: SqliteValue[] } | null> {
+    const table = this.getTable();
+    if (!table) return null;
+    const conditions: CompiledSqlCondition[] = [];
+    if (idPrefixes) conditions.push(compileIdPrefixes(idPrefixes));
+    if (filter && !getReferencedFields(filter).some((path) => path === "_textScore" || path === "_textScoreRaw")) {
+      const config = this.getConfig();
+      const sortFields = new Set(this.getSortFields());
+      const compiled = compileSummaryFilter(filter, {
+        isPlainField: (path: string) => !config.include.some((included) => included.startsWith(`${path}.`)),
+        isSortField: (field: string) => sortFields.has(field),
+        collation: table.collation,
+      });
+      if (compiled.sql !== "1") conditions.push(compiled);
+    }
+    if (text && typeof table.canJoin === "function" && (await table.canJoin(text.tables))) {
+      conditions.push({ sql: `doc_id IN (SELECT fts_doc_id FROM (${text.sql}))`, params: text.params, exact: true });
+    }
+    if (conditions.length === 0) return null;
+    return { sql: conditions.map((c) => `(${c.sql})`).join(" AND "), params: conditions.flatMap((c) => c.params) };
+  }
+
+  async openEntriesInWriteOrder(
+    /** Only table rows matching this (see {@link tableCondition}); entries in memory are all yielded. */
+    where?: { sql: string; params: SqliteValue[] } | null,
+  ): Promise<AsyncIterable<DocumentSummaryEntry> | null> {
     await this.ensureRestored();
     const table = this.lazy ? this.getTable() : null;
     if (this.lazy && (!table?.readEntriesBySeq || !table.countWithoutSeq)) {
@@ -872,7 +914,7 @@ export class DocumentSummaryStore implements ICacheable {
     return (async function* () {
       let after: { seq: number; docId: string } | null = null;
       for (;;) {
-        const page = await table!.readEntriesBySeq!(prefix, after, TABLE_READ_PAGE);
+        const page = await table!.readEntriesBySeq!(prefix, after, TABLE_READ_PAGE, where);
         for (const entry of page) {
           // Entries written or removed since the restore come below, in memory.
           if (!self.entries.has(entry.docId) && !self.lazyRemoved.has(entry.docId)) yield entry;
