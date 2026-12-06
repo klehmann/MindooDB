@@ -126,6 +126,16 @@ export interface SummaryTable {
   selectDocIds(summaryKey: string, select: SummaryTableSelect): Promise<string[]>;
   /** As selectDocIds, with each row's full-text score when `select.text` is given. */
   selectRows?(summaryKey: string, select: SummaryTableSelect): Promise<Array<{ docId: string; score?: number; summaryKey?: string }>>;
+  /**
+   * Groups of the rows matching `where` (see summarySql
+   * compileAggregateFields): per group its key parts (JSON type and value
+   * per group source), the number of documents and, per total expression,
+   * its sum, minimum, maximum and count of non-NULL values.
+   */
+  aggregate?(
+    summaryKey: string,
+    select: { where: string | null; params: SqliteValue[]; sources: string[]; totals: string[] },
+  ): Promise<Array<{ key: Array<{ type: string; value: unknown }>; count: number; totals: Array<{ sum: number | null; min: number | null; max: number | null; n: number }> }>>;
   /** Whether queries of this table see these tables (the same database), e.g. a full-text index's. */
   canJoin?(tables: readonly string[]): Promise<boolean>;
   /** Number of rows matching `select.where`. */
@@ -516,6 +526,35 @@ END;
       if (select.summaryKeys) out.summaryKey = String(row.summary_key);
       return out;
     });
+  }
+
+  async aggregate(
+    summaryKey: string,
+    select: { where: string | null; params: SqliteValue[]; sources: string[]; totals: string[] },
+  ): Promise<Array<{ key: Array<{ type: string; value: unknown }>; count: number; totals: Array<{ sum: number | null; min: number | null; max: number | null; n: number }> }>> {
+    await this.init();
+    const keys = select.sources.map((_, i) => `g${i}.type AS t${i}, g${i}.value AS v${i}`);
+    const values = select.totals.map((expression, i) => `${expression} AS x${i}`);
+    // One row per document and group (a list with a value twice counts once).
+    const inner =
+      `SELECT DISTINCT ${[`${this.rowTable}.doc_id AS d`, ...keys, ...values].join(", ")} ` +
+      `FROM ${this.rowTable}${select.sources.map((source, i) => `, ${source} AS g${i}`).join("")} ` +
+      `WHERE summary_key = ?${select.where ? ` AND (${select.where})` : ""}`;
+    const groupBy = select.sources.flatMap((_, i) => [`t${i}`, `v${i}`]);
+    const sql =
+      `SELECT ${[...groupBy, "count(*) AS n", ...select.totals.flatMap((_, i) => [`sum(x${i}) AS s${i}`, `min(x${i}) AS lo${i}`, `max(x${i}) AS hi${i}`, `count(x${i}) AS c${i}`])].join(", ")} ` +
+      `FROM (${inner}) GROUP BY ${groupBy.join(", ")}`;
+    const rows = await this.enqueue(() => this.executor.all(sql, [summaryKey, ...select.params]));
+    return rows.map((row) => ({
+      key: select.sources.map((_, i) => ({ type: String(row[`t${i}`]), value: row[`v${i}`] })),
+      count: Number(row.n),
+      totals: select.totals.map((_, i) => ({
+        sum: row[`s${i}`] === null || row[`s${i}`] === undefined ? null : Number(row[`s${i}`]),
+        min: row[`lo${i}`] === null || row[`lo${i}`] === undefined ? null : Number(row[`lo${i}`]),
+        max: row[`hi${i}`] === null || row[`hi${i}`] === undefined ? null : Number(row[`hi${i}`]),
+        n: Number(row[`c${i}`]),
+      })),
+    }));
   }
 
   private readonly visibleTables = new Map<string, boolean>();

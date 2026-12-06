@@ -194,6 +194,59 @@ export type ParsedMindooQuery = Omit<MindooQuery, "filter" | "include"> & {
   include?: Record<string, ParsedMindooQueryInclude>;
 };
 
+/** A total of an aggregation group (see {@link MindooAggregateRequest.totals}). */
+export interface MindooAggregateTotal {
+  /**
+   * `sum`, `avg`, `min`, `max`: over the documents whose `field` is a
+   * number (others are left out; `avg` divides by their count). `count`:
+   * documents whose `field` has a value (not missing, null or "").
+   */
+  op: "sum" | "avg" | "min" | "max" | "count";
+  field: string;
+}
+
+/**
+ * Facets and totals per group of documents (`db.aggregate()`): the
+ * matching documents grouped by the values of `groupBy`, like `GROUP BY`.
+ */
+export interface MindooAggregateRequest {
+  /** Which documents count, as in {@link MindooQuery.filter}. */
+  filter?: MindooQuery["filter"];
+  /** Full-text restriction, as in {@link MindooQuery.text}. */
+  text?: MindooQueryTextClause;
+  /** Id-prefix restriction, as in {@link MindooQuery.idPrefix}. */
+  idPrefix?: string | string[];
+  /**
+   * Summary fields to group by (one or more). A list value puts the
+   * document into a group per distinct element (an empty list into none);
+   * a missing or null value groups under `null`.
+   */
+  groupBy: string[];
+  /** Named totals per group. */
+  totals?: Record<string, MindooAggregateTotal>;
+  /** Order of the groups: by key (default) or by document count. */
+  orderBy?: "key" | "count";
+  direction?: "ascending" | "descending";
+  /** At most this many groups (after ordering). */
+  limit?: number;
+}
+
+export interface MindooAggregateGroup {
+  /** The group's values, one per `groupBy` field. */
+  key: unknown[];
+  /** Documents in the group. */
+  count: number;
+  /** The requested totals; `null` when no document of the group had a number. */
+  totals: Record<string, number | null>;
+}
+
+export interface MindooAggregateResult {
+  groups: MindooAggregateGroup[];
+  /** Number of matching documents (each counted once, whatever its groups). */
+  total: number;
+  coverage: MindooQueryCoverage;
+}
+
 export interface MindooQueryOptions extends VirtualViewUpdateOptions {
   /**
    * Escape hatch: materialize every document via the changefeed instead of
