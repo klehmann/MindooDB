@@ -78,6 +78,13 @@ export interface SummaryTableSelect {
   orderBy: string | null;
   limit?: number;
   offset?: number;
+  /**
+   * Only the rows of documents in this subquery (columns `fts_doc_id`,
+   * `fts_score`: the matches of a full-text search, see
+   * FulltextTable.sqlSource). `where` and `orderBy` may then use
+   * `fts_score`.
+   */
+  text?: { sql: string; params: SqliteValue[] };
 }
 
 export interface SummaryTable {
@@ -97,6 +104,10 @@ export interface SummaryTable {
   write(summaryKey: string, change: SummaryTableWrite): Promise<void>;
   /** Document ids of the rows matching `select`, in its order. */
   selectDocIds(summaryKey: string, select: SummaryTableSelect): Promise<string[]>;
+  /** As selectDocIds, with each row's full-text score when `select.text` is given. */
+  selectRows?(summaryKey: string, select: SummaryTableSelect): Promise<Array<{ docId: string; score?: number }>>;
+  /** Whether queries of this table see these tables (the same database), e.g. a full-text index's. */
+  canJoin?(tables: readonly string[]): Promise<boolean>;
   /** Number of rows matching `select.where`. */
   count(summaryKey: string, select: SummaryTableSelect): Promise<number>;
   clear(summaryKey: string): Promise<void>;
@@ -426,15 +437,53 @@ END;
   }
 
   async selectDocIds(summaryKey: string, select: SummaryTableSelect): Promise<string[]> {
+    return (await this.selectRows(summaryKey, select)).map((row) => row.docId);
+  }
+
+  async selectRows(summaryKey: string, select: SummaryTableSelect): Promise<Array<{ docId: string; score?: number }>> {
     await this.init();
     const { sql, params } = this.selectSql(summaryKey, select);
     const rows = await this.enqueue(() => this.executor.all(sql, params));
-    return rows.map((row) => String(row.doc_id));
+    return select.text
+      ? rows.map((row) => ({ docId: String(row.doc_id), score: Number(row.fts_score) }))
+      : rows.map((row) => ({ docId: String(row.doc_id) }));
+  }
+
+  private readonly visibleTables = new Map<string, boolean>();
+
+  async canJoin(tables: readonly string[]): Promise<boolean> {
+    await this.init();
+    for (const table of tables) {
+      let visible = this.visibleTables.get(table);
+      if (visible === undefined) {
+        const row = await this.enqueue(() =>
+          this.executor.get(`SELECT 1 AS present FROM sqlite_master WHERE name = ?`, [table]),
+        );
+        visible = row !== undefined && row !== null;
+        // Only "seen" is kept: a table created later becomes visible.
+        if (visible) this.visibleTables.set(table, true);
+      }
+      if (!visible) return false;
+    }
+    return true;
+  }
+
+  /** `FROM` and the condition of the rows of `summaryKey` (joined with the text matches, if any). */
+  private fromSql(summaryKey: string, select: SummaryTableSelect): { sql: string; params: SqliteValue[] } {
+    if (!select.text) {
+      return { sql: `FROM ${this.rowTable} WHERE summary_key = ?`, params: [summaryKey] };
+    }
+    // The matches drive the join: FTS5 finds them, the unique (summary_key, doc_id) index the rows.
+    return {
+      sql: `FROM (${select.text.sql}) AS fts CROSS JOIN ${this.rowTable} ON doc_id = fts_doc_id WHERE summary_key = ?`,
+      params: [...select.text.params, summaryKey],
+    };
   }
 
   private selectSql(summaryKey: string, select: SummaryTableSelect): { sql: string; params: SqliteValue[] } {
-    let sql = `SELECT doc_id FROM ${this.rowTable} WHERE summary_key = ?`;
-    const params: SqliteValue[] = [summaryKey];
+    const from = this.fromSql(summaryKey, select);
+    let sql = `SELECT doc_id${select.text ? ", fts_score" : ""} ${from.sql}`;
+    const params: SqliteValue[] = [...from.params];
     if (select.where) {
       sql += ` AND (${select.where})`;
       params.push(...select.params);
@@ -449,15 +498,16 @@ END;
 
   async count(summaryKey: string, select: SummaryTableSelect): Promise<number> {
     await this.init();
-    if (!select.where) {
+    if (!select.where && !select.text) {
       // Kept by triggers: no index scan for "all rows".
       const counted = await this.enqueue(() =>
         this.executor.get(`SELECT n FROM ${this.prefix}summary_count WHERE summary_key = ?`, [summaryKey]),
       );
       return Number(counted?.n ?? 0);
     }
-    let sql = `SELECT count(*) AS n FROM ${this.rowTable} WHERE summary_key = ?`;
-    const params: SqliteValue[] = [summaryKey];
+    const from = this.fromSql(summaryKey, select);
+    let sql = `SELECT count(*) AS n ${from.sql}`;
+    const params: SqliteValue[] = [...from.params];
     if (select.where) {
       sql += ` AND (${select.where})`;
       params.push(...select.params);

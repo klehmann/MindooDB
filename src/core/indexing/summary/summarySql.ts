@@ -42,6 +42,8 @@ export interface SummarySqlContext {
   isSortField(field: string): boolean;
   /** Collation of the stored sort keys. */
   collation: CollationName;
+  /** The rows are joined with full-text matches: `{ special: "textScore" }` sorts by `fts_score`. */
+  textScore?: boolean;
 }
 
 const TRUE: CompiledSqlCondition = { sql: "1", params: [], exact: false };
@@ -348,7 +350,7 @@ export function compileIdPrefixes(prefixes: readonly string[]): CompiledSqlCondi
   return { sql: parts.join(" OR "), params, exact: true };
 }
 
-/** A sort key the SQL order can follow: a plain field or `_lastModified`. */
+/** A sort key the SQL order can follow: a plain field, `_lastModified` or `_textScore` (see SummarySqlContext.textScore). */
 export interface SqlSortKey {
   key: string;
   descending: boolean;
@@ -356,8 +358,11 @@ export interface SqlSortKey {
 
 /** SQL expression of a row's sort key for `key` (the index expression). */
 function sortKeyColumn(key: string): string {
-  return summaryIndexColumn(key);
+  return key === TEXT_SCORE_KEY ? "fts_score" : summaryIndexColumn(key);
 }
+
+/** Sort key of the full-text score (a key no field can have: fields do not start with "\u0000"). */
+const TEXT_SCORE_KEY = "\u0000textScore";
 
 /**
  * The SQL sort keys of a query's `sortBy`, or `null` when an order cannot be
@@ -369,6 +374,10 @@ export function toSqlSortKeys(
 ): SqlSortKey[] | null {
   const keys: SqlSortKey[] = [];
   for (const sortKey of sortBy) {
+    if (sortKey.special === "textScore" && context.textScore && !sortKey.expression) {
+      keys.push({ key: TEXT_SCORE_KEY, descending: sortKey.direction === "descending" });
+      continue;
+    }
     if (sortKey.expression || sortKey.special || !sortKey.field || !isAddressableKey(sortKey.field)) return null;
     if (sortKey.field !== "_lastModified" && (!context.isPlainField(sortKey.field) || !context.isSortField(sortKey.field))) {
       return null;
@@ -395,7 +404,7 @@ export function compileAfter(
   const anchors: SqliteValue[] = [];
   for (let i = 0; i < keys.length; i++) {
     const value = position.sortValues[i];
-    if (keys[i].key === "_lastModified") {
+    if (keys[i].key === "_lastModified" || keys[i].key === TEXT_SCORE_KEY) {
       // The column holds the number itself.
       if (typeof value !== "number" || !Number.isFinite(value)) return null;
       anchors.push(value);

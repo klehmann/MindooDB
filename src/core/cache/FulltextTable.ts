@@ -33,7 +33,21 @@ export interface FulltextTableHit {
   score: number;
 }
 
+/**
+ * The matches of a search as an SQL subquery with the columns `fts_doc_id`
+ * and `fts_score` (higher is better), for joining in another query on the
+ * same database (see SummaryTable.selectRows). `tables` are the tables it
+ * reads: the other query's connection must see them.
+ */
+export interface FulltextSqlSource {
+  sql: string;
+  params: SqliteValue[];
+  tables: string[];
+}
+
 export interface FulltextTable {
+  /** The matches of `match` as a subquery (see {@link FulltextSqlSource}); tables that cannot be joined leave it out. */
+  sqlSource?(indexKey: string, match: string): Promise<FulltextSqlSource>;
   readMeta(indexKey: string): Promise<{ metaJson: string; fields: string[] } | null>;
   write(indexKey: string, change: FulltextTableWrite): Promise<void>;
   /** Documents matching an FTS5 MATCH expression, best first. */
@@ -263,6 +277,19 @@ CREATE TABLE IF NOT EXISTS ${p}fts_meta (
       const rows = await this.executor.all(sql, params);
       return rows.map((row) => ({ docId: String(row.doc_id), score: -Number(row.rank) }));
     });
+  }
+
+  async sqlSource(indexKey: string, match: string): Promise<FulltextSqlSource> {
+    await this.init();
+    const names = await this.enqueue(() => this.ensureIndexTables(indexKey));
+    return {
+      // The same score as search(): the negated bm25.
+      sql:
+        `SELECT d.doc_id AS fts_doc_id, -bm25(${names.text}) AS fts_score FROM ${names.text} ` +
+        `JOIN ${names.docs} d ON d.id = ${names.text}.rowid WHERE ${names.text} MATCH ?`,
+      params: [match],
+      tables: [names.text, names.docs],
+    };
   }
 
   async count(indexKey: string): Promise<number> {
