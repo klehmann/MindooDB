@@ -906,6 +906,11 @@ bridge — they never call `db.query()` directly:
   `db.aggregate()` on the host, with the same error mapping as
   `documents.query`; the host caps `limit` (1000 groups), `groupBy` (4 fields)
   and `totals` (16).
+- **`session.queryAcross(sources, query)`** (SDK) → `documents.queryAcross` RPC →
+  `queryAcross()` on the host over the app's mapped databases (`read` on every
+  source, `origin` defaults to the database id, no `include`, at most 20
+  sources). JVM clients reach both through the `db.aggregate` and
+  `db.queryAcross` methods of `mindoodb-jvm-bridge` (see [Kotlin/JVM](kotlin-jvm.md)).
 - **`db.documents.liveQuery(query, onResult)`** (SDK) → `documents.liveQuery.*`
   RPCs → `db.queryLive()` on the host. Fingerprinted results are pushed to the
   app as `query-result` port messages — the coalescing and single-flight
