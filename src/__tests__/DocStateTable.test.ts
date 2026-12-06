@@ -246,6 +246,27 @@ describe("index backend sqlite (DocStateTable)", () => {
     expect((await third.getDocument(ids[3])).getData().idx).toBe(103);
   }, 60000);
 
+  it("packs again soon after an open that found many rows newer than the snapshot", async () => {
+    const db = await tenant.openDB("stale", { documentCacheConfig: { maxEntries: 3 } });
+    await createDocs(db, 8);
+    await flush();
+    expect(table.writes[table.writes.length - 1].snapshot).toHaveLength(8);
+    // Rows written after the snapshot (e.g. by an instance that closed before
+    // its next snapshot): more than snapshotMinChanged.
+    const prefix = (db as any).getCachePrefix();
+    const rows = (await table.readSnapshot(prefix))!;
+    await table.write(prefix, { metaJson: JSON.stringify((db as any).buildMetadataCheckpoint(true)), upserts: rows.slice(0, 3), deletes: [], replaceAll: false });
+
+    restart();
+    const writesBefore = table.writes.length;
+    const reopened = await tenant.openDB("stale", { documentCacheConfig: { maxEntries: 3 } });
+    expect((reopened as any).hasDirtyState()).toBe(true);
+    // Without any change, a flush is scheduled, and it packs the rows again.
+    expect(((tenant as any).cacheManager as any).timer).not.toBeNull();
+    await flush();
+    expect(table.writes.slice(writesBefore).some((w) => w.snapshot?.length === 8)).toBe(true);
+  }, 60000);
+
   it("drops the snapshot when rows are removed", async () => {
     const sqlTable = new SqliteDocStateTable(createNodeSqliteExecutor(new DatabaseSync(":memory:")), { snapshotMinRows: 2 });
     const row = (docId: string, changeSeq: number): DocStateRow => ({
@@ -259,6 +280,25 @@ describe("index backend sqlite (DocStateTable)", () => {
     await sqlTable.write("db", { metaJson: "{}", upserts: [], deletes: ["c"], replaceAll: false });
     expect(await sqlTable.readSnapshot("db")).toBeNull();
     expect(sqlTable.wantsSnapshot("db", 2)).toBe(true);
+  });
+
+  it("takes a new snapshot after at most snapshotMaxChanged rows, also in a large database", async () => {
+    const sqlTable = new SqliteDocStateTable(createNodeSqliteExecutor(new DatabaseSync(":memory:")), {
+      snapshotMinRows: 2,
+      snapshotMinChanged: 2,
+      snapshotMaxChanged: 5,
+    });
+    const row = (docId: string, changeSeq: number): DocStateRow => ({
+      docId, changeSeq, lastModified: changeSeq, isDeleted: false, decryptionKeyId: "default",
+      accessState: "visible", awaitingWitness: false, witnessed: false, l2ChangeSeq: null, l2DeltaCount: 0,
+    });
+    const all = Array.from({ length: 1000 }, (_, i) => row(`d${i}`, i + 1));
+    await sqlTable.write("db", { metaJson: "{}", upserts: all, deletes: [], replaceAll: true, snapshot: all });
+    // 10 % of 1000 would be 100 rows; the cap asks for a snapshot after 5.
+    await sqlTable.write("db", { metaJson: "{}", upserts: all.slice(0, 5).map((r) => ({ ...r, changeSeq: r.changeSeq + 5000 })), deletes: [], replaceAll: false });
+    expect(sqlTable.wantsSnapshot("db", 1000)).toBe(false);
+    await sqlTable.write("db", { metaJson: "{}", upserts: [row("d7", 9000)], deletes: [], replaceAll: false });
+    expect(sqlTable.wantsSnapshot("db", 1000)).toBe(true);
   });
 
   it("packs and unpacks doc-state rows", () => {
