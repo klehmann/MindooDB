@@ -113,6 +113,8 @@ export interface SummaryTable {
   ): Promise<DocumentSummaryEntry[]>;
   /** Number of rows without a write sequence (written by an older version). */
   countWithoutSeq?(summaryKey: string): Promise<number>;
+  /** Keys of the summaries stored here that start with `prefix`. */
+  listKeys?(prefix: string): Promise<string[]>;
   write(summaryKey: string, change: SummaryTableWrite): Promise<void>;
   /** Document ids of the rows matching `select`, in its order. */
   selectDocIds(summaryKey: string, select: SummaryTableSelect): Promise<string[]>;
@@ -352,6 +354,17 @@ END;
       this.executor.get(`SELECT count(*) AS n FROM ${this.rowTable} WHERE summary_key = ? AND update_seq IS NULL`, [summaryKey]),
     );
     return Number(row?.n ?? 0);
+  }
+
+  async listKeys(prefix: string): Promise<string[]> {
+    await this.init();
+    const rows = await this.enqueue(() =>
+      this.executor.all(
+        `SELECT summary_key FROM ${this.prefix}summary_meta WHERE summary_key >= ? AND summary_key < ? ORDER BY summary_key`,
+        [prefix, `${prefix}\uffff`],
+      ),
+    );
+    return rows.map((row) => String(row.summary_key));
   }
 
   async readEntriesByIds(summaryKey: string, docIds: readonly string[]): Promise<DocumentSummaryEntry[]> {
