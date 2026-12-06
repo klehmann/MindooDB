@@ -23,7 +23,7 @@ import {
 import { extractFulltextFields } from "./extractFulltextText";
 import { MiniSearchAdapter, type SearchEngineAdapter } from "./SearchEngineAdapter";
 import { TableSearchEngine } from "./TableSearchEngine";
-import { getFulltextTable, type FulltextTable } from "../../cache/FulltextTable";
+import { getFulltextTable, type FulltextSqlSource, type FulltextTable } from "../../cache/FulltextTable";
 
 /**
  * Index builds read every document once: keep what they materialize out of
@@ -301,6 +301,23 @@ export class DocumentFullTextIndex implements ICacheable {
     }
     await this.syncTable();
     return engine.searchAsync(this.table!, this.getCachePrefix(), query, options);
+  }
+
+  /**
+   * The matches of a search as an SQL subquery, for answering a query with
+   * a text clause in one SQL statement together with the summary table:
+   * `null` when the index is not kept in a SQLite table that offers it,
+   * `"none"` when the search can match nothing. Writes pending changes to
+   * the table first (like {@link searchHits}).
+   */
+  async sqlSource(query: string, options?: FulltextSearchOptions): Promise<FulltextSqlSource | "none" | null> {
+    const engine = this.tableEngine();
+    const table = this.table;
+    if (!engine || !table || typeof table.sqlSource !== "function") return null;
+    await this.syncTable();
+    const match = engine.matchExpression(query, options);
+    if (match === null) return "none";
+    return table.sqlSource(this.getCachePrefix(), match);
   }
 
   /**
