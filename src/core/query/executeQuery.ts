@@ -50,6 +50,7 @@ import {
   projectFields,
   queryOrigin,
   type CandidateRow,
+  getSummarySqlMinEntries,
 } from "./queryInternals";
 import {
   hydrateQueryIncludes,
@@ -290,16 +291,7 @@ function sortAndPage(
   };
 }
 
-/**
- * Summaries with fewer entries are scanned in JavaScript: below this size a
- * scan is faster than the SQL round trips.
- */
-let summarySqlMinEntries = 2000;
-
-/** @internal For tests and benchmarks: summaries from this size on are queried in SQL. */
-export function setSummarySqlMinEntries(entries: number): void {
-  summarySqlMinEntries = entries;
-}
+export { setSummarySqlMinEntries } from "./queryInternals";
 
 type QueryPage = { rows: MindooQueryRow[]; total: number; paged: CandidateRow[]; nextCursor?: string };
 
@@ -327,7 +319,7 @@ async function selectWithSql(
   toCandidate: (entry: DocumentSummaryEntry, textScore?: number) => CandidateRow | null,
   text: FulltextSqlSource | null = null
 ): Promise<QueryPage | null> {
-  if (summary.getSize() < summarySqlMinEntries || typeof summary.syncTable !== "function") {
+  if (summary.getSize() < getSummarySqlMinEntries() || typeof summary.syncTable !== "function") {
     return null;
   }
   const table = await summary.syncTable();

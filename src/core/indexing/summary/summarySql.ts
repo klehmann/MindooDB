@@ -350,6 +350,35 @@ export function compileIdPrefixes(prefixes: readonly string[]): CompiledSqlCondi
   return { sql: parts.join(" OR "), params, exact: true };
 }
 
+/**
+ * Conditions that find the rows whose field `key` holds one of `values`,
+ * or a list containing one (an include's join, see executeQueryInclude):
+ * the first looks the values up (an index on the field's value answers
+ * it), the second finds lists. Rows may match more than the join (true for
+ * 1); the caller checks them. `null` when a value has no SQL form.
+ */
+export function compileJoinKeyConditions(key: string, values: readonly unknown[]): CompiledSqlCondition[] | null {
+  if (!isAddressableKey(key)) return null;
+  const params: SqliteValue[] = [];
+  for (const value of values) {
+    if (typeof value === "string") params.push(value);
+    else if (typeof value === "number" && Number.isFinite(value)) params.push(value);
+    else if (typeof value === "boolean") params.push(value ? 1 : 0);
+    else return null;
+  }
+  if (params.length === 0) return [{ sql: "0", params: [], exact: true }];
+  const path = jsonPath(key);
+  const list = params.map(() => "?").join(", ");
+  return [
+    { sql: `${summaryValueColumn(key)} IN (${list})`, params, exact: false },
+    {
+      sql: `json_type(fields, '${path}') = 'array' AND EXISTS (SELECT 1 FROM json_each(fields, '${path}') WHERE value IN (${list}))`,
+      params,
+      exact: false,
+    },
+  ];
+}
+
 /** A sort key the SQL order can follow: a plain field, `_lastModified` or `_textScore` (see SummarySqlContext.textScore). */
 export interface SqlSortKey {
   key: string;
