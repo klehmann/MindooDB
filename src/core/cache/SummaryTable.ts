@@ -101,6 +101,18 @@ export interface SummaryTable {
   readEntries(summaryKey: string, afterDocId: string | null, limit: number): Promise<DocumentSummaryEntry[]>;
   /** The entries of those `docIds` that have a row (in no particular order). */
   readEntriesByIds(summaryKey: string, docIds: readonly string[]): Promise<DocumentSummaryEntry[]>;
+  /**
+   * Up to `limit` entries in write order (`updateSeq`, then document id),
+   * after the position `after` (`null` = from the start). Rows without a
+   * sequence are left out (see {@link countWithoutSeq}).
+   */
+  readEntriesBySeq?(
+    summaryKey: string,
+    after: { seq: number; docId: string } | null,
+    limit: number,
+  ): Promise<DocumentSummaryEntry[]>;
+  /** Number of rows without a write sequence (written by an older version). */
+  countWithoutSeq?(summaryKey: string): Promise<number>;
   write(summaryKey: string, change: SummaryTableWrite): Promise<void>;
   /** Document ids of the rows matching `select`, in its order. */
   selectDocIds(summaryKey: string, select: SummaryTableSelect): Promise<string[]>;
@@ -267,6 +279,15 @@ END;
             }
           },
         },
+        {
+          version: 2,
+          run: async (executor) => {
+            // Write-order reads of views (readEntriesBySeq).
+            await executor.exec(
+              `CREATE INDEX IF NOT EXISTS ${p}summary_row_seq ON ${p}summary_row (summary_key, update_seq, doc_id)`,
+            );
+          },
+        },
       ],
     });
   }
@@ -305,6 +326,32 @@ END;
       ),
     );
     return rows.map((row) => decodeEntry(row));
+  }
+
+  async readEntriesBySeq(
+    summaryKey: string,
+    after: { seq: number; docId: string } | null,
+    limit: number,
+  ): Promise<DocumentSummaryEntry[]> {
+    await this.init();
+    const rows = await this.enqueue(() =>
+      this.executor.all(
+        `SELECT doc_id, change_seq, update_seq, last_modified, key_id, fields FROM ${this.rowTable} ` +
+          // A row value: a range on the (summary_key, update_seq, doc_id) index.
+          `WHERE summary_key = ? AND update_seq IS NOT NULL AND (update_seq, doc_id) > (?, ?) ` +
+          `ORDER BY update_seq, doc_id LIMIT ?`,
+        [summaryKey, after?.seq ?? -1, after?.docId ?? "", limit],
+      ),
+    );
+    return rows.map((row) => decodeEntry(row));
+  }
+
+  async countWithoutSeq(summaryKey: string): Promise<number> {
+    await this.init();
+    const row = await this.enqueue(() =>
+      this.executor.get(`SELECT count(*) AS n FROM ${this.rowTable} WHERE summary_key = ? AND update_seq IS NULL`, [summaryKey]),
+    );
+    return Number(row?.n ?? 0);
   }
 
   async readEntriesByIds(summaryKey: string, docIds: readonly string[]): Promise<DocumentSummaryEntry[]> {
