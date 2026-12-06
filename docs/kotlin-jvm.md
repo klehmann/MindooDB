@@ -333,6 +333,26 @@ println(byRegion.total)                        // matching documents, each count
 
 A list value puts a document into one group per distinct element (`groupBy("tags")` counts documents per tag); a missing or null value groups under `null`. `Sum`, `Avg`, `Min` and `Max` consider numbers only, `Count` counts documents whose field has a value. The semantics and how the engine answers it (one SQL `GROUP BY` where the summary is in SQLite) are described in [Ad-hoc queries](adhoc-queries.md#facets-and-totals-dbaggregate).
 
+### Several databases in one result
+
+`session.queryAcross` runs one query over several databases of the session. Their rows come back in one order, counted and paged together, and each row carries the `origin` of its source (default: the database id):
+
+```kotlin
+val sources = listOf(
+    QuerySource("orders"),
+    QuerySource("archive", filter = field("year") gte 2025, origin = "archive"),   // replaces the query's filter here
+)
+var page = session.queryAcross(sources, mindooQuery {
+    filter = field("type") eq "order"
+    sort("total", SortDirection.DESCENDING)
+    limit = 50
+})
+page.rows.forEach { println("${it.origin} ${it.docId} ${it.fields["total"]}") }
+// next page: the same query with `after = page.nextCursor`
+```
+
+Per source, `filter`, `idPrefix` and `text` can replace the query's. Rows with equal sort values are ordered by document id, then by origin; includes are not supported. See [Ad-hoc queries](adhoc-queries.md#several-databases-in-one-result-queryacross) for how the engine answers it.
+
 ### Full-text search
 
 Enable it per database once (the setting syncs to every member), then add a text clause:
