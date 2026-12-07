@@ -29,6 +29,7 @@ import type {
   DefaultAccessPolicyDoc,
   LlmEndpointPolicy,
   MediaGatewayPolicy,
+  EventGatewayPolicy,
   KeyDistributionPushRecipient,
   KeyDistributionRequest,
   KeyDistributionView,
@@ -4721,6 +4722,17 @@ export interface MindooTenantDirectory {
    * @returns The admin-signed `media` block at the current head, or `null`.
    */
   getMediaGatewayPolicy?(): Promise<MediaGatewayPolicy | null>;
+
+  /**
+   * The tenant's event gateway: the `events` block of the tenant default
+   * policy (`acl_defaultpolicy`, §6.9b). Admin-signed like `media`; an entry
+   * that is not a valid origin is left out.
+   *
+   * Optional capability: implementations that predate this policy may omit it.
+   *
+   * @returns `{ gatewayUrl }` at the current head, or `null`.
+   */
+  getEventGatewayPolicy?(): Promise<EventGatewayPolicy | null>;
 
   /**
    * Whether the current user may use a client's AI assistant with this
