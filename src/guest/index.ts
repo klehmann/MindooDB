@@ -18,6 +18,7 @@
  * delivery.
  */
 
+export { isGuestWrappedKey, unwrapGuestContentKey, wrapGuestContentKey, type GuestWrappedKey } from "./guestKeyWrap";
 export {
   GuestTicketSession,
   createGuestDeviceKey,

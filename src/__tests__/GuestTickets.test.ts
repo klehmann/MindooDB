@@ -24,6 +24,8 @@ import { GuestTicketService } from "../server/GuestTicketService";
 import { MemoryServerDataStore } from "../server/ServerDataStore";
 import { GuestTicketPinWorkerPool } from "../node/server/GuestTicketPinWorker";
 import { decodeGuestLink, encodeGuestLink } from "../guest/guestLink";
+import { unwrapGuestContentKey, wrapGuestContentKey } from "../guest/guestKeyWrap";
+import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
 const rand = (n: number) => new Uint8Array(randomBytes(n));
@@ -303,3 +305,34 @@ describe("guest links", () => {
     }
   });
 });
+
+describe("content key wrapped with the password (kw)", () => {
+  const crypto = new NodeCryptoAdapter();
+  const contentKey = Buffer.from(randomBytes(32)).toString("base64url");
+  const cheap = { memoryKiB: 1024, iterations: 1 };
+
+  test("the password opens it, normalized like the PIN; another one does not", async () => {
+    const wrapped = await wrapGuestContentKey(contentKey, "Sommer Regen 2027", crypto, cheap);
+    expect(JSON.stringify(wrapped)).not.toContain(contentKey);
+    expect(await unwrapGuestContentKey(wrapped, "sommerregen2027", crypto)).toBe(contentKey);
+    await expect(unwrapGuestContentKey(wrapped, "Winter Regen 2027", crypto)).rejects.toThrow(/does not open/);
+    // A tampered nonce fails the tag check.
+    await expect(unwrapGuestContentKey({ ...wrapped, i: "AAAAAAAAAAAAAAAA" }, "Sommer Regen 2027", crypto)).rejects.toThrow(/does not open/);
+  });
+
+  test("the link carries kw instead of the key; a malformed or too costly one drops the read part", async () => {
+    const wrapped = await wrapGuestContentKey(contentKey, "Sommer Regen 2027", crypto, cheap);
+    const base = { mode: "folder" as const, serverUrl: "https://sync.example.com", tenantId: "acme", displayName: "Mindoo Events" };
+    const read = { ticketId: "abcdefghij0123456780", privateKey: "MC4CAQAwBQYDK2VwBCIEJ", dbId: "gfolders_events", docId: "gfolder_lena" };
+    const fragment = encodeGuestLink({ ...base, read: { ...read, wrappedKey: wrapped } });
+    expect(fragment).not.toContain(contentKey);
+    const decoded = decodeGuestLink(fragment)!;
+    expect(decoded.read).toEqual({ ...read, wrappedKey: wrapped });
+    expect(decoded.read?.contentKey).toBeUndefined();
+    expect(decodeGuestLink(encodeGuestLink({ ...base, read: { ...read, wrappedKey: { ...wrapped, m: 1 << 20 } } }))?.read).toBeUndefined();
+    expect(decodeGuestLink(encodeGuestLink({ ...base, read: { ...read, wrappedKey: { ...wrapped, c: "short" } } }))?.read).toBeUndefined();
+    // Plain links keep working.
+    expect(decodeGuestLink(encodeGuestLink({ ...base, read: { ...read, contentKey } }))?.read?.contentKey).toBe(contentKey);
+  });
+});
+

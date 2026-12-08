@@ -13,6 +13,39 @@ import type { CryptoAdapter } from "../core/crypto/CryptoAdapter";
 export const GUEST_LINK_VERSION = 1;
 
 /** A deposit ticket the guest uses: to send files, or to answer a secured message. */
+/**
+ * The content key wrapped with the secret (`kw`, password links; see
+ * `guestKeyWrap.ts`). Binary values base64url without padding.
+ */
+export interface GuestWrappedKey {
+  /** Argon2id salt (16 bytes). */
+  s: string;
+  /** AES-GCM nonce (12 bytes). */
+  i: string;
+  /** The 32-byte content key, encrypted (48 bytes with the tag). */
+  c: string;
+  /** Argon2id memory (KiB) and passes; one lane. */
+  m: number;
+  t: number;
+}
+
+/**
+ * Whether a link's wrapped key is well-formed, with an Argon2id cost inside the
+ * bounds the server accepts for PINs (1 to 64 MiB, 1 to 10 passes), so a link
+ * cannot make the page compute for minutes.
+ */
+export function isGuestWrappedKey(value: unknown): value is GuestWrappedKey {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.s === "string" && /^[A-Za-z0-9_-]{16,64}$/.test(v.s) &&
+    typeof v.i === "string" && /^[A-Za-z0-9_-]{16}$/.test(v.i) &&
+    typeof v.c === "string" && /^[A-Za-z0-9_-]{60,80}$/.test(v.c) &&
+    Number.isInteger(v.m) && (v.m as number) >= 1024 && (v.m as number) <= 65536 &&
+    Number.isInteger(v.t) && (v.t as number) >= 1 && (v.t as number) <= 10
+  );
+}
+
 export interface GuestLinkDeposit {
   /** Ticket id. */
   ticketId: string;
@@ -113,8 +146,16 @@ export interface GuestLink {
     privateKey: string;
     dbId: string;
     docId: string;
-    /** Symmetric key of the document, base64url (32 bytes). */
-    contentKey: string;
+    /**
+     * Symmetric key of the document, base64url (32 bytes). Absent when the link
+     * carries it wrapped with the secret instead ({@link wrappedKey}).
+     */
+    contentKey?: string;
+    /**
+     * The content key wrapped with the secret (`kw`, password links): the page
+     * unwraps it with what the guest typed ({@link unwrapGuestContentKey}).
+     */
+    wrappedKey?: GuestWrappedKey;
   };
   /** `read`: a deposit ticket for answers, when the owner allows them. */
   reply?: GuestLinkDeposit;
@@ -187,7 +228,15 @@ export function encodeGuestLink(link: GuestLink): string {
     ...(link.rememberDays ? { rd: link.rememberDays } : {}),
     ...(link.deposit ? { u: packDeposit(link.deposit) } : {}),
     ...(link.read
-      ? { r: { k: link.read.ticketId, p: link.read.privateKey, d: link.read.dbId, o: link.read.docId, c: link.read.contentKey } }
+      ? {
+          r: {
+            k: link.read.ticketId,
+            p: link.read.privateKey,
+            d: link.read.dbId,
+            o: link.read.docId,
+            ...(link.read.wrappedKey ? { kw: link.read.wrappedKey } : { c: link.read.contentKey }),
+          },
+        }
       : {}),
     ...(link.reply ? { a: packDeposit(link.reply) } : {}),
     ...(link.ui ? { w: { a: link.ui.app, e: link.ui.entry, o: link.ui.origin, p: link.ui.path } } : {}),
@@ -250,8 +299,10 @@ export function decodeGuestLink(fragment: string): GuestLink | null {
   if (ui) link.ui = ui;
   if (payload.r && typeof payload.r === "object") {
     const r = payload.r as Record<string, unknown>;
-    if ([r.k, r.p, r.d, r.o, r.c].every((v) => typeof v === "string")) {
-      link.read = { ticketId: r.k as string, privateKey: r.p as string, dbId: r.d as string, docId: r.o as string, contentKey: r.c as string };
+    if ([r.k, r.p, r.d, r.o].every((v) => typeof v === "string")) {
+      const base = { ticketId: r.k as string, privateKey: r.p as string, dbId: r.d as string, docId: r.o as string };
+      if (typeof r.c === "string") link.read = { ...base, contentKey: r.c };
+      else if (isGuestWrappedKey(r.kw)) link.read = { ...base, wrappedKey: r.kw };
     }
   }
   if (payload.c && typeof payload.c === "object") {

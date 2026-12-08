@@ -849,7 +849,10 @@ export {
   GUEST_LINK_VERSION,
   type GuestLink,
   type GuestLinkDeposit,
+  isGuestWrappedKey,
+  type GuestWrappedKey,
 } from "../guest/guestLink";
+export { unwrapGuestContentKey, wrapGuestContentKey } from "../guest/guestKeyWrap";
 
 // Deposit keys of team mailboxes (docs/accesscontrol.md §6.11, "Team databases")
 export { TEAM_SHARES_DOC_ID_PREFIX, TEAM_SHARES_FORM, type TeamSharesRecord } from "./teamShares";
