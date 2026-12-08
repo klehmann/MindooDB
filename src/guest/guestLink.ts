@@ -53,7 +53,7 @@ export interface GuestLink {
    * `upload` (send files to the owner), `read` (a secured message), `meet`
    * (knock on a call) or `folder` (a folder kept up to date for the guest, with
    * hand-ins: `read` opens the folder, `deposit`, when present, takes files;
-   * e.g. a speaker's folder of Mindoo Events in `evspk_<site>`).
+   * a team's guest folder in `gfolders_<name>`, e.g. a speaker's folder).
    */
   mode: "upload" | "read" | "meet" | "folder";
   /** Origin of the tenant's sync server. */

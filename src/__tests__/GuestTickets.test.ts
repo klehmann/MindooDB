@@ -95,9 +95,9 @@ describe("guest ticket records", () => {
     expect(guestTicketRecordProblem({ ...base(), dbId: "mcal_grant1" })).toMatch(/mailbox/);
     expect(guestTicketRecordProblem({ ...base(), dbId: "contacts" })).toMatch(/not a personal, team or shared ticket database/);
     // Shared ticket databases (speakers' folders of Mindoo Events): deposit and read.
-    expect(guestTicketRecordProblem({ ...base(), dbId: "evspk_events" })).toBeNull();
-    expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "evspk_events", docId: "evspkfile_lena", docIdPrefix: undefined, maxDocs: undefined })).toBeNull();
-    expect(guestTicketRecordProblem({ ...base(), dbId: "evspk_" })).toMatch(/not a personal/);
+    expect(guestTicketRecordProblem({ ...base(), dbId: "gfolders_events" })).toBeNull();
+    expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "gfolders_events", docId: "gfolder_lena", docIdPrefix: undefined, maxDocs: undefined })).toBeNull();
+    expect(guestTicketRecordProblem({ ...base(), dbId: "gfolders_" })).toMatch(/not a personal/);
     expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "mshare_grant1" })).toMatch(/one document/);
     expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "mshare_grant1", docId: "msg_1", docIdPrefix: undefined })).toBeNull();
     expect(guestTicketRecordProblem({ ...base(), pin: { ...base().pin, iterations: 99 } })).toMatch(/PIN/);
@@ -263,8 +263,8 @@ describe("guest links", () => {
   });
 
   test("folder: a folder to read, with hand-ins", () => {
-    const read = { ticketId: "abcdefghij0123456780", privateKey: "MC4CAQAwBQYDK2VwBCIEJ", dbId: "evspk_events", docId: "gfolder_lena", contentKey: "a".repeat(43) };
-    const deposit = { ticketId: "abcdefghij0123456781", privateKey: "MC4CAQAwBQYDK2VwBCIEK", dbId: "evspk_events", depositKey: pem };
+    const read = { ticketId: "abcdefghij0123456780", privateKey: "MC4CAQAwBQYDK2VwBCIEJ", dbId: "gfolders_events", docId: "gfolder_lena", contentKey: "a".repeat(43) };
+    const deposit = { ticketId: "abcdefghij0123456781", privateKey: "MC4CAQAwBQYDK2VwBCIEK", dbId: "gfolders_events", depositKey: pem };
     const link = { mode: "folder" as const, serverUrl: "https://sync.example.com", tenantId: "acme", displayName: "Mindoo Events", read, deposit };
     const decoded = decodeGuestLink(encodeGuestLink(link))!;
     expect(decoded.mode).toBe("folder");
