@@ -1409,6 +1409,18 @@ any configured policy and even while the master switch is on.
   (it can read everything in those databases that is sealed to it, and write
   there), so grant it only to the service that needs it. Admin UIs should show it as its own decision ("this identity
   may deliver into every person's mailbox"), not as part of the key choice.
+- **One named database.** `depositDatabases` on a grant lets an identity
+  deposit into single personal databases only, with the document-id prefixes
+  named per database:
+  `setGrantPersonalDatabaseRights(gateway, { depositDatabases: { "mmail_<grantDocId>": ["evdraft_"] } }, …)`.
+  Mindoo Events uses it for "send manually": the event gateway puts finished
+  mails as drafts (`evdraft_`) into the mailbox of the person who sends them,
+  and can neither read them back nor reach anyone else's mailbox. Prefixes
+  are required here; an empty list takes that database's right away. It does
+  not depend on the tenant's `internalMail` setting. Which folder a deposited
+  document shows in is the reading client's decision (the server cannot see
+  the sealed fields): it goes by document-id prefix and signer, never by
+  fields inside the deposit.
 - **A configured policy tightens, never loosens.** The built-in rule decides
   first; for the owner, the configured read gate (§6.8) still applies on top,
   and for a depositor a matching `doc_deposit` **deny** rule wins. A `doc_read`
