@@ -3689,6 +3689,17 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       if (allowed) return { mode: "read", readOnly: true, reason: `free/busy (${mode})` };
       return { mode: "none", reason: `free/busy of another person (${mode})` };
     }
+    // One named database (§6.11): a service may deposit into exactly this
+    // person's database, with the document ids its grant names, e.g. the event
+    // gateway's drafts (`evdraft_`) in the mailbox of the person who sends its
+    // mails. Nothing else of the person's data, and no other person's.
+    const named = signerGrants
+      .map((grant) => grant.depositDatabases as Record<string, unknown> | undefined)
+      .map((byDb) => (byDb && Array.isArray(byDb[input.dbid]) ? (byDb[input.dbid] as unknown[]).map(String).filter((p) => p.length > 0) : []))
+      .find((list) => list.length > 0);
+    if (named) {
+      return { mode: "deposit", maxRecipients: 1, docIdPrefixes: named, reason: `deposit into ${input.dbid} granted` };
+    }
     const depositors = signerGrants.filter((grant) => listed(grant, "depositPrefixes"));
     if (depositors.length > 0) {
       // Document ids a deposit may use: the grant's `depositDocIdPrefixes`
@@ -3886,6 +3897,10 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    * it is, an empty list removes the right. `depositDocIdPrefixes` sets the
    * document ids a deposit may use per database prefix (e.g.
    * `{ mmail_: ["memo_"] }`, the built-in default); an empty list allows any id.
+   * `depositDatabases` lets the identity deposit into single personal databases
+   * only, with the document-id prefixes given per database (e.g.
+   * `{ "mmail_<grantDocId>": ["evdraft_"] }`); prefixes are required there, and
+   * an empty list takes that database's right away again.
    */
   async setGrantPersonalDatabaseRights(
     username: string,
@@ -3893,10 +3908,17 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       depositPrefixes?: string[];
       accessPrefixes?: string[];
       depositDocIdPrefixes?: Record<string, string[]>;
+      depositDatabases?: Record<string, string[]>;
     },
     administrationPrivateKey: EncryptedPrivateKey,
     administrationPrivateKeyPassword: string,
   ): Promise<void> {
+    for (const [dbId, ids] of Object.entries(rights.depositDatabases ?? {})) {
+      if (!personalDatabaseOwner(dbId)) {
+        throw new Error(`depositDatabases: "${dbId}" is not a personal database like "mmail_<grantDocId>"`);
+      }
+      validateDocIdPrefixes(ids, `depositDatabases.${dbId}`);
+    }
     for (const prefix of [...(rights.depositPrefixes ?? []), ...(rights.accessPrefixes ?? [])]) {
       if (!PERSONAL_DATABASE_PREFIX_REGEX.test(prefix)) {
         throw new Error(`depositPrefixes: "${prefix}" is not a personal-database prefix like "mmail_"`);
@@ -3923,6 +3945,14 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
             const merged = { ...((data.depositDocIdPrefixes as Record<string, string[]> | undefined) ?? {}) };
             for (const [prefix, ids] of Object.entries(rights.depositDocIdPrefixes)) merged[prefix] = [...new Set(ids)];
             data.depositDocIdPrefixes = merged;
+          }
+          if (rights.depositDatabases) {
+            const merged = { ...((data.depositDatabases as Record<string, string[]> | undefined) ?? {}) };
+            for (const [dbId, ids] of Object.entries(rights.depositDatabases)) {
+              if (ids.length) merged[dbId] = [...new Set(ids)];
+              else delete merged[dbId];
+            }
+            data.depositDatabases = merged;
           }
         },
         { signingKeyPair, signingKeyPassword: administrationPrivateKeyPassword },

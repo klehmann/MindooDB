@@ -470,6 +470,37 @@ describe("doc_deposit on a real server (HTTP)", () => {
       expect(pushed.every((r) => r.id.startsWith("event_"))).toBe(true);
     });
 
+    test("a service granted one mailbox (depositDatabases) deposits there with its own ids, nowhere else", async () => {
+      // e.g. the event gateway's drafts in the mailbox of the person who sends its mails.
+      const t = await setup({ acl: false });
+      await internalMailOff(t);
+      await t.directory.setGrantPersonalDatabaseRights!(t.gatewayName, { depositDatabases: { [t.janeMail]: ["evdraft_"] } }, t.adminKey, PASSWORD);
+      await t.pushDirectory();
+      await pull(t.gateway.tenant, "directory");
+      const gatewayDb = await openDb(t.gateway.tenant, t.janeMail);
+      const draft = await depositFor(gatewayDb, t.janeUser.username, { type: "draft", subject: "Bitte bestätige deine Anmeldung" }, "evdraft");
+      const message = await depositFor(gatewayDb, t.janeUser.username, {}, "memo");
+      const pushed = await push(t.gateway.tenant, t.janeMail);
+      const refused = pushed.docs.rejectedEntries ?? [];
+      // Only its own prefix: a "message" cannot be planted.
+      expect(refused.some((r) => r.id.startsWith(draft.getId()))).toBe(false);
+      expect(refused.some((r) => r.id.startsWith(message.getId()))).toBe(true);
+      expect(refused.map((r) => r.reason).join(" ")).toMatch(/must start with "evdraft_"/);
+      // It cannot read back what it deposited.
+      await expect(gatewayDb.pullChangesFrom(await t.gateway.tenant.connectToServer(baseUrl, t.janeMail, StoreKind.docs))).rejects.toThrow(DENIED);
+      // Jane reads the draft.
+      const janeDb = await pull(t.jane, t.janeMail, true);
+      expect((await janeDb.getDocument(draft.getId())).getData().subject).toBe("Bitte bestätige deine Anmeldung");
+      // Karsten's mailbox stays closed to it.
+      await expect(openDb(t.gateway.tenant, t.karstenMail)).rejects.toThrow(/read access/);
+      // The admin takes the right away again.
+      await t.directory.setGrantPersonalDatabaseRights!(t.gatewayName, { depositDatabases: { [t.janeMail]: [] } }, t.adminKey, PASSWORD);
+      await t.pushDirectory();
+      const later = await t.gateway.tenant.connectToServer(baseUrl, t.janeMail, StoreKind.docs);
+      await expect(later.hasEntries(["x"])).rejects.toThrow(DENIED);
+      await expect(t.directory.setGrantPersonalDatabaseRights!(t.gatewayName, { depositDatabases: { notpersonal: ["a_"] } }, t.adminKey, PASSWORD)).rejects.toThrow(/not a personal database/);
+    });
+
     test("without depositPrefixes on its grant the gateway may not deposit", async () => {
       const t = await setup({ acl: false });
       await internalMailOff(t);

@@ -4564,7 +4564,7 @@ export interface MindooTenantDirectory {
   listPersonalSharesDelegatedTo?(delegateGrantDocId: string): Promise<import("./personalShares").PersonalSharesRecord[]>;
   setGrantPersonalDatabaseRights?(
     username: string,
-    rights: { depositPrefixes?: string[]; accessPrefixes?: string[]; depositDocIdPrefixes?: Record<string, string[]> },
+    rights: { depositPrefixes?: string[]; accessPrefixes?: string[]; depositDocIdPrefixes?: Record<string, string[]>; depositDatabases?: Record<string, string[]> },
     administrationPrivateKey: EncryptedPrivateKey,
     administrationPrivateKeyPassword: string,
   ): Promise<void>;
