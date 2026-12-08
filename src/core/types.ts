@@ -4493,6 +4493,8 @@ export interface MindooTenantDirectory {
     maxDocs?: number;
     maxUses?: number;
     maxBytes?: number;
+    /** Read and deposit: days a browser may stay signed in without the PIN (1 to 30). */
+    rememberDays?: number;
     pinParams?: Partial<import("./crypto/argon2id").Argon2idParams>;
     publicKey?: string;
   }): Promise<{

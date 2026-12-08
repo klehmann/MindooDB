@@ -91,6 +91,9 @@ describe("guest ticket records", () => {
 
   test("structure: deposit prefix, mailbox target, read needs a document", () => {
     expect(guestTicketRecordProblem(base())).toBeNull();
+    expect(guestTicketRecordProblem({ ...base(), rememberDays: 30 })).toBeNull();
+    expect(guestTicketRecordProblem({ ...base(), rememberDays: 31 })).toMatch(/rememberDays/);
+    expect(guestTicketRecordProblem({ ...base(), rememberDays: 1.5 })).toMatch(/rememberDays/);
     expect(guestTicketRecordProblem({ ...base(), docIdPrefix: "memo_" })).toMatch(/memo_tabcdefghij0123456789/);
     expect(guestTicketRecordProblem({ ...base(), dbId: "mcal_grant1" })).toMatch(/mailbox/);
     expect(guestTicketRecordProblem({ ...base(), dbId: "contacts" })).toMatch(/not a personal, team or shared ticket database/);
@@ -280,6 +283,9 @@ describe("guest links", () => {
     const base = { mode: "folder" as const, serverUrl: "https://sync.example.com", tenantId: "acme", displayName: "Mindoo Events", read };
     const ui = { app: "mindoodb-app-events", entry: "speaker", origin: "https://app-events.mindoodb.com", path: "guest/speaker.html" };
     expect(decodeGuestLink(encodeGuestLink({ ...base, ui }))?.ui).toEqual(ui);
+    // "Remember this device": the page asks only when the link says the ticket allows it.
+    expect(decodeGuestLink(encodeGuestLink({ ...base, rememberDays: 30 }))?.rememberDays).toBe(30);
+    expect(decodeGuestLink(encodeGuestLink({ ...base, rememberDays: 99 }))?.rememberDays).toBeUndefined();
     expect(decodeGuestLink(encodeGuestLink({ ...base, ui: { ...ui, origin: "http://localhost:4840" } }))?.ui?.origin).toBe("http://localhost:4840");
     for (const bad of [
       { ...ui, origin: "http://evil.example.com" },

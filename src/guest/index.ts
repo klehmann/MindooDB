@@ -20,6 +20,7 @@
 
 export {
   GuestTicketSession,
+  createGuestDeviceKey,
   GuestTicketSignInError,
   type GuestTicketSignInOptions,
   type GuestTicketSessionState,

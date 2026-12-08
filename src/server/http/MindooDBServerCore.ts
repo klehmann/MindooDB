@@ -1188,7 +1188,7 @@ export class MindooDBServerCore {
 
   async authenticate(req: ServerRequest): Promise<ServerResponse> {
     try {
-      const { challenge, signature, pin, encryptionPublicKey } = req.body;
+      const { challenge, signature, pin, encryptionPublicKey, rememberDevice, renew } = req.body;
 
       if (!challenge || !signature) {
         return jsonResponse(400, { error: "challenge and signature are required" });
@@ -1203,9 +1203,21 @@ export class MindooDBServerCore {
       }
 
       const authService = await this.tenantManager.getAuthService(req.tenantId!);
+      // Remembered devices (§6.14): a device key with the PIN, or key and signature instead of it.
+      if (rememberDevice !== undefined && rememberDevice !== null) validateStringLength(rememberDevice, 1024, "rememberDevice");
+      const renewal =
+        renew && typeof renew === "object" && typeof renew.devicePublicKey === "string" && typeof renew.deviceSignature === "string"
+          ? { devicePublicKey: renew.devicePublicKey, deviceSignature: renew.deviceSignature }
+          : undefined;
+      if (renewal) {
+        validateStringLength(renewal.devicePublicKey, 1024, "renew.devicePublicKey");
+        validateStringLength(renewal.deviceSignature, 512, "renew.deviceSignature");
+      }
       const result = await authService.authenticate(challenge, base64ToBytes(signature), {
         ...(typeof pin === "string" ? { pin } : {}),
         ...(typeof encryptionPublicKey === "string" ? { encryptionPublicKey } : {}),
+        ...(typeof rememberDevice === "string" ? { rememberDevice } : {}),
+        ...(renewal ? { renew: renewal } : {}),
       });
 
       // Return 401 on a failed authentication instead of 200 (audit, Low): a

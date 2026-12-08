@@ -22,7 +22,7 @@ import { MindooDBServer } from "../node/server/MindooDBServer";
 import { GuestTicketSession, GuestTicketSignInError } from "../appendonlystores/network/GuestTicketClient";
 import type { ClientNetworkContentAddressedStore } from "../appendonlystores/network/ClientNetworkContentAddressedStore";
 import { GUEST_TICKET_MAX_FAILED_PINS, guestTicketDepositPrefix } from "../core/guestTickets";
-import { depositGuestDocument, depositGuestMessage, readGuestDocument, GUEST_DELIVERY_BY } from "../guest";
+import { createGuestDeviceKey, depositGuestDocument, depositGuestMessage, readGuestDocument, GUEST_DELIVERY_BY } from "../guest";
 import {
   type ContentAddressedStore,
   PUBLIC_INFOS_KEY_ID,
@@ -720,5 +720,51 @@ describe("guest tickets on a real server (HTTP)", () => {
     await push(t.jane, USER_DIRECTORY_DB_ID);
     const late = await depositGuestDocument(resumed!, { dbId, depositPublicKey: depositKey.publicKeyPem, document: { type: "speaker.bio", fields: {} } }).catch((e) => e);
     expect(String(late instanceof Error ? late.message : JSON.stringify(late))).toMatch(/revoked|denied|not available|invalid|expired/i);
+  });
+
+  test("remember this device: a browser key renews without the PIN until the ticket, a new PIN or the lock ends it", async () => {
+    const t = await setup();
+    const { keyId, contentKey } = await t.jane.createGuestShareKey!();
+    const share = await openDb(t.jane, t.janeShare);
+    const shared = await share.createDocument({ decryptionKeyId: keyId, initialValues: { subject: "Mappe" } });
+    await push(t.jane, t.janeShare);
+    const options = { serverUrl: baseUrl, tenantId: t.tenantId, cryptoAdapter: crypto };
+    const read = { dbId: t.janeShare, docId: shared.getId(), contentKey };
+
+    // Capped by the ticket's end: 10 days left, 7 remembered.
+    const ticket = await issue(t, { mode: "read", dbId: t.janeShare, docId: shared.getId(), maxUses: 3, rememberDays: 7, expiresAt: Date.now() + 10 * 86_400_000 });
+    const device = await createGuestDeviceKey(crypto);
+    expect(device.privateKey.extractable).toBe(false);
+    const first = await GuestTicketSession.signIn({ ...options, privateKeyPkcs8: ticket.privateKeyPkcs8!, pin: PIN, rememberDevice: device });
+    expect(first.rememberedUntil! - Date.now()).toBeGreaterThan(6.9 * 86_400_000);
+    expect(first.rememberedUntil!).toBeLessThanOrEqual(ticket.record.expiresAt);
+
+    // Back later: no PIN, and it counts no use.
+    const again = await GuestTicketSession.renew({ ...options, privateKeyPkcs8: ticket.privateKeyPkcs8! }, device);
+    expect((await readGuestDocument(again, read)).data.subject).toBe("Mappe");
+    for (let i = 0; i < 3; i++) await GuestTicketSession.renew({ ...options, privateKeyPkcs8: ticket.privateKeyPkcs8! }, device);
+
+    // Another browser with the same link has no say without the PIN.
+    const stranger = await createGuestDeviceKey(crypto);
+    await expect(GuestTicketSession.renew({ ...options, privateKeyPkcs8: ticket.privateKeyPkcs8! }, stranger)).rejects.toThrow(/not remembered/);
+
+    // A ticket that does not allow it remembers nobody.
+    const plain = await issue(t, { mode: "read", dbId: t.janeShare, docId: shared.getId(), maxUses: 3 });
+    const plainSession = await GuestTicketSession.signIn({ ...options, privateKeyPkcs8: plain.privateKeyPkcs8!, pin: PIN, rememberDevice: device });
+    expect(plainSession.rememberedUntil).toBeUndefined();
+    await expect(GuestTicketSession.renew({ ...options, privateKeyPkcs8: plain.privateKeyPkcs8! }, device)).rejects.toThrow(/does not remember/);
+
+    // A new PIN: remembered browsers enter the new one.
+    const directory = (await t.jane.openDirectory()) as MindooTenantDirectory;
+    await directory.setGuestTicketPin!(ticket.ticketId, "neue-pin 99", { pinParams: PIN_PARAMS });
+    await push(t.jane, USER_DIRECTORY_DB_ID);
+    await expect(GuestTicketSession.renew({ ...options, privateKeyPkcs8: ticket.privateKeyPkcs8! }, device)).rejects.toThrow(/not remembered/);
+
+    // Revoked: the remembered browser is out as well.
+    const second = await GuestTicketSession.signIn({ ...options, privateKeyPkcs8: ticket.privateKeyPkcs8!, pin: "neue-pin 99", rememberDevice: device });
+    expect(second.rememberedUntil).toBeDefined();
+    await directory.revokeGuestTicket!(ticket.ticketId);
+    await push(t.jane, USER_DIRECTORY_DB_ID);
+    await expect(GuestTicketSession.renew({ ...options, privateKeyPkcs8: ticket.privateKeyPkcs8! }, device)).rejects.toThrow(/revoked|not available|no longer|unknown/i);
   });
 });
