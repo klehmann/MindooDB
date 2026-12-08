@@ -38,6 +38,7 @@ import {
   guestTicketDepositPrefix,
   guestTicketRecordProblem,
   hashGuestTicketPin,
+  isSharedGuestTicketDatabase,
   isGuestTicketEntryShape,
   normalizeGuestTicketKey,
   parseGuestTicket,
@@ -2396,7 +2397,8 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   /**
    * The owner of `dbId` if `signingKey` acts for them at `trustedTime`: a
    * device (or certified device) of the person whose grant the personal
-   * database is named after, or a member of a team database's group. Null
+   * database is named after, a member of a team database's group, or, for a
+   * shared ticket database (`evspk_<site>`), a member who may read it. Null
    * otherwise.
    */
   private async guestTicketOwner(
@@ -2404,6 +2406,9 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     signingKey: string,
     trustedTime: number,
   ): Promise<{ prefix: string; grantDocId: string } | null> {
+    if (isSharedGuestTicketDatabase(dbId)) {
+      return (await this.memberCanReadDatabase(dbId, signingKey, trustedTime)) ? { prefix: "", grantDocId: dbId } : null;
+    }
     const head = await this.getDirectoryStateHead();
     const owner = personalDatabaseOwner(dbId, head.defaultPolicy?.personalDatabasePrefixes ?? []);
     if (!owner) return null;
@@ -2480,11 +2485,11 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       if (options?.dbId && info.record.dbId !== options.dbId) continue;
       const creatorHash = await this.resolveUsernameHashForSigningKey(info.creatorSigningKey, info.createdAtTrusted);
       const isMine = signingKeysEqual(info.creatorSigningKey, me.userSigningPublicKey) || (!!myHash && creatorHash === myHash);
-      // Team tickets: every current member of the team sees them.
+      // Team tickets: every current member of the team sees them (shared ticket databases: everyone who reads it).
       const teamMember =
         info.record.mode === "knock"
           ? !!(await this.knockTicketIssuer(info.record.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))
-          : isTeamDatabasePrefix(info.owner.prefix)
+          : isTeamDatabasePrefix(info.owner.prefix) || isSharedGuestTicketDatabase(info.record.dbId)
             ? !!(await this.guestTicketOwner(info.record.dbId, me.userSigningPublicKey, Number.MAX_SAFE_INTEGER))
             : false;
       if (isMine || teamMember) result.push(info);
@@ -2649,7 +2654,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    */
   async createGuestTicket(input: {
     mode: GuestTicketMode;
-    /** `mmail_<grant>` / `tmail_<id>` for deposit, any database of the owner for read. */
+    /** `mmail_<grant>` / `tmail_<id>` / `evspk_<site>` for deposit, any database of the owner (or a shared ticket database) for read. */
     dbId: string;
     /** Read: the one document. */
     docId?: string;

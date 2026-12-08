@@ -1892,7 +1892,7 @@ of the owner (personal-document rule: only its creator changes it):
 |---|---|
 | `publicKey` | Ed25519 key made only for this ticket; the private half goes to the guest in the link fragment |
 | `mode` | `"deposit"` or `"read"` |
-| `dbId` | deposit: the mailbox, `mmail_<grantDocId>` or a team mailbox `tmail_<mailboxId>`; read: any personal or team database of the owner (built in for this: `mshare_<grantDocId>`) |
+| `dbId` | deposit: the mailbox, `mmail_<grantDocId>` or a team mailbox `tmail_<mailboxId>`, or a shared ticket database; read: any personal or team database of the owner (built in for this: `mshare_<grantDocId>`), or a shared ticket database |
 | `docIdPrefix` | deposit: always `memo_t<ticketId>` |
 | `docId` | read: the one document |
 | `maxDocs` / `maxUses` | deposit: documents in all (default 1); read: sign-ins in all (default 1) |
@@ -1908,6 +1908,16 @@ the person the personal database is named after, or a current member of a
 team mailbox's group. The server checks that again on every use, so a ticket
 dies with the owner's access (a revoked device, a member who left the team).
 Anyone else's `ptkt_` document for the same database counts for nothing.
+
+**Shared ticket databases** (`GUEST_TICKET_SHARED_DATABASE_PREFIXES`, built
+in: `evspk_<site>`, the speakers' area of Mindoo Events) belong to no person.
+Any current member who may read such a database (`doc_read` allowed) issues
+deposit and read tickets for it, like knock tickets for calls (§6.15), and
+the server checks that again on every use; the tenant's `guestTickets` policy
+applies as for mailboxes. Every member who reads the database sees its
+tickets (`listGuestTickets`). Deposits are sealed to a deposit key of a group
+document in that database (the event team), so only the team opens them; a
+read ticket opens one folder document encrypted with a guest share key.
 
 ```ts
 const ticket = await directory.createGuestTicket({

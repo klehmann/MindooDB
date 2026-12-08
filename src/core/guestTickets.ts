@@ -24,8 +24,10 @@
  *
  * Who may write tickets for a database: for `mmail_<grant>` (and the other
  * personal databases) a device of that grant's person, for `tmail_<id>` a
- * current member of the team's group. A ticket written by anyone else counts
- * for nothing.
+ * current member of the team's group, for a shared ticket database
+ * ({@link GUEST_TICKET_SHARED_DATABASE_PREFIXES}, e.g. `evspk_<site>`, the
+ * speakers' folders of Mindoo Events) any current member who may read it. A
+ * ticket written by anyone else counts for nothing.
  */
 
 import { argon2id, type Argon2idParams } from "./crypto/argon2id";
@@ -44,8 +46,22 @@ export const GUEST_TICKET_MAX_FAILED_PINS = 5;
 /** Ticket ids: 12 to 40 lowercase letters and digits. */
 export const GUEST_TICKET_ID_REGEX = /^[a-z0-9]{12,40}$/;
 
-/** Databases a deposit ticket may target (messages into a mailbox). */
-export const GUEST_TICKET_DEPOSIT_DATABASE_PREFIXES: readonly string[] = ["mmail_", "tmail_"];
+/**
+ * Shared databases of a team that guest tickets may target (deposit and read)
+ * although they belong to no person: `evspk_<site>` holds the speakers'
+ * folders of Mindoo Events (read tickets, one folder each) and what speakers
+ * hand in (deposit tickets, sealed to the team's deposit key). Whoever may
+ * read such a database may issue tickets for it, as for calls (§6.15).
+ */
+export const GUEST_TICKET_SHARED_DATABASE_PREFIXES: readonly string[] = ["evspk_"];
+
+/** Whether `dbId` is a shared ticket database ({@link GUEST_TICKET_SHARED_DATABASE_PREFIXES}). */
+export function isSharedGuestTicketDatabase(dbId: string): boolean {
+  return GUEST_TICKET_SHARED_DATABASE_PREFIXES.some((prefix) => dbId.startsWith(prefix) && dbId.length > prefix.length);
+}
+
+/** Databases a deposit ticket may target (messages into a mailbox, hand-ins into a shared ticket database). */
+export const GUEST_TICKET_DEPOSIT_DATABASE_PREFIXES: readonly string[] = ["mmail_", "tmail_", ...GUEST_TICKET_SHARED_DATABASE_PREFIXES];
 
 /** Default Argon2id parameters for ticket PINs (OWASP: 19 MiB, 2 passes, 1 lane). */
 export const DEFAULT_GUEST_TICKET_PIN_PARAMS: Readonly<Argon2idParams> = {
@@ -323,12 +339,12 @@ export function guestTicketRecordProblem(record: GuestTicketRecord, extraPersona
     return null;
   }
   if (record.purpose !== undefined) return "only knock tickets have a purpose";
-  if (!personalDatabaseOwner(record.dbId, extraPersonalPrefixes)) {
-    return `"${record.dbId}" is not a personal or team database`;
+  if (!personalDatabaseOwner(record.dbId, extraPersonalPrefixes) && !isSharedGuestTicketDatabase(record.dbId)) {
+    return `"${record.dbId}" is not a personal, team or shared ticket database`;
   }
   if (record.mode === "deposit") {
     if (!GUEST_TICKET_DEPOSIT_DATABASE_PREFIXES.some((p) => record.dbId.startsWith(p))) {
-      return "deposit tickets target a mailbox (mmail_ or tmail_)";
+      return `deposit tickets target a mailbox (mmail_ or tmail_) or a shared ticket database (${GUEST_TICKET_SHARED_DATABASE_PREFIXES.join(", ")})`;
     }
     if (record.docIdPrefix !== guestTicketDepositPrefix(record.ticketId)) {
       return `deposit tickets use the document id prefix "${guestTicketDepositPrefix(record.ticketId)}"`;

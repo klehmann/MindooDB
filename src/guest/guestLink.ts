@@ -49,8 +49,13 @@ export interface GuestLinkMeet {
 }
 
 export interface GuestLink {
-  /** `upload` (send files to the owner), `read` (a secured message) or `meet` (knock on a call). */
-  mode: "upload" | "read" | "meet";
+  /**
+   * `upload` (send files to the owner), `read` (a secured message), `meet`
+   * (knock on a call) or `folder` (a folder kept up to date for the guest, with
+   * hand-ins: `read` opens the folder, `deposit`, when present, takes files;
+   * e.g. a speaker's folder of Mindoo Events in `evspk_<site>`).
+   */
+  mode: "upload" | "read" | "meet" | "folder";
   /** Origin of the tenant's sync server. */
   serverUrl: string;
   tenantId: string;
@@ -60,9 +65,9 @@ export interface GuestLink {
   pinHint?: string;
   /** `date`: the secret is a date; the page asks with a date picker and sends `YYYY-MM-DD`. */
   pinInput?: "text" | "date";
-  /** `upload`: the ticket to deposit with. */
+  /** `upload` (and `folder`, for hand-ins): the ticket to deposit with. */
   deposit?: GuestLinkDeposit;
-  /** `read`: the ticket that opens the message. */
+  /** `read` and `folder`: the ticket that opens the message or folder. */
   read?: {
     ticketId: string;
     privateKey: string;
@@ -173,7 +178,7 @@ export function decodeGuestLink(fragment: string): GuestLink | null {
   } catch {
     return null;
   }
-  if (payload.v !== GUEST_LINK_VERSION || (payload.m !== "upload" && payload.m !== "read" && payload.m !== "meet")) return null;
+  if (payload.v !== GUEST_LINK_VERSION || (payload.m !== "upload" && payload.m !== "read" && payload.m !== "meet" && payload.m !== "folder")) return null;
   if (typeof payload.s !== "string" || typeof payload.t !== "string" || typeof payload.n !== "string") return null;
   let server: URL;
   try {
@@ -228,7 +233,7 @@ export function decodeGuestLink(fragment: string): GuestLink | null {
   }
   if (link.mode === "meet" && !link.meet) return null;
   if (link.mode === "upload" && !link.deposit) return null;
-  if (link.mode === "read" && !link.read) return null;
+  if ((link.mode === "read" || link.mode === "folder") && !link.read) return null;
   return link;
 }
 

@@ -1291,6 +1291,13 @@ export interface MindooTenant {
    * once as `contentKey` (base64url) for the link.
    */
   createGuestShareKey?(): Promise<{ keyId: string; contentKey: string }>;
+  /**
+   * Put a guest share key another device made into this device's KeyBag (a
+   * team member updates a guest folder: the key comes from a record only the
+   * team reads). `keyId` must start with `gshare_`; `contentKey` is the
+   * base64url key from {@link createGuestShareKey}.
+   */
+  importGuestShareKey?(keyId: string, contentKey: string): Promise<void>;
   publishPersonalShares?(input: {
     depositKeys?: Record<string, import("./personalShares").PersonalShareDepositKey>;
     delegates?: import("./personalShares").PersonalShareDelegate[];

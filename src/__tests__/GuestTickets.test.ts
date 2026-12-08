@@ -93,7 +93,11 @@ describe("guest ticket records", () => {
     expect(guestTicketRecordProblem(base())).toBeNull();
     expect(guestTicketRecordProblem({ ...base(), docIdPrefix: "memo_" })).toMatch(/memo_tabcdefghij0123456789/);
     expect(guestTicketRecordProblem({ ...base(), dbId: "mcal_grant1" })).toMatch(/mailbox/);
-    expect(guestTicketRecordProblem({ ...base(), dbId: "contacts" })).toMatch(/not a personal or team database/);
+    expect(guestTicketRecordProblem({ ...base(), dbId: "contacts" })).toMatch(/not a personal, team or shared ticket database/);
+    // Shared ticket databases (speakers' folders of Mindoo Events): deposit and read.
+    expect(guestTicketRecordProblem({ ...base(), dbId: "evspk_events" })).toBeNull();
+    expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "evspk_events", docId: "evspkfile_lena", docIdPrefix: undefined, maxDocs: undefined })).toBeNull();
+    expect(guestTicketRecordProblem({ ...base(), dbId: "evspk_" })).toMatch(/not a personal/);
     expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "mshare_grant1" })).toMatch(/one document/);
     expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "mshare_grant1", docId: "msg_1", docIdPrefix: undefined })).toBeNull();
     expect(guestTicketRecordProblem({ ...base(), pin: { ...base().pin, iterations: 99 } })).toMatch(/PIN/);
@@ -256,5 +260,18 @@ describe("guest links", () => {
     expect(decodeGuestLink(encodeGuestLink({ ...link, serverUrl: "javascript:alert(1)" }))).toBeNull();
     expect(decodeGuestLink("v1.garbage")).toBeNull();
     expect(decodeGuestLink(encodeGuestLink({ ...link, deposit: undefined }))).toBeNull();
+  });
+
+  test("folder: a folder to read, with hand-ins", () => {
+    const read = { ticketId: "abcdefghij0123456780", privateKey: "MC4CAQAwBQYDK2VwBCIEJ", dbId: "evspk_events", docId: "gfolder_lena", contentKey: "a".repeat(43) };
+    const deposit = { ticketId: "abcdefghij0123456781", privateKey: "MC4CAQAwBQYDK2VwBCIEK", dbId: "evspk_events", depositKey: pem };
+    const link = { mode: "folder" as const, serverUrl: "https://sync.example.com", tenantId: "acme", displayName: "Mindoo Events", read, deposit };
+    const decoded = decodeGuestLink(encodeGuestLink(link))!;
+    expect(decoded.mode).toBe("folder");
+    expect(decoded.read).toEqual(read);
+    expect(decoded.deposit?.ticketId).toBe(deposit.ticketId);
+    // Without hand-ins it still opens; without the folder it is no link.
+    expect(decodeGuestLink(encodeGuestLink({ ...link, deposit: undefined }))?.deposit).toBeUndefined();
+    expect(decodeGuestLink(encodeGuestLink({ ...link, read: undefined } as never))).toBeNull();
   });
 });
