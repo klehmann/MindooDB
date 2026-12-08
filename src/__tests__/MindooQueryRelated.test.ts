@@ -23,7 +23,7 @@ import {
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 import { createNodeSqliteExecutor } from "../node/appendonlystores/sqlite/NodeSqliteStore";
 import { createViewLanguage } from "../core/expressions";
-import { MindooQueryError, type MindooQuery, type MindooQueryResult } from "../core/query/types";
+import type { MindooQuery, MindooQueryResult } from "../core/query/types";
 import { setSummarySqlMinEntries } from "../core/query/executeQuery";
 import { queryAcross } from "../core/query/queryAcross";
 
@@ -329,7 +329,7 @@ describe("db.query related", () => {
     await expect(customersDb.query!({ ...base, related: { x: openInvoices() } }, { allowFullScan: true })).rejects.toThrow(
       /allowFullScan/
     );
-    await expect(queryAcross([customersDb], { ...base, related: { x: openInvoices() } })).rejects.toThrow(MindooQueryError);
+    await expect(queryAcross([{ db: customersDb }], { ...base, related: { x: openInvoices() } })).rejects.toThrow(/do not support related/);
 
     // A list joined on a field could count a related document twice.
     const tags = await tenant.openDB("tags");
