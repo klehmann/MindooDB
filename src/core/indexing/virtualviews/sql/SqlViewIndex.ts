@@ -126,7 +126,59 @@ export class SqlViewIndex {
       CREATE TABLE IF NOT EXISTS ${t.meta} (view_id TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL) WITHOUT ROWID;
     `);
     await this.ensureRoot();
+    await this.repairCategoryCounts();
     this.initialized = true;
+  }
+
+  /** The meta row that marks a view whose category counts were checked (see repairCategoryCounts). */
+  private countsCheckedId(): string {
+    return `${this.viewId}\u0001catcounts`;
+  }
+
+  /**
+   * Once per stored view: recomputes the category counts of every category
+   * from the stored categories. Indexes written through an executor that
+   * reports no change counts inside a transaction (SQL RPC: `changes: -1`)
+   * before this fix never counted new categories on their parents, so the
+   * root of a categorized view had no children and navigators found nothing.
+   * The document counts were never affected.
+   */
+  private async repairCategoryCounts(): Promise<void> {
+    const t = SQL_VIEW_TABLES;
+    const marker = await this.sql.get(`SELECT state FROM ${t.meta} WHERE view_id = ?`, [this.countsCheckedId()]);
+    if (marker) return;
+    const rows = (await this.sql.all(
+      `SELECT cat_key, parent_key, child_cat_count, descendant_cat_count FROM ${t.cat} WHERE view_id = ?`,
+      [this.viewId],
+    )) as unknown as Array<{ cat_key: string; parent_key: string; child_cat_count: number; descendant_cat_count: number }>;
+    const children = new Map<string, string[]>();
+    for (const row of rows) {
+      if (row.cat_key === "") continue;
+      const list = children.get(row.parent_key) ?? [];
+      list.push(row.cat_key);
+      children.set(row.parent_key, list);
+    }
+    const descendants = new Map<string, number>();
+    const countDescendants = (key: string): number => {
+      const known = descendants.get(key);
+      if (known !== undefined) return known;
+      let count = 0;
+      for (const child of children.get(key) ?? []) count += 1 + countDescendants(child);
+      descendants.set(key, count);
+      return count;
+    };
+    for (const row of rows) {
+      const childCat = children.get(row.cat_key)?.length ?? 0;
+      const descCat = countDescendants(row.cat_key);
+      if (Number(row.child_cat_count) === childCat && Number(row.descendant_cat_count) === descCat) continue;
+      await this.sql.run(`UPDATE ${t.cat} SET child_cat_count = ?, descendant_cat_count = ? WHERE view_id = ? AND cat_key = ?`, [
+        childCat,
+        descCat,
+        this.viewId,
+        row.cat_key,
+      ]);
+    }
+    await this.sql.run(`INSERT OR REPLACE INTO ${t.meta} (view_id, state) VALUES (?, ?)`, [this.countsCheckedId(), "1"]);
   }
 
   private async ensureRoot(): Promise<void> {
@@ -153,6 +205,7 @@ export class SqlViewIndex {
     for (const table of Object.values(SQL_VIEW_TABLES)) {
       await this.sql.run(`DELETE FROM ${table} WHERE view_id = ?`, [this.viewId]);
     }
+    await this.sql.run(`DELETE FROM ${SQL_VIEW_TABLES.meta} WHERE view_id = ?`, [this.countsCheckedId()]);
     this.generation++;
     this.initialized = false;
   }
@@ -252,24 +305,29 @@ export class SqlViewIndex {
           for (let level = 0; level < row.categories.length; level++) {
             const category = row.categories[level];
             if (!knownCategories.has(category.key)) {
-              const created = await this.sql.run(
-                `INSERT OR IGNORE INTO ${t.cat} (view_id, cat_key, parent_key, level, cat_id, value, col, indent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                [
-                  this.viewId,
-                  category.key,
-                  parentKey,
-                  level,
-                  viewCategoryId(category.key),
-                  encodeViewValues({ v: category.value }),
-                  category.column,
-                  category.indent,
-                ],
-              );
-              knownCategories.add(category.key);
-              if (created.changes > 0) {
+              // Asked before inserting: inside a transaction an SQL RPC executor reports no change counts.
+              const exists = await this.sql.get(`SELECT 1 AS present FROM ${t.cat} WHERE view_id = ? AND cat_key = ?`, [
+                this.viewId,
+                category.key,
+              ]);
+              if (!exists) {
+                await this.sql.run(
+                  `INSERT INTO ${t.cat} (view_id, cat_key, parent_key, level, cat_id, value, col, indent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                  [
+                    this.viewId,
+                    category.key,
+                    parentKey,
+                    level,
+                    viewCategoryId(category.key),
+                    encodeViewValues({ v: category.value }),
+                    category.column,
+                    category.indent,
+                  ],
+                );
                 delta(parentKey).childCat++;
                 for (const key of pathKeys) delta(key).descCat++;
               }
+              knownCategories.add(category.key);
             }
             pathKeys.push(category.key);
             parentKey = category.key;
