@@ -2673,6 +2673,8 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     maxDocs?: number;
     maxUses?: number;
     maxBytes?: number;
+    /** Read and deposit: days a browser may stay signed in without the PIN (1 to 30). */
+    rememberDays?: number;
     /** Argon2id parameters (tests use smaller ones). */
     pinParams?: Partial<Argon2idParams>;
     /**
@@ -2744,6 +2746,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       publicKey,
       dbId: input.dbId,
       ...(input.mode === "deposit" ? { docIdPrefix: guestTicketDepositPrefix(ticketId), maxDocs: input.maxDocs ?? 1 } : {}),
+      ...(input.mode !== "knock" && input.rememberDays !== undefined ? { rememberDays: input.rememberDays } : {}),
       ...(input.mode === "read" ? { docId: input.docId, maxUses: input.maxUses ?? 1 } : {}),
       ...(input.mode === "knock"
         ? {

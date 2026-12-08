@@ -8,6 +8,7 @@ import type {
 } from "./types";
 import { NetworkError, NetworkErrorType } from "./types";
 import { Logger, MindooLogger, getDefaultLogLevel } from "../../logging";
+import { guestDeviceRenewalBytes } from "../../guestTickets";
 
 /**
  * Sign-in of guest ticket keys (docs/accesscontrol.md §6.14), supplied by the
@@ -19,11 +20,24 @@ import { Logger, MindooLogger, getDefaultLogLevel } from "../../logging";
 export interface GuestTicketAuthority {
   /** `known: false` for a key that is no ticket's; otherwise whether the ticket is usable now. */
   check(signingPublicKey: string): Promise<{ known: boolean; ok: boolean; ticketId?: string; reason?: string }>;
-  /** Checks the PIN (counting wrong ones, locking at the limit) and counts the sign-in. */
+  /**
+   * Checks the PIN (counting wrong ones, locking at the limit) and counts the sign-in.
+   * With `rememberDevice` (a browser's ECDSA P-256 public key) and a ticket that
+   * allows it, the browser may later renew without the PIN until `rememberedUntil`.
+   */
   signIn(
     signingPublicKey: string,
     pin: string,
-  ): Promise<{ ok: true; ticketId: string } | { ok: false; reason: string; locked?: boolean; remainingPinAttempts?: number }>;
+    options?: { rememberDevice?: string },
+  ): Promise<
+    | { ok: true; ticketId: string; rememberedUntil?: number }
+    | { ok: false; reason: string; locked?: boolean; remainingPinAttempts?: number }
+  >;
+  /** A remembered browser's renewal without the PIN (its signature already checked). */
+  renew?(
+    signingPublicKey: string,
+    deviceKey: string,
+  ): Promise<{ ok: true; ticketId: string; rememberedUntil: number } | { ok: false; reason: string }>;
   /** Whether a token issued for `ticketId` is still good (ticket valid, not locked). */
   isActive(ticketId: string, signingPublicKey: string): Promise<boolean>;
 }
@@ -41,6 +55,20 @@ export interface GuestAdmissionAuthority {
 
 /** Longest accepted guest transport key (RSA SPKI PEM). */
 const MAX_GUEST_ENCRYPTION_KEY_LENGTH = 4096;
+/** Longest accepted remembered-device key (ECDSA P-256 SPKI PEM is about 180 characters). */
+const MAX_GUEST_DEVICE_KEY_LENGTH = 1024;
+
+/** What a guest sends with `authenticate` besides the ticket key's signature (§6.14). */
+export interface GuestAuthenticateInput {
+  /** The guest ticket's PIN. */
+  pin?: string;
+  /** RSA-OAEP SPKI PEM the server wraps read entries to (a guest has no grant). */
+  encryptionPublicKey?: string;
+  /** With the PIN: remember this browser's ECDSA P-256 public key (SPKI PEM), if the ticket allows it. */
+  rememberDevice?: string;
+  /** Instead of the PIN: a remembered browser's key and its signature (base64) over the challenge. */
+  renew?: { devicePublicKey: string; deviceSignature: string };
+}
 
 /**
  * Authentication service for network sync operations.
@@ -338,12 +366,7 @@ export class AuthenticationService {
   async authenticate(
     challenge: string,
     signature: Uint8Array,
-    guest?: {
-      /** The guest ticket's PIN (§6.14). */
-      pin?: string;
-      /** RSA-OAEP SPKI PEM the server wraps read entries to (a guest has no grant). */
-      encryptionPublicKey?: string;
-    },
+    guest?: GuestAuthenticateInput,
   ): Promise<AuthResult> {
     this.logger.debug(`Authenticating challenge: ${challenge}`);
     
@@ -511,11 +534,16 @@ export class AuthenticationService {
     challenge: string,
     signature: Uint8Array,
     signingPublicKey: string,
-    guest?: { pin?: string; encryptionPublicKey?: string },
+    guest?: GuestAuthenticateInput,
   ): Promise<AuthResult> {
     if (!this.guestTickets) return { success: false, error: "Guest tickets are not supported by this server" };
     if (!(await this.verifySignature(challenge, signature, signingPublicKey))) {
       return { success: false, error: "Invalid signature" };
+    }
+    for (const key of [guest?.rememberDevice, guest?.renew?.devicePublicKey]) {
+      if (key !== undefined && (typeof key !== "string" || key.length > MAX_GUEST_DEVICE_KEY_LENGTH || !key.includes("PUBLIC KEY"))) {
+        return { success: false, error: "Guest ticket: invalid device key" };
+      }
     }
     // Knock tickets may come without a PIN; the ticket service decides whether one is needed.
     const pin = typeof guest?.pin === "string" ? guest.pin : "";
@@ -529,7 +557,26 @@ export class AuthenticationService {
     ) {
       return { success: false, error: "Guest ticket: invalid encryption public key" };
     }
-    const result = await this.guestTickets.signIn(signingPublicKey, pin);
+    // A remembered browser (§6.14, `rememberDays`): the ticket key's signature (the link)
+    // and the device key's signature over the same challenge (this browser) replace the PIN.
+    if (guest?.renew && !pin) {
+      if (!this.guestTickets.renew) return { success: false, error: "Guest ticket: remembering devices is not supported" };
+      const deviceSignature = typeof guest.renew.deviceSignature === "string" ? this.base64ToUint8Array(guest.renew.deviceSignature) : null;
+      if (!deviceSignature || !(await this.verifyDeviceSignature(challenge, deviceSignature, guest.renew.devicePublicKey))) {
+        return { success: false, error: "Guest ticket: invalid device signature" };
+      }
+      const renewed = await this.guestTickets.renew(signingPublicKey, guest.renew.devicePublicKey);
+      if (!renewed.ok) return { success: false, error: `Guest ticket: ${renewed.reason}` };
+      const token = await this.generateToken(`$guest:${renewed.ticketId}`, {
+        deviceSigningKey: signingPublicKey,
+        guestTicketId: renewed.ticketId,
+        ...(encryptionPublicKey ? { guestEncryptionPublicKey: encryptionPublicKey } : {}),
+        expirationMs: this.guestTokenExpirationMs,
+      });
+      this.logger.info(`Guest ticket renewal (remembered device): ${renewed.ticketId}`);
+      return { success: true, token, guestRememberedUntil: renewed.rememberedUntil };
+    }
+    const result = await this.guestTickets.signIn(signingPublicKey, pin, guest?.rememberDevice ? { rememberDevice: guest.rememberDevice } : undefined);
     if (!result.ok) {
       return {
         success: false,
@@ -546,7 +593,20 @@ export class AuthenticationService {
       expirationMs: this.guestTokenExpirationMs,
     });
     this.logger.info(`Guest ticket sign-in: ${result.ticketId}`);
-    return { success: true, token };
+    return { success: true, token, ...(result.rememberedUntil ? { guestRememberedUntil: result.rememberedUntil } : {}) };
+  }
+
+  /** ECDSA P-256 / SHA-256 signature of a remembered browser over the challenge (its own domain). */
+  private async verifyDeviceSignature(challenge: string, signature: Uint8Array, publicKeyPem: string): Promise<boolean> {
+    try {
+      const subtle = this.cryptoAdapter.getSubtle();
+      const der = this.base64ToUint8Array(publicKeyPem.replace(/-----[A-Z ]+-----/g, "").replace(/\s/g, ""));
+      const key = await subtle.importKey("spki", der.buffer.slice(der.byteOffset, der.byteOffset + der.byteLength) as ArrayBuffer, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]);
+      const data = guestDeviceRenewalBytes(challenge);
+      return await subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, signature.buffer.slice(signature.byteOffset, signature.byteOffset + signature.byteLength) as ArrayBuffer, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer);
+    } catch {
+      return false;
+    }
   }
 
   /** Admitted guest sign-in (§6.15): the signature with the admitted key is all it takes. */

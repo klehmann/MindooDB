@@ -21,6 +21,7 @@ import type { GuestTicketAuthority } from "../core/appendonlystores/network/Auth
 import type { ServerGuestTicketUsage } from "../appendonlystores/network/ServerNetworkContentAddressedStore";
 import {
   GUEST_TICKET_MAX_FAILED_PINS,
+  GUEST_TICKET_MAX_REMEMBERED_DEVICES,
   guestTicketPinFingerprint,
   verifyGuestTicketPin,
   type GuestTicketInfo,
@@ -51,6 +52,12 @@ interface TicketState {
   docs: number;
   bytes: number;
   lastUsedAt?: number;
+  /**
+   * Browsers that may renew their session without the PIN ("remember this device",
+   * `rememberDays` on the ticket): their ECDSA P-256 public key (SPKI PEM) and until
+   * when. A new PIN clears them.
+   */
+  devices?: Array<{ key: string; until: number }>;
 }
 
 interface RegistryData {
@@ -124,6 +131,8 @@ export class GuestTicketService implements GuestTicketAuthority, ServerGuestTick
       state.pinFingerprint = pinFingerprint;
       state.failedPinAttempts = 0;
       delete state.lockedAt;
+      // A new PIN: browsers remembered with the old one must enter the new one.
+      delete state.devices;
     }
     return state;
   }
@@ -145,7 +154,9 @@ export class GuestTicketService implements GuestTicketAuthority, ServerGuestTick
     if (this.isLocked(state)) {
       return { known: true, ok: false, ticketId: ticket.ticketId, reason: "locked after too many wrong PINs" };
     }
-    if (ticket.record.mode !== "deposit" && state.uses >= limits.maxUses) {
+    // A spent ticket may still let a remembered browser renew; the PIN sign-in refuses it.
+    const remembered = (state.devices ?? []).some((device) => device.until > Date.now());
+    if (ticket.record.mode !== "deposit" && state.uses >= limits.maxUses && !remembered) {
       return { known: true, ok: false, ticketId: ticket.ticketId, reason: "all uses of the guest ticket are spent" };
     }
     return { known: true, ok: true, ticketId: ticket.ticketId };
@@ -154,7 +165,11 @@ export class GuestTicketService implements GuestTicketAuthority, ServerGuestTick
   async signIn(
     signingPublicKey: string,
     pin: string,
-  ): Promise<{ ok: true; ticketId: string } | { ok: false; reason: string; locked?: boolean; remainingPinAttempts?: number }> {
+    options?: { rememberDevice?: string },
+  ): Promise<
+    | { ok: true; ticketId: string; rememberedUntil?: number }
+    | { ok: false; reason: string; locked?: boolean; remainingPinAttempts?: number }
+  > {
     if (typeof this.directory.evaluateGuestTicket !== "function") return { ok: false, reason: "not supported" };
     const first = await this.directory.evaluateGuestTicket(signingPublicKey);
     if (!first.ok) return { ok: false, reason: first.reason };
@@ -194,9 +209,46 @@ export class GuestTicketService implements GuestTicketAuthority, ServerGuestTick
       }
       state.uses += 1;
       state.lastUsedAt = Date.now();
+      const rememberedUntil = this.remember(state, ticket.record, options?.rememberDevice);
       this.save();
-      return { ok: true as const, ticketId: ticket.ticketId };
+      return { ok: true as const, ticketId: ticket.ticketId, ...(rememberedUntil ? { rememberedUntil } : {}) };
     });
+  }
+
+  /** Registers a browser's device key when the ticket allows it; answers until when. */
+  private remember(state: TicketState, record: { rememberDays?: number; expiresAt: number }, deviceKey: string | undefined): number | undefined {
+    if (!deviceKey || !record.rememberDays) return undefined;
+    const now = Date.now();
+    const until = Math.min(now + record.rememberDays * 86_400_000, record.expiresAt);
+    const key = normalizeKey(deviceKey);
+    const devices = (state.devices ?? []).filter((device) => device.until > now && device.key !== key);
+    devices.push({ key, until });
+    state.devices = devices.slice(-GUEST_TICKET_MAX_REMEMBERED_DEVICES);
+    return until;
+  }
+
+  /**
+   * A remembered browser renews its session without the PIN (the caller checked its
+   * signature with `deviceKey`). Refused when the ticket is no longer usable, locked,
+   * or the device is not (or no longer) remembered. Counts no use.
+   */
+  async renew(
+    signingPublicKey: string,
+    deviceKey: string,
+  ): Promise<{ ok: true; ticketId: string; rememberedUntil: number } | { ok: false; reason: string }> {
+    if (typeof this.directory.evaluateGuestTicket !== "function") return { ok: false, reason: "not supported" };
+    const evaluation = await this.directory.evaluateGuestTicket(signingPublicKey);
+    if (!evaluation.ok) return { ok: false, reason: evaluation.reason };
+    const { ticket, limits } = evaluation;
+    const state = this.stateFor(ticket.ticketId, guestTicketPinFingerprint(ticket.record.pin));
+    if (this.isLocked(state)) return { ok: false, reason: "locked after too many wrong PINs" };
+    if (!ticket.record.rememberDays) return { ok: false, reason: "this ticket does not remember devices" };
+    const key = normalizeKey(deviceKey);
+    const device = (state.devices ?? []).find((entry) => entry.key === key && entry.until > Date.now());
+    if (!device) return { ok: false, reason: "this device is not remembered (enter the PIN)" };
+    state.lastUsedAt = Date.now();
+    this.save();
+    return { ok: true, ticketId: ticket.ticketId, rememberedUntil: Math.min(device.until, ticket.record.expiresAt) };
   }
 
   async isActive(ticketId: string, signingPublicKey: string): Promise<boolean> {
@@ -251,6 +303,10 @@ export class GuestTicketService implements GuestTicketAuthority, ServerGuestTick
     }
     return result;
   }
+}
+
+function normalizeKey(pem: string): string {
+  return pem.replace(/-----[A-Z ]+-----/g, "").replace(/\s+/g, "");
 }
 
 function emptyState(pinFingerprint: string): TicketState {
