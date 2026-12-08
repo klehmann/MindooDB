@@ -621,16 +621,16 @@ describe("guest tickets on a real server (HTTP)", () => {
     expect((await signIn(t, reply.privateKeyPkcs8!)).ticketId).toBe(reply.ticketId);
   });
 
-  test("shared ticket database (evspk_): any member who reads it issues tickets; hand-ins and the speaker's folder", async () => {
+  test("shared ticket database (gfolders_): any member who reads it issues tickets; hand-ins and the speaker's folder", async () => {
     const t = await setup();
-    const dbId = "evspk_events";
+    const dbId = "gfolders_events";
     // The event team's group in the shared database (Jane and Karsten) with a deposit key for hand-ins.
     const janeDb = await openDb(t.jane, dbId);
     const team = await janeDb.createDocument({ recipients: [t.karstenUser.username], initialValues: { name: "Event team" } });
     const depositKey = await janeDb.createDepositKey!(team.getId());
     // The speaker's folder, encrypted with a key that only the link carries.
     const { keyId, contentKey } = await t.jane.createGuestShareKey!();
-    const folder = await janeDb.createDocument({ id: "evspkfile_lena", assumeUniqueId: true, decryptionKeyId: keyId, initialValues: { form: "speakerfolder", name: "Dr. Lena Hoffmann" } });
+    const folder = await janeDb.createDocument({ id: "gfolder_lena", assumeUniqueId: true, decryptionKeyId: keyId, initialValues: { form: "speakerfolder", name: "Dr. Lena Hoffmann" } });
     await push(t.jane, dbId);
 
     // Karsten (no owner of anything here, but he reads the database) issues the hand-in ticket.
@@ -673,7 +673,7 @@ describe("guest tickets on a real server (HTTP)", () => {
     const t = await setup({ guestTickets: "off" });
     const directory = (await t.jane.openDirectory()) as MindooTenantDirectory;
     await expect(
-      directory.createGuestTicket!({ mode: "deposit", dbId: "evspk_events", displayName: "x", pin: PIN, pinParams: PIN_PARAMS, expiresAt: Date.now() + 1000 }),
+      directory.createGuestTicket!({ mode: "deposit", dbId: "gfolders_events", displayName: "x", pin: PIN, pinParams: PIN_PARAMS, expiresAt: Date.now() + 1000 }),
     ).rejects.toThrow(/switched off/);
     await expect(
       directory.createGuestTicket!({ mode: "deposit", dbId: "evgw_events", displayName: "x", pin: PIN, pinParams: PIN_PARAMS, expiresAt: Date.now() + 1000 }),
