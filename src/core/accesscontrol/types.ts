@@ -339,6 +339,16 @@ llm?: LlmEndpointPolicy;
    */
   media?: MediaGatewayPolicy;
   /**
+   * The tenant's event gateway (Mindoo Events): the service that publishes
+   * event websites, takes registrations and sends participant mail. **Tenant-
+   * level only**, like `media`. Clients read it; the sync server does not
+   * interpret it.
+   *
+   * Absent or `{}` = the tenant names no event gateway. The whole object is
+   * replaced on write. See {@link EventGatewayPolicy}.
+   */
+  events?: EventGatewayPolicy;
+  /**
    * More personal-database prefixes (§6.11), in addition to the built-in ones
    * (`mmail_`). Tenant default policy only. Adding a prefix only ever makes
    * databases more private: the built-in rule applies to every database id
@@ -547,6 +557,24 @@ export interface MediaGatewayPolicy {
 }
 
 /**
+ * The `events` block of the tenant default policy: the event gateway an
+ * events app works with.
+ *
+ * The gateway is itself a member of the tenant (it joined with `$publicinfos`
+ * only) and receives the keys of the website and operations databases through
+ * key distribution. Naming it here, in an admin-signed directory document,
+ * tells an app which gateway the tenant uses, so it can link to the published
+ * pages and let the app reach exactly that origin.
+ */
+export interface EventGatewayPolicy {
+  /**
+   * Origin of the event gateway, e.g. `https://events.example.com`: `https`
+   * (or `http` on a loopback host), no path, credentials, query or fragment.
+   */
+  gatewayUrl?: string;
+}
+
+/**
  * The effective baseline defaults when a policy document exists but omits a
  * field (§6.1). Snapshot and purge default to denied (admin-only).
  */
@@ -564,6 +592,7 @@ export const DEFAULT_POLICY_DEFAULTS: Required<
     | "requireUserKeyGenerationSignatureSince"
     | "llm"
     | "media"
+    | "events"
     | "personalDatabasePrefixes"
     | "internalMail"
     | "internalMailLimits"
@@ -1052,6 +1081,10 @@ export function validateAccessPolicy(
   if (policy.media !== undefined) {
     validateMediaGatewayPolicy(policy.media);
   }
+
+  if (policy.events !== undefined) {
+    validateEventGatewayPolicy(policy.events);
+  }
 }
 
 const MEDIA_URLS_MAX = 10;
@@ -1133,6 +1166,31 @@ export function validateMediaGatewayPolicy(media: unknown): void {
   }
   if (mediaUrls?.length && gatewayUrl === undefined) {
     throw new Error("media.mediaUrls needs media.gatewayUrl");
+  }
+}
+
+/** True for an event gateway origin: `https`, or `http` on a loopback host. */
+export function isValidEventGatewayUrl(value: string): boolean {
+  return isBareOrigin(value, ["https:"], ["http:"]);
+}
+
+/** Validate the `events` block of a policy before it is written. Throws on violation. */
+export function validateEventGatewayPolicy(events: unknown): void {
+  if (typeof events !== "object" || events === null || Array.isArray(events)) {
+    throw new Error("events must be an object");
+  }
+  for (const key of Object.keys(events)) {
+    if (key !== "gatewayUrl") {
+      throw new Error(`events.${key} is not a known field`);
+    }
+  }
+  const { gatewayUrl } = events as EventGatewayPolicy;
+  if (gatewayUrl !== undefined) {
+    if (typeof gatewayUrl !== "string" || !isValidEventGatewayUrl(gatewayUrl)) {
+      throw new Error(
+        "events.gatewayUrl must be an https origin (http on localhost) without path, credentials, query or fragment",
+      );
+    }
   }
 }
 
@@ -1224,6 +1282,7 @@ export function effectivePolicy(
     | "requireUserKeyGenerationSignatureSince"
     | "llm"
     | "media"
+    | "events"
     | "personalDatabasePrefixes"
     | "internalMail"
     | "internalMailLimits"

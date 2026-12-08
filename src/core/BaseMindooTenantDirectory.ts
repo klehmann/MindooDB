@@ -145,12 +145,14 @@ import {
   WithFieldClause,
   LlmEndpointPolicy,
   MediaGatewayPolicy,
+  EventGatewayPolicy,
   aclRuleDocId,
   aclDbPolicyDocId,
   aclKeyDistributionDocId,
   effectivePolicy,
   validateAccessPolicy,
   isValidMediaGatewayUrl,
+  isValidEventGatewayUrl,
   isValidMediaServerUrl,
   validateAclRule,
   validateKeyDistribution,
@@ -3369,6 +3371,20 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   }
 
   /**
+   * The tenant's event gateway (`events` block of `acl_defaultpolicy`, §6.9b)
+   * at the directory head, or `null` when the tenant names none. Like `media`
+   * it does not follow the master switch, and an invalid origin is left out.
+   */
+  async getEventGatewayPolicy(): Promise<EventGatewayPolicy | null> {
+    const head = await this.getDirectoryStateHead();
+    const events = head.defaultPolicy?.events;
+    if (!events?.gatewayUrl || !isValidEventGatewayUrl(events.gatewayUrl)) {
+      return null;
+    }
+    return { gatewayUrl: events.gatewayUrl };
+  }
+
+  /**
    * Whether the current user may use a client's AI assistant with this
    * tenant's data (`llm_use`, §6.9), at the directory head. The baseline is
    * `llm.denyUse`; `llm_use` allow/deny rules target users and groups like any
@@ -4013,6 +4029,9 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     }
     if (policy.media !== undefined) {
       throw new Error("media is a tenant-level setting; set it on the default policy");
+    }
+    if (policy.events !== undefined) {
+      throw new Error("events is a tenant-level setting; set it on the default policy");
     }
     await this.writePolicyDoc(
       aclDbPolicyDocId(dbid),

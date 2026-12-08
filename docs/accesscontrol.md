@@ -516,6 +516,11 @@ interface DefaultAccessPolicyDoc {
    *  assistant built into the client). TENANT-LEVEL ONLY, client-enforced.
    *  See section 6.9. */
   llm?: { allowedEndpoints?: string[]; defaultEndpoint?: string; denyUse?: boolean };
+
+  /** The tenant's media gateway for calls (section 6.9a) and event gateway
+   *  (section 6.9b). TENANT-LEVEL ONLY, client-read. */
+  media?: { gatewayUrl?: string; mediaUrls?: string[] };
+  events?: { gatewayUrl?: string };
 }
 ```
 
@@ -1223,6 +1228,31 @@ media?: {
   What the gateway may see is decided by its own membership, not by this block.
 - **Backward compatibility**: absent means "none named". Older clients ignore
   the field.
+
+### 6.9b Event gateway (`events`)
+
+A tenant can name the **event gateway** an events app (Mindoo Events) works
+with: the service that publishes event websites, takes registrations and sends
+participant mail. Like the media gateway it is a member of the tenant that
+joined with `$publicinfos` only; the keys of the website and operations
+databases reach it through key distribution (§13.6).
+
+```ts
+events?: {
+  gatewayUrl?: string;   // e.g. "https://events.example.com"
+}
+```
+
+- **Tenant-level only**, read from `acl_defaultpolicy`, like `media`.
+- **Origin only**: `https` (`http` on a loopback host), no path, credentials,
+  query, fragment or wildcard.
+- **Read** with `MindooTenantDirectory.getEventGatewayPolicy()`: `null` when
+  the tenant names no gateway or the value is not a valid origin. It ignores the
+  master switch.
+- **Write** with `setDefaultAccessPolicy({ events })`. The block is replaced as
+  a whole; `{ events: {} }` clears it. `setDatabaseAccessPolicy` rejects it.
+- **Not interpreted by the sync server**, and it grants the gateway nothing:
+  what it may read is decided by the keys distributed to it.
 
 ### 6.10 Deposit without read access (`doc_deposit`)
 
