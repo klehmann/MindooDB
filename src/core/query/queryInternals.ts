@@ -2,7 +2,13 @@ import type { MindooDB } from "../types";
 import { evaluateExpression, type ExpressionEvaluationContext } from "../expressions";
 import { getSummaryFieldValue } from "../indexing/summary/extractSummaryFields";
 import { compareValues } from "../indexing/virtualviews/types";
-import type { MindooQueryCoverage, MindooQueryRow, MindooQuerySortKey, ParsedMindooQuery } from "./types";
+import type {
+  MindooQueryCoverage,
+  MindooQueryRelatedFigures,
+  MindooQueryRow,
+  MindooQuerySortKey,
+  ParsedMindooQuery,
+} from "./types";
 
 /**
  * Pieces shared by the root query scan ({@link executeQuery}) and the
@@ -46,9 +52,19 @@ export function sortDirectionDescending(sortKey: MindooQuerySortKey): boolean {
 export function computeSortValues(
   sortKeys: MindooQuerySortKey[],
   context: ExpressionEvaluationContext,
-  textScore?: number
+  textScore?: number,
+  related?: Record<string, MindooQueryRelatedFigures>
 ): unknown[] {
   return sortKeys.map((sortKey) => {
+    if (sortKey.related !== undefined) {
+      const figures = related?.[sortKey.related];
+      const value = !figures ? null : sortKey.total === undefined ? figures.count : figures.totals[sortKey.total] ?? null;
+      // A row without a total (no related document with a number) comes
+      // last in either direction: "top customers by revenue" must not
+      // start with the customers that have none.
+      if (value === null) return sortDirectionDescending(sortKey) ? -Number.MAX_VALUE : Number.MAX_VALUE;
+      return value;
+    }
     if (sortKey.special === "textScore") {
       return textScore ?? 0;
     }
@@ -78,6 +94,14 @@ export function compareCandidates(
     }
   }
   return left.docId.localeCompare(right.docId);
+}
+
+/** A candidate as a result row (without the scan bookkeeping). */
+export function toResultRow({ docId, fields, lastModified, textScore, related }: CandidateRow): MindooQueryRow {
+  const row: MindooQueryRow = { docId, fields, lastModified };
+  if (textScore !== undefined) row.textScore = textScore;
+  if (related !== undefined) row.related = related;
+  return row;
 }
 
 export function projectFields(

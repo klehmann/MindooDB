@@ -268,6 +268,9 @@ export interface AuthResult {
   /** Guest ticket sign-in refused because the ticket is locked (too many wrong PINs). */
   locked?: boolean;
 
+  /** Guest ticket sign-in with a remembered device (§6.14): ms epoch until which it may renew without the PIN. */
+  guestRememberedUntil?: number;
+
   /** Admitted guest sign-in: when the admission ends (ms, server clock), extensions included (§6.16). */
   guestAdmissionExpiresAt?: number;
 }

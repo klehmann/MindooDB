@@ -153,6 +153,13 @@ export interface GuestTicketRecord {
    * ticket lets guests into calls and meetings.
    */
   purpose?: "chat";
+  /**
+   * Read and deposit: how many days (1 to {@link GUEST_TICKET_MAX_REMEMBER_DAYS}) a
+   * browser may stay signed in after the PIN, renewing its session with a key that
+   * never leaves it ("remember this device"). Absent: every new session needs the PIN.
+   * Revoking or expiring the ticket, a new PIN or the lock end remembered devices.
+   */
+  rememberDays?: number;
   /** Required for deposit and read tickets; optional for knock tickets. */
   pin?: GuestTicketPinHash;
   pinKind?: GuestTicketPinKind;
@@ -217,6 +224,21 @@ function num(value: unknown): number | undefined {
 }
 
 /** The deposit document id prefix of a ticket. */
+/** Longest "remember this device" a ticket may allow (docs/accesscontrol.md §6.14). */
+export const GUEST_TICKET_MAX_REMEMBER_DAYS = 30;
+
+/** Most devices one ticket remembers at a time; the oldest goes first. */
+export const GUEST_TICKET_MAX_REMEMBERED_DEVICES = 10;
+
+/**
+ * What a remembered device signs to renew its session without the PIN: the
+ * server's challenge under its own domain, so the signature cannot stand for any
+ * other use of the key.
+ */
+export function guestDeviceRenewalBytes(challenge: string): Uint8Array {
+  return new TextEncoder().encode(`mindoodb-guest-device-renewal-v1\n${challenge}`);
+}
+
 export function guestTicketDepositPrefix(ticketId: string): string {
   return `memo_t${ticketId}`;
 }
@@ -318,6 +340,12 @@ export function guestTicketRecordProblem(record: GuestTicketRecord, extraPersona
   if (!record.publicKey || !record.publicKey.includes("PUBLIC KEY")) return "public key missing";
   if (!record.displayName || record.displayName.length > 200) return "display name must be 1 to 200 characters";
   if (!Number.isFinite(record.expiresAt) || record.expiresAt <= 0) return "expiresAt missing";
+  if (record.rememberDays !== undefined) {
+    if (record.mode === "knock") return "knock tickets cannot remember devices";
+    if (!Number.isInteger(record.rememberDays) || record.rememberDays < 1 || record.rememberDays > GUEST_TICKET_MAX_REMEMBER_DAYS) {
+      return `rememberDays must be 1 to ${GUEST_TICKET_MAX_REMEMBER_DAYS}`;
+    }
+  }
   if (record.pin || record.mode !== "knock") {
     if (!record.pin || !guestTicketPinParamsAcceptable(record.pin)) return "PIN hash missing or its parameters out of bounds";
     if (!record.pin.salt || !record.pin.hash) return "PIN hash missing";
@@ -418,7 +446,7 @@ export function parseGuestTicket(data: Record<string, unknown> | null | undefine
   if (docIdPrefix) record.docIdPrefix = docIdPrefix;
   const docId = text(data.docId);
   if (docId) record.docId = docId;
-  for (const field of ["maxDocs", "maxUses", "maxBytes", "validFrom", "maxCallMs"] as const) {
+  for (const field of ["maxDocs", "maxUses", "maxBytes", "validFrom", "maxCallMs", "rememberDays"] as const) {
     const value = num(data[field]);
     if (value !== undefined) record[field] = value;
   }

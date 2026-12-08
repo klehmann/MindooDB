@@ -132,6 +132,12 @@ export interface GuestLink {
   pinHint?: string;
   /** `date`: the secret is a date; the page asks with a date picker and sends `YYYY-MM-DD`. */
   pinInput?: "text" | "date";
+  /**
+   * Days the guest's browser may stay signed in without the PIN (the tickets'
+   * `rememberDays`), so the page can offer "remember this device". The server
+   * decides; this only tells the page whether to ask.
+   */
+  rememberDays?: number;
   /** `upload` (and `folder`, for hand-ins): the ticket to deposit with. */
   deposit?: GuestLinkDeposit;
   /** `read` and `folder`: the ticket that opens the message or folder. */
@@ -219,6 +225,7 @@ export function encodeGuestLink(link: GuestLink): string {
     n: link.displayName,
     ...(link.pinHint ? { h: link.pinHint } : {}),
     ...(link.pinInput === "date" ? { f: "date" } : {}),
+    ...(link.rememberDays ? { rd: link.rememberDays } : {}),
     ...(link.deposit ? { u: packDeposit(link.deposit) } : {}),
     ...(link.read
       ? {
@@ -282,6 +289,7 @@ export function decodeGuestLink(fragment: string): GuestLink | null {
     displayName: payload.n.slice(0, 200),
     ...(typeof payload.h === "string" ? { pinHint: payload.h.slice(0, 200) } : {}),
     ...(payload.f === "date" ? { pinInput: "date" as const } : {}),
+    ...(Number.isInteger(payload.rd) && (payload.rd as number) >= 1 && (payload.rd as number) <= 30 ? { rememberDays: payload.rd as number } : {}),
   };
   const deposit = unpackDeposit(payload.u);
   if (deposit) link.deposit = deposit;

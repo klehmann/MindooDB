@@ -11,6 +11,7 @@
 
 import type { CryptoAdapter } from "../../core/crypto/CryptoAdapter";
 import { authChallengeSigningBytes } from "../../core/crypto/AuthChallenge";
+import { guestDeviceRenewalBytes } from "../../core/guestTickets";
 import { NetworkError, NetworkErrorType } from "../../core/appendonlystores/network/types";
 import { StoreKind } from "../../core/types";
 import { ClientNetworkContentAddressedStore } from "./ClientNetworkContentAddressedStore";
@@ -61,6 +62,20 @@ export interface GuestTicketSignInOptions {
   cryptoAdapter: CryptoAdapter;
   /** Defaults to the global `fetch`. */
   fetchImpl?: typeof fetch;
+  /**
+   * Remember this browser (when the ticket allows it, `rememberDays`): the key pair
+   * from {@link createGuestDeviceKey}, kept by the page (IndexedDB); later
+   * {@link GuestTicketSession.renew} signs in with it instead of the PIN.
+   */
+  rememberDevice?: CryptoKeyPair;
+}
+
+/**
+ * A browser's own key for "remember this device": ECDSA P-256, the private half not
+ * extractable, so it stays in this browser (store the CryptoKeyPair in IndexedDB).
+ */
+export async function createGuestDeviceKey(cryptoAdapter: CryptoAdapter): Promise<CryptoKeyPair> {
+  return (await cryptoAdapter.getSubtle().generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"])) as CryptoKeyPair;
 }
 
 /**
@@ -93,6 +108,34 @@ export class GuestTicketSession {
    * server locks the ticket until its owner sets a new PIN.
    */
   static async signIn(options: GuestTicketSignInOptions): Promise<GuestTicketSession> {
+    const subtle = options.cryptoAdapter.getSubtle();
+    const rememberDevice = options.rememberDevice
+      ? pem("PUBLIC KEY", new Uint8Array(await subtle.exportKey("spki", options.rememberDevice.publicKey)))
+      : undefined;
+    return GuestTicketSession.open(options, async () => ({ pin: options.pin, ...(rememberDevice ? { rememberDevice } : {}) }));
+  }
+
+  /**
+   * A remembered browser signs in again without the PIN (`rememberDays` on the ticket,
+   * docs/accesscontrol.md §6.14): the ticket key from the link signs the challenge as
+   * always, and the device key from {@link createGuestDeviceKey} that was passed to
+   * {@link signIn} as `rememberDevice` signs it too. Throws a
+   * {@link GuestTicketSignInError} when the device is not (or no longer) remembered.
+   */
+  static async renew(options: Omit<GuestTicketSignInOptions, "pin" | "rememberDevice">, device: CryptoKeyPair): Promise<GuestTicketSession> {
+    const subtle = options.cryptoAdapter.getSubtle();
+    const devicePublicKey = pem("PUBLIC KEY", new Uint8Array(await subtle.exportKey("spki", device.publicKey)));
+    return GuestTicketSession.open({ ...options, pin: "" }, async (challenge) => {
+      const bytes = guestDeviceRenewalBytes(challenge);
+      const deviceSignature = new Uint8Array(await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, device.privateKey, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer));
+      return { renew: { devicePublicKey, deviceSignature: toBase64(deviceSignature) } };
+    });
+  }
+
+  private static async open(
+    options: GuestTicketSignInOptions,
+    credentials: (challenge: string) => Promise<Record<string, unknown>>,
+  ): Promise<GuestTicketSession> {
     const subtle = options.cryptoAdapter.getSubtle();
     const doFetch = options.fetchImpl ?? fetch;
     const pkcs8 = fromBase64Url(options.privateKeyPkcs8);
@@ -133,7 +176,7 @@ export class GuestTicketSession {
     const auth = await post("/auth/authenticate", {
       challenge: challenge.data.challenge,
       signature: toBase64(signature),
-      pin: options.pin,
+      ...(await credentials(challenge.data.challenge)),
       encryptionPublicKey,
     });
     if (auth.data.success !== true || typeof auth.data.token !== "string") {
@@ -143,8 +186,16 @@ export class GuestTicketSession {
         typeof auth.data.remainingPinAttempts === "number" ? auth.data.remainingPinAttempts : undefined,
       );
     }
-    return new GuestTicketSession(options, signingKey, signingPublicKey, transportKeys.privateKey, auth.data.token);
+    const session = new GuestTicketSession(options, signingKey, signingPublicKey, transportKeys.privateKey, auth.data.token);
+    if (typeof auth.data.guestRememberedUntil === "number") session.rememberedUntil = auth.data.guestRememberedUntil;
+    return session;
   }
+
+  /**
+   * Until when (ms epoch) this browser may come back without the PIN: set after a
+   * sign-in with `rememberDevice` on a ticket that allows it, and after {@link renew}.
+   */
+  rememberedUntil?: number;
 
   /**
    * The session again from a saved state (same link key), without the PIN,

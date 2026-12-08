@@ -21,6 +21,7 @@
 export { isGuestWrappedKey, unwrapGuestContentKey, wrapGuestContentKey, type GuestWrappedKey } from "./guestKeyWrap";
 export {
   GuestTicketSession,
+  createGuestDeviceKey,
   GuestTicketSignInError,
   type GuestTicketSignInOptions,
   type GuestTicketSessionState,

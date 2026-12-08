@@ -1959,6 +1959,20 @@ what the guest typed (`unwrapGuestContentKey`) after the sign-in. Not for PINs o
 dates: those can be tried offline. The Argon2id cost in `kw` must stay within the
 PIN bounds (1 to 64 MiB, 1 to 10 passes), else the link's read part is dropped.
 
+**Remember this device.** A read or deposit ticket may set `rememberDays`
+(1 to 30). Then the guest page can create a browser key (ECDSA P-256, the
+private half not extractable, `createGuestDeviceKey`) and send its public
+half with the PIN (`rememberDevice`). The server keeps it with the ticket's
+state (not in the token, so it survives restarts) until `min(now +
+rememberDays, expiresAt)` and answers `guestRememberedUntil`. Later
+`GuestTicketSession.renew` signs in without the PIN: the ticket key signs the
+challenge as always (the link), and the device key signs
+`mindoodb-guest-device-renewal-v1\n<challenge>` (this browser). A copied link
+alone is not enough, and a renewal counts no use. A new PIN, the lock,
+revoking or expiry end remembered devices; at most 10 per ticket, the oldest
+goes first. The link carries `rd` (the days) only so the page knows whether to
+offer it; the server decides.
+
 **The guest's side: `mindoodb/guest`.** A slim entry point for pages such as
 haven-ext, without tenant, key bag or directory sync:
 
