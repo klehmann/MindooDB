@@ -5518,6 +5518,13 @@ export class BaseMindooDB implements MindooDB {
       }
       // Author trust and key visibility are independent layers: without the
       // decryption key the doc stays governed by reconcileKeyVisibility.
+      // A sealed doc's key (`$sealed:<docId>`) lives only in the session cache
+      // until its wraps are read: read them first, or a cold session (another
+      // start, a reload) skips the bump below although it can read the doc, and
+      // the summary entry purged above never comes back.
+      if (isSealedKeyId(visibility.decryptionKeyId)) {
+        await this.ingestSealedKeyFromEntries(metadata);
+      }
       if (!(await this.tenant.hasDecryptionKey(visibility.decryptionKeyId))) {
         continue;
       }

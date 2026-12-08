@@ -320,6 +320,11 @@ export interface SummaryMetaPayload {
   bucketCount: number;
   needsBackfill: boolean;
   backfillCursor: ProcessChangesCursor | null;
+  /**
+   * Repairs this cache has been through (see `SUMMARY_REPAIR_LEVEL` in
+   * DocumentSummaryStore); missing in caches written before the first one.
+   */
+  repairLevel?: number;
   /** Modification-sequence state (missing in caches of older versions). */
   generation?: string;
   updateSeq?: number;

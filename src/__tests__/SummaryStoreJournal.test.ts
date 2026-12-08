@@ -61,6 +61,50 @@ describe("summary cache: snapshot + journal", () => {
     await cacheManager.dispose();
   }, 60000);
 
+  it("re-extracts every document once when the cache was written before a repair", async () => {
+    const store = new InMemoryLocalCacheStore();
+    const cacheManager = new CacheManager(store, { flushIntervalMs: 600000 });
+    const s1 = new DocumentSummaryStore(db, undefined, { minFlushIntervalDuringUpdateMs: 0 });
+    s1.attachCache(cacheManager, "repair");
+    await s1.update();
+    // An entry lost without a changefeed event (the author-trust heal of a sealed
+    // document in a cold session did this): the cursor is past the document.
+    s1.removeDocument(ids[5]);
+    await s1.flushToCache(store);
+    // The cache as an older version wrote it: no repair level in the meta.
+    let rewritten = 0;
+    for (const id of await store.list("summary")) {
+      const bytes = (await store.get("summary", id))!;
+      let meta: Record<string, unknown>;
+      try {
+        meta = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (!("configFingerprint" in meta)) continue;
+      delete meta.repairLevel;
+      await store.put("summary", id, new TextEncoder().encode(JSON.stringify(meta)));
+      rewritten++;
+    }
+    expect(rewritten).toBe(1);
+
+    const s2 = new DocumentSummaryStore(db, undefined, { minFlushIntervalDuringUpdateMs: 0 });
+    s2.attachCache(cacheManager, "repair");
+    await s2.update();
+    expect(fields(s2)[ids[5]]).toBe("s5");
+    await s2.flushToCache(store);
+
+    // Repaired caches do not backfill again.
+    const s3 = new DocumentSummaryStore(db, undefined, { minFlushIntervalDuringUpdateMs: 0 });
+    s3.attachCache(cacheManager, "repair");
+    await s3.update();
+    expect((s3 as unknown as { needsBackfill: boolean }).needsBackfill).toBe(false);
+    s3.removeDocument(ids[6]);
+    await s3.update();
+    expect(fields(s3)[ids[6]]).toBeUndefined();
+    await cacheManager.dispose();
+  }, 60000);
+
   it("keeps two writers apart and survives a failed write", async () => {
     const store = new InMemoryLocalCacheStore();
     const cacheManager = new CacheManager(store, { flushIntervalMs: 600000 });
