@@ -81,6 +81,9 @@ export async function queryAcross(
   if (query.include) {
     throw new MindooQueryError("Queries across databases do not support include lookups: query a source with db.query() for those.");
   }
+  if (query.related) {
+    throw new MindooQueryError("Queries across databases do not support related entries: query a source with db.query() for those.");
+  }
   if (options?.allowFullScan) {
     throw new MindooQueryError("Queries across databases are answered from summary buffers: allowFullScan is not supported.");
   }

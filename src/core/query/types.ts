@@ -21,6 +21,16 @@ export interface MindooQuerySortKey {
    * `sortBy` was given.
    */
   special?: "textScore";
+  /**
+   * Sort by a figure of a {@link MindooQuery.related} entry (named here):
+   * its {@link total} or, without one, its document count.
+   */
+  related?: string;
+  /**
+   * With {@link related}: the name of the total to sort by; omit for the
+   * count. Rows whose total is `null` come last in either direction.
+   */
+  total?: string;
   direction?: "ascending" | "descending";
 }
 
@@ -112,6 +122,59 @@ export interface MindooQueryInclude {
   include?: Record<string, MindooQueryInclude>;
 }
 
+/** Maximum number of {@link MindooQuery.related} entries per query. */
+export const MAX_RELATED_ENTRIES = 4;
+
+/**
+ * One entry of {@link MindooQuery.related}: the documents related to each
+ * candidate row, counted and totalled BEFORE paging, so the figures can
+ * filter (`require`, `having`) and order (`sortBy: { related }`) the rows.
+ *
+ * Use it for questions about relations ("customers with an open invoice",
+ * "contacts without an event", "projects by booked hours"); use
+ * {@link MindooQuery.include} to load the related rows themselves.
+ */
+export interface MindooQueryRelated {
+  /** Database of the related documents. Omit for the query's own database. */
+  db?: MindooDB;
+  /**
+   * Shorthand join: the related document's id is the value of this field
+   * of the row (or one of its elements when it is a list). Sugar for
+   * `v.eq(v.docId(), v.parent(localKey))`, ANDed with {@link filter}.
+   */
+  localKey?: string;
+  /**
+   * Join condition and conditions on the related documents, as an
+   * expression or its formula source. Exactly one equality relates a
+   * related document to the row (`v.eq(v.field("customerId"),
+   * v.parentDocId())`, or `v.docId()` against `v.parent(path)`), as in an
+   * include filter; everything else narrows the related documents.
+   */
+  filter?: MindooDBAppBooleanExpression | string;
+  /** Named totals over the related documents, as in `db.aggregate()`. */
+  totals?: Record<string, MindooAggregateTotal>;
+  /**
+   * `"some"`: keep only rows with at least one related document;
+   * `"none"`: only rows without one. Omit to keep every row and only
+   * report the figures.
+   */
+  require?: "some" | "none";
+  /**
+   * Condition on the figures, as an expression or formula source over the
+   * fields `count` and the names of {@link totals}, e.g.
+   * `'v.gt(v.field("open"), 1000)'`. Rows that fail it are left out.
+   */
+  having?: MindooDBAppBooleanExpression | string;
+}
+
+/** The figures of one {@link MindooQuery.related} entry for one row. */
+export interface MindooQueryRelatedFigures {
+  /** Related documents. */
+  count: number;
+  /** The requested totals; `null` when no related document had a number. */
+  totals: Record<string, number | null>;
+}
+
 /**
  * An ad-hoc query over the document summary buffer (see
  * docs/adhoc-queries.md).
@@ -180,7 +243,22 @@ export interface MindooQuery {
    * of the root query.
    */
   include?: Record<string, MindooQueryInclude>;
+  /**
+   * Figures about related documents per row (count and totals), computed
+   * before paging so they can filter and order the rows; reported under
+   * {@link MindooQueryRow.related}. At most {@link MAX_RELATED_ENTRIES}.
+   *
+   * Only documents in the local summary count: with partial sync or
+   * documents this user cannot decrypt, `"none"` means "none visible".
+   */
+  related?: Record<string, MindooQueryRelated>;
 }
+
+/** A {@link MindooQueryRelated} whose formula-source expressions have been parsed. */
+export type ParsedMindooQueryRelated = Omit<MindooQueryRelated, "filter" | "having"> & {
+  filter?: MindooDBAppBooleanExpression;
+  having?: MindooDBAppBooleanExpression;
+};
 
 /** A {@link MindooQueryInclude} whose formula-source filter has been parsed. */
 export type ParsedMindooQueryInclude = Omit<MindooQueryInclude, "filter" | "include"> & {
@@ -189,9 +267,10 @@ export type ParsedMindooQueryInclude = Omit<MindooQueryInclude, "filter" | "incl
 };
 
 /** A {@link MindooQuery} whose formula-source filters have been parsed. */
-export type ParsedMindooQuery = Omit<MindooQuery, "filter" | "include"> & {
+export type ParsedMindooQuery = Omit<MindooQuery, "filter" | "include" | "related"> & {
   filter?: MindooDBAppBooleanExpression;
   include?: Record<string, ParsedMindooQueryInclude>;
+  related?: Record<string, ParsedMindooQueryRelated>;
 };
 
 /** A total of an aggregation group (see {@link MindooAggregateRequest.totals}). */
@@ -295,6 +374,11 @@ export interface MindooQueryRow<TIncludes extends MindooQueryIncludeSlots = Mind
    * inferred from the `include` object.
    */
   includes?: TIncludes;
+  /**
+   * Figures of the query's {@link MindooQuery.related} entries, keyed by
+   * entry name. Absent when the query had no `related`.
+   */
+  related?: Record<string, MindooQueryRelatedFigures>;
 }
 
 /**
