@@ -80,6 +80,7 @@ export class AuthenticationService {
   private challengeExpirationMs: number;
   private readonly acceptLegacyChallengeSignatures: boolean | undefined;
   private tokenExpirationMs: number;
+  private guestTokenExpirationMs: number;
   private logger: Logger;
   private guestTickets?: GuestTicketAuthority;
   private guestAdmissions?: GuestAdmissionAuthority;
@@ -92,6 +93,8 @@ export class AuthenticationService {
       jwtSecret?: Uint8Array;
       challengeExpirationMs?: number;
       tokenExpirationMs?: number;
+      /** Tokens of guest ticket sign-ins (§6.14); default 12 hours. The ticket is checked on every request anyway. */
+      guestTokenExpirationMs?: number;
       logger?: Logger;
       /**
        * Accept a raw signature over a v2 challenge from clients that predate
@@ -118,6 +121,7 @@ export class AuthenticationService {
     // Default: 5 minutes for challenge, 1 hour for token
     this.challengeExpirationMs = options?.challengeExpirationMs || 5 * 60 * 1000;
     this.tokenExpirationMs = options?.tokenExpirationMs || 60 * 60 * 1000;
+    this.guestTokenExpirationMs = options?.guestTokenExpirationMs || 12 * 60 * 60 * 1000;
     this.logger =
       options?.logger ||
       new MindooLogger(getDefaultLogLevel(), `AuthenticationService:${tenantId}`, true);
@@ -538,6 +542,8 @@ export class AuthenticationService {
       deviceSigningKey: signingPublicKey,
       guestTicketId: result.ticketId,
       ...(encryptionPublicKey ? { guestEncryptionPublicKey: encryptionPublicKey } : {}),
+      // A guest page comes back without the PIN while it lives (§6.14); the ticket is checked on every request.
+      expirationMs: this.guestTokenExpirationMs,
     });
     this.logger.info(`Guest ticket sign-in: ${result.ticketId}`);
     return { success: true, token };
@@ -751,6 +757,7 @@ export class AuthenticationService {
       guestTicketId?: string;
       guestEncryptionPublicKey?: string;
       guestAdmissionId?: string;
+      expirationMs?: number;
     },
   ): Promise<string> {
     const subtle = this.cryptoAdapter.getSubtle();
@@ -759,7 +766,7 @@ export class AuthenticationService {
     const payload: NetworkAuthTokenPayload = {
       sub,
       iat: now,
-      exp: now + Math.floor(this.tokenExpirationMs / 1000),
+      exp: now + Math.floor((options?.expirationMs ?? this.tokenExpirationMs) / 1000),
       tenantId: this.tenantId,
     };
     if (options?.deviceSigningKey) payload.deviceSigningKey = options.deviceSigningKey;

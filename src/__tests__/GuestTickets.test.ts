@@ -274,4 +274,26 @@ describe("guest links", () => {
     expect(decodeGuestLink(encodeGuestLink({ ...link, deposit: undefined }))?.deposit).toBeUndefined();
     expect(decodeGuestLink(encodeGuestLink({ ...link, read: undefined } as never))).toBeNull();
   });
+
+  test("ui: the app page for the link, only https origins and plain relative paths", () => {
+    const read = { ticketId: "abcdefghij0123456780", privateKey: "MC4CAQAwBQYDK2VwBCIEJ", dbId: "gfolders_events", docId: "gfolder_lena", contentKey: "a".repeat(43) };
+    const base = { mode: "folder" as const, serverUrl: "https://sync.example.com", tenantId: "acme", displayName: "Mindoo Events", read };
+    const ui = { app: "mindoodb-app-events", entry: "speaker", origin: "https://app-events.mindoodb.com", path: "guest/speaker.html" };
+    expect(decodeGuestLink(encodeGuestLink({ ...base, ui }))?.ui).toEqual(ui);
+    expect(decodeGuestLink(encodeGuestLink({ ...base, ui: { ...ui, origin: "http://localhost:4840" } }))?.ui?.origin).toBe("http://localhost:4840");
+    for (const bad of [
+      { ...ui, origin: "http://evil.example.com" },
+      { ...ui, origin: "javascript:alert(1)" },
+      { ...ui, origin: "https://app.example.com/sub" },
+      { ...ui, path: "/guest.html" },
+      { ...ui, path: "../guest.html" },
+      { ...ui, path: "guest.html?x=1" },
+      { ...ui, app: "a b" },
+    ]) {
+      // A bad page is dropped; the link still opens with the host's own page.
+      const decoded = decodeGuestLink(encodeGuestLink({ ...base, ui: bad }));
+      expect({ bad, ui: decoded?.ui }).toEqual({ bad, ui: undefined });
+      expect(decoded?.read).toEqual(read);
+    }
+  });
 });

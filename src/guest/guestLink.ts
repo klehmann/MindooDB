@@ -48,6 +48,40 @@ export interface GuestLinkMeet {
   maxCallMs?: number;
 }
 
+/**
+ * The page of an app that shows the link (concept "Gast-Oberflächen aus Apps"):
+ * the guest host loads `origin` + `path` in a frame and gives it only what the
+ * link's tickets allow. Haven sets it from the app's installed manifest.
+ */
+export interface GuestLinkUi {
+  /** App id (`mindoodb-app-events`). */
+  app: string;
+  /** Entry id of the manifest's `guest.entries` (`speaker`). */
+  entry: string;
+  /** `https:` origin of the app (or `http:` on a loopback host). */
+  origin: string;
+  /** Path below the origin, e.g. `guest/speaker.html`. */
+  path: string;
+}
+
+function validUi(value: unknown): GuestLinkUi | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const v = value as Record<string, unknown>;
+  if (typeof v.a !== "string" || typeof v.e !== "string" || typeof v.o !== "string" || typeof v.p !== "string") return undefined;
+  if (!/^[A-Za-z0-9._-]{1,120}$/.test(v.a) || !/^[A-Za-z0-9._-]{1,60}$/.test(v.e)) return undefined;
+  let origin: URL;
+  try {
+    origin = new URL(v.o);
+  } catch {
+    return undefined;
+  }
+  const loopback = origin.hostname === "localhost" || origin.hostname === "127.0.0.1" || origin.hostname === "[::1]";
+  if (origin.protocol !== "https:" && !(origin.protocol === "http:" && loopback)) return undefined;
+  if (origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash) return undefined;
+  if (!/^[A-Za-z0-9._~/-]{1,300}$/.test(v.p) || v.p.startsWith("/") || v.p.split("/").some((part) => part === ".." || part === ".")) return undefined;
+  return { app: v.a, entry: v.e, origin: origin.origin, path: v.p };
+}
+
 export interface GuestLink {
   /**
    * `upload` (send files to the owner), `read` (a secured message), `meet`
@@ -80,6 +114,8 @@ export interface GuestLink {
   reply?: GuestLinkDeposit;
   /** `meet`: the call to knock on. */
   meet?: GuestLinkMeet;
+  /** The app's page for this link; absent: the guest host's own page for the mode. */
+  ui?: GuestLinkUi;
 }
 
 function toBase64Url(text: string): string {
@@ -147,6 +183,7 @@ export function encodeGuestLink(link: GuestLink): string {
       ? { r: { k: link.read.ticketId, p: link.read.privateKey, d: link.read.dbId, o: link.read.docId, c: link.read.contentKey } }
       : {}),
     ...(link.reply ? { a: packDeposit(link.reply) } : {}),
+    ...(link.ui ? { w: { a: link.ui.app, e: link.ui.entry, o: link.ui.origin, p: link.ui.path } } : {}),
     ...(link.meet
       ? {
           c: {
@@ -201,6 +238,8 @@ export function decodeGuestLink(fragment: string): GuestLink | null {
   if (deposit) link.deposit = deposit;
   const reply = unpackDeposit(payload.a);
   if (reply) link.reply = reply;
+  const ui = validUi(payload.w);
+  if (ui) link.ui = ui;
   if (payload.r && typeof payload.r === "object") {
     const r = payload.r as Record<string, unknown>;
     if ([r.k, r.p, r.d, r.o, r.c].every((v) => typeof v === "string")) {

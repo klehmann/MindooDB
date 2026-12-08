@@ -63,6 +63,17 @@ export interface GuestTicketSignInOptions {
   fetchImpl?: typeof fetch;
 }
 
+/**
+ * What a guest host keeps to come back without the PIN while the token lives
+ * (concept "Gast-Oberflächen aus Apps" §7b): the token and the transport key.
+ * Keep it in IndexedDB (CryptoKeys survive structured clone and stay
+ * non-extractable); never send it anywhere.
+ */
+export interface GuestTicketSessionState {
+  token: string;
+  transportKey: CryptoKey;
+}
+
 /** A signed-in guest: a token for the ticket's database and stores to use it. */
 export class GuestTicketSession {
   private constructor(
@@ -133,6 +144,53 @@ export class GuestTicketSession {
       );
     }
     return new GuestTicketSession(options, signingKey, signingPublicKey, transportKeys.privateKey, auth.data.token);
+  }
+
+  /**
+   * The session again from a saved state (same link key), without the PIN,
+   * while its token lives; null when it expired. The server still checks the
+   * ticket on every request (revoked, locked, used up).
+   */
+  static async resume(
+    options: Omit<GuestTicketSignInOptions, "pin">,
+    state: GuestTicketSessionState,
+  ): Promise<GuestTicketSession | null> {
+    const exp = tokenExpiry(state.token);
+    if (exp === null || exp <= Date.now() + 30_000) return null;
+    const subtle = options.cryptoAdapter.getSubtle();
+    const pkcs8 = fromBase64Url(options.privateKeyPkcs8);
+    const signingKey = await subtle.importKey("pkcs8", pkcs8.buffer.slice(pkcs8.byteOffset, pkcs8.byteOffset + pkcs8.byteLength) as ArrayBuffer, { name: "Ed25519" }, true, ["sign"]);
+    const jwk = (await subtle.exportKey("jwk", signingKey)) as JsonWebKey;
+    if (!jwk.x) return null;
+    const raw = fromBase64Url(jwk.x);
+    const spki = new Uint8Array(ED25519_SPKI_PREFIX.length + raw.length);
+    spki.set(ED25519_SPKI_PREFIX, 0);
+    spki.set(raw, ED25519_SPKI_PREFIX.length);
+    const session = new GuestTicketSession({ ...options, pin: "" }, signingKey, pem("PUBLIC KEY", spki), state.transportKey, state.token);
+    // The token must belong to this link's key.
+    try {
+      const payload = JSON.parse(atob(state.token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))) as { deviceSigningKey?: string };
+      if ((payload.deviceSigningKey ?? "").replace(/\s+/g, "") !== session.signingPublicKey.replace(/\s+/g, "")) return null;
+    } catch {
+      return null;
+    }
+    return session;
+  }
+
+  /** What to keep for {@link resume}: the token and the transport key, re-imported as non-extractable. */
+  async state(): Promise<GuestTicketSessionState> {
+    const subtle = this.options.cryptoAdapter.getSubtle();
+    let transportKey = this.encryptionPrivateKey;
+    if (transportKey.extractable) {
+      const pkcs8 = await subtle.exportKey("pkcs8", transportKey);
+      transportKey = await subtle.importKey("pkcs8", pkcs8, { name: "RSA-OAEP", hash: "SHA-256" }, false, [...transportKey.usages]);
+    }
+    return { token: this.token, transportKey };
+  }
+
+  /** When the token ends (ms), or null. */
+  get expiresAt(): number | null {
+    return tokenExpiry(this.token);
   }
 
   /** The ticket this session signed in with (from the token). */

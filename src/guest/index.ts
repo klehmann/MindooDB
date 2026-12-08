@@ -18,12 +18,19 @@
  * delivery.
  */
 
-export { GuestTicketSession, GuestTicketSignInError, type GuestTicketSignInOptions } from "../appendonlystores/network/GuestTicketClient";
+export {
+  GuestTicketSession,
+  GuestTicketSignInError,
+  type GuestTicketSignInOptions,
+  type GuestTicketSessionState,
+} from "../appendonlystores/network/GuestTicketClient";
 export {
   buildGuestDeposit,
+  depositGuestDocument,
   depositGuestMessage,
   GUEST_DELIVERY_BY,
   type GuestDeposit,
+  type GuestDocumentInput,
   type GuestMessageAttachment,
   type GuestMessageInput,
 } from "./guestDeposit";
@@ -37,6 +44,7 @@ export {
   type GuestLink,
   type GuestLinkDeposit,
   type GuestLinkMeet,
+  type GuestLinkUi,
 } from "./guestLink";
 export {
   createGuestCallKeys,

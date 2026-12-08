@@ -22,7 +22,7 @@ import { MindooDBServer } from "../node/server/MindooDBServer";
 import { GuestTicketSession, GuestTicketSignInError } from "../appendonlystores/network/GuestTicketClient";
 import type { ClientNetworkContentAddressedStore } from "../appendonlystores/network/ClientNetworkContentAddressedStore";
 import { GUEST_TICKET_MAX_FAILED_PINS, guestTicketDepositPrefix } from "../core/guestTickets";
-import { depositGuestMessage, readGuestDocument, GUEST_DELIVERY_BY } from "../guest";
+import { depositGuestDocument, depositGuestMessage, readGuestDocument, GUEST_DELIVERY_BY } from "../guest";
 import {
   type ContentAddressedStore,
   PUBLIC_INFOS_KEY_ID,
@@ -678,5 +678,47 @@ describe("guest tickets on a real server (HTTP)", () => {
     await expect(
       directory.createGuestTicket!({ mode: "deposit", dbId: "evgw_events", displayName: "x", pin: PIN, pinParams: PIN_PARAMS, expiresAt: Date.now() + 1000 }),
     ).rejects.toThrow(/not a database of the current user/);
+  });
+
+  test("app guest pages: a document of the app's own format, and a session that comes back without the PIN", async () => {
+    const t = await setup();
+    const dbId = "gfolders_events";
+    const janeDb = await openDb(t.jane, dbId);
+    const team = await janeDb.createDocument({ recipients: [], initialValues: { name: "Team" } });
+    const depositKey = await janeDb.createDepositKey!(team.getId());
+    await push(t.jane, dbId);
+    const ticket = await issue(t, { mode: "deposit", dbId, maxDocs: 3 });
+    const session = await signIn(t, ticket.privateKeyPkcs8!);
+    // About 12 hours, not one.
+    expect(session.expiresAt! - Date.now()).toBeGreaterThan(11 * 3600 * 1000);
+    const sent = await depositGuestDocument(session, {
+      dbId,
+      depositPublicKey: depositKey.publicKeyPem,
+      document: { type: "speaker.slides", fields: { session: "s1", note: "Version 2", type: "forged", delivery: { by: "someone" } }, attachments: [{ name: "folien.pdf", type: "application/pdf", data: new TextEncoder().encode("%PDF") }] },
+    });
+    expect(sent.rejected).toEqual([]);
+
+    // The page reloads: the saved state comes back without the PIN, the key of another link does not fit.
+    const state = await session.state();
+    expect(state.transportKey.extractable).toBe(false);
+    const options = { serverUrl: baseUrl, tenantId: t.tenantId, cryptoAdapter: crypto };
+    const resumed = await GuestTicketSession.resume({ ...options, privateKeyPkcs8: ticket.privateKeyPkcs8! }, state);
+    expect(resumed?.ticketId).toBe(ticket.ticketId);
+    const other = await issue(t, { mode: "deposit", dbId, maxDocs: 1 });
+    expect(await GuestTicketSession.resume({ ...options, privateKeyPkcs8: other.privateKeyPkcs8! }, state)).toBeNull();
+    expect((await depositGuestDocument(resumed!, { dbId, depositPublicKey: depositKey.publicKeyPem, document: { type: "speaker.bio", fields: { text: "Bio" } } })).rejected).toEqual([]);
+
+    const view = await pull(t.jane, dbId, true);
+    const docs = await Promise.all((await view.getAllDocumentIds({ idPrefix: guestTicketDepositPrefix(ticket.ticketId) } as never)).map((id) => view.getDocument(String(id))));
+    const slides = docs.map((doc) => doc.getData() as Record<string, unknown>).find((data) => data.type === "speaker.slides")!;
+    expect(slides).toMatchObject({ type: "speaker.slides", formatVersion: 1, session: "s1", note: "Version 2", delivery: { by: GUEST_DELIVERY_BY, ticketId: ticket.ticketId } });
+    expect((slides.attachments as Array<{ fileName: string }>).map((a) => a.fileName)).toEqual(["folien.pdf"]);
+    expect(docs.map((doc) => (doc.getData() as { type: string }).type).sort()).toEqual(["speaker.bio", "speaker.slides"]);
+
+    // Revoking ends a resumed session too.
+    await ((await t.jane.openDirectory()) as MindooTenantDirectory).revokeGuestTicket!(ticket.ticketId);
+    await push(t.jane, USER_DIRECTORY_DB_ID);
+    const late = await depositGuestDocument(resumed!, { dbId, depositPublicKey: depositKey.publicKeyPem, document: { type: "speaker.bio", fields: {} } }).catch((e) => e);
+    expect(String(late instanceof Error ? late.message : JSON.stringify(late))).toMatch(/revoked|denied|not available|invalid|expired/i);
   });
 });
