@@ -187,6 +187,34 @@ function prefixError(subject: string, error: unknown): never {
   throw error;
 }
 
+/** Figures of one entry as computed from a related summary at one position. */
+interface CachedFigures {
+  position: string;
+  figures: Map<unknown, MindooQueryRelatedFigures>;
+  inputs: Map<unknown, Array<number | null>>;
+  coverage: MindooQueryCoverage;
+}
+
+/** Computations kept per related summary (the latest few, by entry signature). */
+const MAX_CACHED_PER_SUMMARY = 8;
+let figureCache = new WeakMap<DocumentSummaryStore, Map<string, CachedFigures>>();
+
+/** @internal For tests: forget every cached computation. */
+export function resetRelatedFigureCache(): void {
+  figureCache = new WeakMap();
+}
+
+/**
+ * The summary's modification position (plus coverage): unchanged means no
+ * entry was written or removed since, so figures computed then still hold.
+ * `null` for summaries that cannot tell.
+ */
+function summaryPosition(summary: DocumentSummaryStore): string | null {
+  if (typeof summary.getPosition !== "function") return null;
+  const { generation, seq } = summary.getPosition();
+  return `${generation}:${seq}:${summary.getCoverage()}`;
+}
+
 /** Computes the figures of every entry (one pass over each entry's related documents). */
 export async function resolveQueryRelated(
   db: MindooDB,
@@ -227,7 +255,25 @@ export async function resolveQueryRelated(
       inputs: new Map(),
     };
 
+    // Reuse the figures while the related summary is unchanged: a live
+    // query re-runs on every change of ANY database it reads, and a change
+    // of the rows' own database must not regroup all related documents.
+    let cache = figureCache.get(childSummary);
+    const signature = JSON.stringify([plan.child, plan.residualFilter, totals]);
     try {
+      await childSummary.update(options);
+    } catch (error) {
+      prefixError(subject, error);
+    }
+    const position = summaryPosition(childSummary);
+    const cached = position !== null ? cache?.get(signature) : undefined;
+
+    if (cached && cached.position === position) {
+      lookup.figures = cached.figures;
+      lookup.inputs = cached.inputs;
+      coverage = mergeCoverage(coverage, cached.coverage);
+    } else try {
+      let entryCoverage: MindooQueryCoverage = "full";
       if (plan.child.kind === "field") {
         // One group per join value: GROUP BY in SQLite where possible.
         const result = await executeAggregate(
@@ -236,7 +282,7 @@ export async function resolveQueryRelated(
           { filter: residual, groupBy: [plan.child.path], totals: entry.totals },
           options
         );
-        coverage = mergeCoverage(coverage, result.coverage);
+        entryCoverage = result.coverage;
         for (const group of result.groups) {
           const key = joinKey(group.key[0]);
           if (key !== undefined) lookup.figures.set(key, { count: group.count, totals: group.totals });
@@ -245,10 +291,23 @@ export async function resolveQueryRelated(
         // The related documents by id, with the values their totals read.
         const fields = [...new Set(totals.map(([, total]) => total.field))];
         const result = await executeQuery(childDb, childSummary, { filter: residual, fields }, options);
-        coverage = mergeCoverage(coverage, result.coverage);
+        entryCoverage = result.coverage;
         for (const row of result.rows) {
           lookup.inputs.set(row.docId, totals.map(([, total]) => totalInput(getSummaryFieldValue(row.fields, total.field), total.op)));
         }
+      }
+      coverage = mergeCoverage(coverage, entryCoverage);
+      // The position after the pass: a computation is only reused for
+      // exactly the state it saw.
+      const after = summaryPosition(childSummary);
+      if (after !== null && after === position) {
+        if (!cache) {
+          cache = new Map();
+          figureCache.set(childSummary, cache);
+        }
+        cache.delete(signature);
+        cache.set(signature, { position: after, figures: lookup.figures, inputs: lookup.inputs, coverage: entryCoverage });
+        if (cache.size > MAX_CACHED_PER_SUMMARY) cache.delete(cache.keys().next().value!);
       }
     } catch (error) {
       prefixError(subject, error);
@@ -304,7 +363,10 @@ function figuresOf(lookup: RelatedLookup, docId: string, evaluationDoc: Record<s
   if (!lookup.childIsDocId) {
     const key = joinKey(value);
     const found = key === undefined ? undefined : lookup.figures.get(key);
-    return found ?? { count: 0, totals: finish(emptyAccumulators(lookup.totals.length), lookup.totals) };
+    // A copy: the figures may be cached for later queries.
+    return found
+      ? { count: found.count, totals: { ...found.totals } }
+      : { count: 0, totals: finish(emptyAccumulators(lookup.totals.length), lookup.totals) };
   }
 
   // Related by id: every distinct related document once.

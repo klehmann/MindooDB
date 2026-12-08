@@ -26,6 +26,7 @@ import { createViewLanguage } from "../core/expressions";
 import type { MindooQuery, MindooQueryResult } from "../core/query/types";
 import { setSummarySqlMinEntries } from "../core/query/executeQuery";
 import { queryAcross } from "../core/query/queryAcross";
+import { resetRelatedFigureCache } from "../core/query/executeQueryRelated";
 
 const v = createViewLanguage<Record<string, unknown>>();
 
@@ -176,8 +177,11 @@ describe("db.query related", () => {
 
   /** The query answered in memory and in SQL: both results must be equal. */
   async function bothPaths(query: MindooQuery): Promise<MindooQueryResult> {
+    // Each path computes its own figures, not the other's cached ones.
+    resetRelatedFigureCache();
     setSummarySqlMinEntries(Number.POSITIVE_INFINITY);
     const memory = await customersDb.query!(query);
+    resetRelatedFigureCache();
     setSummarySqlMinEntries(0);
     const aggregate = jest.spyOn(table, "aggregate");
     const sql = await customersDb.query!(query);
@@ -238,6 +242,7 @@ describe("db.query related", () => {
     expect(want.length).toBeGreaterThan(20);
 
     for (const min of [Number.POSITIVE_INFINITY, 0]) {
+      resetRelatedFigureCache();
       setSummarySqlMinEntries(min);
       const seen: string[] = [];
       let after: string | undefined;
@@ -294,6 +299,7 @@ describe("db.query related", () => {
       },
     };
     for (const min of [Number.POSITIVE_INFINITY, 0]) {
+      resetRelatedFigureCache();
       setSummarySqlMinEntries(min);
       const result = await meetings.query!(vipQuery);
       expect(result.rows.map((row) => [row.docId, row.related!.people])).toEqual([
@@ -342,6 +348,42 @@ describe("db.query related", () => {
     ).rejects.toThrow(/holds a list/);
   }, 60000);
 
+  it("reuses the figures while the related summary is unchanged", async () => {
+    resetRelatedFigureCache();
+    setSummarySqlMinEntries(0);
+    const aggregate = jest.spyOn(table, "aggregate");
+    const query: MindooQuery = {
+      filter: v.eq(v.field("type"), "customer"),
+      related: { invoices: openInvoices({ require: "some" }) },
+      sortBy: [{ related: "invoices", total: "open", direction: "descending" }],
+      limit: 3,
+    };
+    const first = await customersDb.query!(query);
+    await customersDb.query!(query);
+    expect(aggregate).toHaveBeenCalledTimes(1);
+
+    // A change of the rows' own database: the figures still hold.
+    const customer = await customersDb.getDocument(first.rows[0].docId);
+    await customersDb.changeDoc(customer, (d) => {
+      d.getData().name = "Renamed";
+    });
+    const renamed = await customersDb.query!(query);
+    expect(aggregate).toHaveBeenCalledTimes(1);
+    expect(renamed.rows[0].fields.name).toBe("Renamed");
+    // Rows get copies: changing one must not change the cached figures.
+    renamed.rows[0].related!.invoices.totals.open = -1;
+    expect((await customersDb.query!(query)).rows[0].related!.invoices.totals.open).toBe(first.rows[0].related!.invoices.totals.open);
+
+    // A change of the related database: computed again.
+    await invoicesDb.createDocuments([
+      { id: "inv_cache", initialValues: { type: "invoice", customerId: "c_0003", status: "open", amount: 5e6 } },
+    ]);
+    const after = await customersDb.query!(query);
+    expect(aggregate).toHaveBeenCalledTimes(2);
+    expect(after.rows[0].docId).toBe("c_0003");
+    aggregate.mockRestore();
+  }, 60000);
+
   it("pushes a live result when a related document changes", async () => {
     const results: MindooQueryResult[] = [];
     const subscription = customersDb.queryLive!(
@@ -358,12 +400,12 @@ describe("db.query related", () => {
 
     // A big open invoice for a customer without one: new top row.
     await invoicesDb.createDocuments([
-      { id: "inv_live", initialValues: { type: "invoice", customerId: "c_0000", status: "open", amount: 1e6 } },
+      { id: "inv_live", initialValues: { type: "invoice", customerId: "c_0000", status: "open", amount: 1e7 } },
     ]);
     await waitFor(() => results.length === 2);
     expect(results[1].total).toBe(before + 1);
     expect(results[1].rows[0].docId).toBe("c_0000");
-    expect(results[1].rows[0].related!.invoices.totals.open).toBe(1e6);
+    expect(results[1].rows[0].related!.invoices.totals.open).toBe(1e7);
     subscription.unsubscribe();
   }, 30000);
 });
