@@ -261,4 +261,17 @@ describe("guest links", () => {
     expect(decodeGuestLink("v1.garbage")).toBeNull();
     expect(decodeGuestLink(encodeGuestLink({ ...link, deposit: undefined }))).toBeNull();
   });
+
+  test("folder: a folder to read, with hand-ins", () => {
+    const read = { ticketId: "abcdefghij0123456780", privateKey: "MC4CAQAwBQYDK2VwBCIEJ", dbId: "evspk_events", docId: "gfolder_lena", contentKey: "a".repeat(43) };
+    const deposit = { ticketId: "abcdefghij0123456781", privateKey: "MC4CAQAwBQYDK2VwBCIEK", dbId: "evspk_events", depositKey: pem };
+    const link = { mode: "folder" as const, serverUrl: "https://sync.example.com", tenantId: "acme", displayName: "Mindoo Events", read, deposit };
+    const decoded = decodeGuestLink(encodeGuestLink(link))!;
+    expect(decoded.mode).toBe("folder");
+    expect(decoded.read).toEqual(read);
+    expect(decoded.deposit?.ticketId).toBe(deposit.ticketId);
+    // Without hand-ins it still opens; without the folder it is no link.
+    expect(decodeGuestLink(encodeGuestLink({ ...link, deposit: undefined }))?.deposit).toBeUndefined();
+    expect(decodeGuestLink(encodeGuestLink({ ...link, read: undefined } as never))).toBeNull();
+  });
 });
