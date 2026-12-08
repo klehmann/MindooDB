@@ -1950,6 +1950,15 @@ hash: a new PIN from the owner (`setGuestTicketPin`) starts over. The token
 carries the ticket id and holds only while the ticket stays valid and
 unlocked; revoking it ends sessions already signed in.
 
+**Content key wrapped with the password (`kw`).** A read link normally carries
+the document's content key (`r.c`): link plus a copy of the server's ciphertext
+would read it without the PIN. For links whose secret is a real password the
+issuer can put `r.kw` instead (`wrapGuestContentKey`): Argon2id over the
+secret, normalized like the PIN check, then AES-256-GCM. The page unwraps it with
+what the guest typed (`unwrapGuestContentKey`) after the sign-in. Not for PINs or
+dates: those can be tried offline. The Argon2id cost in `kw` must stay within the
+PIN bounds (1 to 64 MiB, 1 to 10 passes), else the link's read part is dropped.
+
 **The guest's side: `mindoodb/guest`.** A slim entry point for pages such as
 haven-ext, without tenant, key bag or directory sync:
 
