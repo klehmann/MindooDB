@@ -656,6 +656,17 @@ describe("guest tickets on a real server (HTTP)", () => {
     const doc = await readGuestDocument(await signIn(t, read.privateKeyPkcs8!), { dbId, docId: folder.getId(), contentKey });
     expect(doc.data.name).toBe("Dr. Lena Hoffmann");
     expect(await (await signIn(t, read.privateKeyPkcs8!)).openStore(dbId).findNewEntriesForDoc([], team.getId())).toEqual([]);
+
+    // Karsten keeps the folder up to date with the key from the team's record.
+    await t.karsten.importGuestShareKey!(keyId, contentKey);
+    await expect(t.karsten.importGuestShareKey!("default", contentKey)).rejects.toThrow(/guest share key/);
+    const karstenFolder = await pull(t.karsten, dbId);
+    await karstenFolder.changeDoc(await karstenFolder.getDocument(folder.getId()), (draft) => {
+      draft.getData().name = "Lena Hoffmann";
+    });
+    await push(t.karsten, dbId);
+    const updated = await readGuestDocument(await signIn(t, read.privateKeyPkcs8!), { dbId, docId: folder.getId(), contentKey });
+    expect(updated.data.name).toBe("Lena Hoffmann");
   });
 
   test("shared ticket databases: only who reads them issues tickets, and only with guest tickets on", async () => {

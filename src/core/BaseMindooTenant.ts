@@ -830,6 +830,19 @@ export class BaseMindooTenant implements MindooTenant {
     return { keyId, contentKey };
   }
 
+  async importGuestShareKey(keyId: string, contentKey: string): Promise<void> {
+    if (!keyId.startsWith(GUEST_SHARE_KEY_ID_PREFIX) || !/^[0-9a-f]{24}$/.test(keyId.slice(GUEST_SHARE_KEY_ID_PREFIX.length))) {
+      throw new Error("importGuestShareKey: not a guest share key id");
+    }
+    const b64 = contentKey.replace(/-/g, "+").replace(/_/g, "/");
+    const binary = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+    const key = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) key[i] = binary.charCodeAt(i);
+    if (key.length !== 32) throw new Error("importGuestShareKey: the key must be 32 bytes");
+    if (await this.keyBag.get("doc", this.tenantId, keyId)) return;
+    await this.keyBag.set("doc", this.tenantId, keyId, key, Date.now());
+  }
+
   async publishPersonalShares(input: {
     depositKeys?: Record<string, shares.PersonalShareDepositKey>;
     delegates?: shares.PersonalShareDelegate[];
