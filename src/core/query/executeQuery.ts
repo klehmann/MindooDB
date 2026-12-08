@@ -47,11 +47,13 @@ import {
   computeSortValues,
   effectiveSortKeys,
   mergeCoverage,
+  toResultRow,
   projectFields,
   queryOrigin,
   type CandidateRow,
   getSummarySqlMinEntries,
 } from "./queryInternals";
+import { resolveQueryRelated, validateQueryRelated, type RelatedResolution } from "./executeQueryRelated";
 import {
   hydrateQueryIncludes,
   validateQueryIncludes,
@@ -141,6 +143,7 @@ export function parseQuery(query: MindooQuery): ParsedMindooQuery {
     ...query,
     filter: parseFilter(query.filter, "Query filter"),
     include: query.include ? parseIncludes(query.include, "") : undefined,
+    related: query.related ? parseRelated(query.related) : undefined,
   } as ParsedMindooQuery;
 }
 
@@ -172,6 +175,26 @@ function parseIncludes(
       ...include,
       filter: parseFilter(include.filter, `Filter of include "${label}"`),
       include: include.include ? parseIncludes(include.include, label) : undefined,
+    };
+  }
+  return parsed;
+}
+
+/** Formula-source filter and having of every related entry. */
+function parseRelated(related: NonNullable<MindooQuery["related"]>): ParsedMindooQuery["related"] {
+  if (typeof related !== "object" || related === null || Array.isArray(related)) {
+    throw new MindooQueryError("related must be an object of named entries.");
+  }
+  const parsed: NonNullable<ParsedMindooQuery["related"]> = {};
+  for (const [name, entry] of Object.entries(related)) {
+    if (!entry || typeof entry !== "object") {
+      throw new MindooQueryError(`Related "${name}" must be an object.`);
+    }
+    const { filter, having, ...rest } = entry;
+    parsed[name] = {
+      ...rest,
+      ...(filter !== undefined ? { filter: parseFilter(filter, `Filter of related "${name}"`) } : {}),
+      ...(having !== undefined ? { having: parseFilter(having, `Having of related "${name}"`) } : {}),
     };
   }
   return parsed;
@@ -280,11 +303,7 @@ function sortAndPage(
   }
 
   return {
-    rows: paged.map(({ docId, fields, lastModified, textScore }) =>
-      textScore === undefined
-        ? { docId, fields, lastModified }
-        : { docId, fields, lastModified, textScore }
-    ),
+    rows: paged.map(toResultRow),
     total,
     paged,
     nextCursor,
@@ -296,9 +315,7 @@ export { setSummarySqlMinEntries } from "./queryInternals";
 type QueryPage = { rows: MindooQueryRow[]; total: number; paged: CandidateRow[]; nextCursor?: string };
 
 function toRows(paged: CandidateRow[]): MindooQueryRow[] {
-  return paged.map(({ docId, fields, lastModified, textScore }) =>
-    textScore === undefined ? { docId, fields, lastModified } : { docId, fields, lastModified, textScore }
-  );
+  return paged.map(toResultRow);
 }
 
 /**
@@ -317,7 +334,8 @@ async function selectWithSql(
   sortKeys: MindooQuerySortKey[],
   idPrefixes: string[] | undefined,
   toCandidate: (entry: DocumentSummaryEntry, textScore?: number) => CandidateRow | null,
-  text: FulltextSqlSource | null = null
+  text: FulltextSqlSource | null = null,
+  rowsLeftOutInJs = false
 ): Promise<QueryPage | null> {
   if (summary.getSize() < getSummarySqlMinEntries() || typeof summary.syncTable !== "function") {
     return null;
@@ -352,7 +370,8 @@ async function selectWithSql(
   if (filter && (filter.exact || filter.sql !== "1")) {
     conditions.push(filter);
   }
-  const filterExact = filter === null || filter.exact;
+  // Rows left out in JavaScript (related figures) make SQL's count and page wrong.
+  const filterExact = (filter === null || filter.exact) && !rowsLeftOutInJs;
   const sqlSortKeys = toSqlSortKeys(sortKeys, sqlContext);
 
   // SQL only pays off where an index finds the rows: a scan of the table is
@@ -430,6 +449,7 @@ export async function checkSummaryQuery(
   if (query.include) {
     validateQueryIncludes(query.include);
   }
+  validateQueryRelated(query);
 
   // Coverage check: every field referenced by filter/sort expressions and
   // plain-field sort keys must be answerable from the summary. It is decided
@@ -493,6 +513,12 @@ export async function executeQuery(
   const expressions = collectQueryExpressions(query);
 
   if (options?.allowFullScan) {
+    if (query.related) {
+      throw new MindooQueryError(
+        `Queries cannot combine allowFullScan with related entries: their figures are computed from the ` +
+        `summary buffer of every involved database, which is exactly what allowFullScan bypasses.`
+      );
+    }
     if (query.include) {
       throw new MindooQueryError(
         `Queries cannot combine allowFullScan with include lookups: includes are answered from the ` +
@@ -517,6 +543,15 @@ export async function executeQuery(
 
   const origin = queryOrigin(db);
   const sortKeys = effectiveSortKeys(query);
+
+  // Figures about related documents, before any row is selected: they can
+  // leave rows out and order them.
+  const related: RelatedResolution | null = query.related
+    ? await resolveQueryRelated(db, summary, query.related, sortKeys.some((key) => key.related !== undefined), options)
+    : null;
+  if (options?.signal?.aborted) {
+    throw new MindooQueryError("Query aborted while computing related figures.");
+  }
 
   /** Full-text scores of the matches, when they were searched apart from SQL. */
   let textScores: Map<string, number> | null = null;
@@ -553,19 +588,35 @@ export async function executeQuery(
       return null;
     }
 
+    const figures = related ? related.figuresFor(entry.docId, evaluationDoc) : undefined;
+    if (figures === null) {
+      return null;
+    }
+
     return {
       docId: entry.docId,
       fields: projectFields(evaluationDoc, query.fields),
       lastModified: entry.lastModified,
       textScore,
-      sortValues: computeSortValues(sortKeys, context, textScore),
+      sortValues: computeSortValues(sortKeys, context, textScore, figures),
       evaluationDoc,
+      ...(figures ? { related: figures } : {}),
     };
   };
 
+  const rowsLeftOutInJs = related?.selects ?? false;
   let page: QueryPage | null;
-  if (!textIndex) {
-    page = await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate);
+  if (!textIndex && related?.candidateIds && typeof summary.getEntries === "function") {
+    // Only rows with related documents can pass: read just those.
+    const entries = await summary.getEntries(related.candidateIds);
+    const candidates: CandidateRow[] = [];
+    for (const entry of entries.values()) {
+      const candidate = toCandidate(entry);
+      if (candidate) candidates.push(candidate);
+    }
+    page = sortAndPage(candidates, query, sortKeys);
+  } else if (!textIndex) {
+    page = await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, null, rowsLeftOutInJs);
   } else {
     // Full-text matches, filter, order (also by score) and page in one SQL
     // query when the index and the summary are tables of one database.
@@ -574,7 +625,7 @@ export async function executeQuery(
       source === "none"
         ? { rows: [], total: 0, paged: [] }
         : source
-          ? await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, source)
+          ? await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, source, rowsLeftOutInJs)
           : null;
     if (!page) {
       textScores = await searchTextScores(textIndex, query);
@@ -596,6 +647,9 @@ export async function executeQuery(
     textIndex && textIndex.getCoverage() === "rebuilding"
       ? "rebuilding"
       : summary.getCoverage();
+  if (related) {
+    coverage = mergeCoverage(coverage, related.coverage);
+  }
 
   // Includes are hydrated AFTER paging: only the rows actually returned
   // get related documents, so a `limit: 20` page costs 20 rows' worth of

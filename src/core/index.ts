@@ -699,6 +699,8 @@ export {
   type MindooQueryInclude,
   type MindooQueryIncludeCardinality,
   type MindooQueryIncludeSlots,
+  type MindooQueryRelated,
+  type MindooQueryRelatedFigures,
   type MindooQuerySortKey,
   type MindooQueryTextClause,
   type MindooQueryErrorCode,
@@ -708,6 +710,7 @@ export {
   type MindooQueryResult,
   DEFAULT_INCLUDE_LIMIT,
   MAX_INCLUDE_DEPTH,
+  MAX_RELATED_ENTRIES,
 } from "./query";
 
 // Indexing - Document summary buffer (ad-hoc query substrate)

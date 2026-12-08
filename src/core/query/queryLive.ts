@@ -54,6 +54,10 @@ function appendRowFingerprint(parts: string[], row: MindooQueryRow): void {
       ? `${row.docId}:${row.lastModified}`
       : `${row.docId}:${row.lastModified}:${row.textScore.toFixed(2)}`
   );
+  // Figures change with related documents, not with the row itself.
+  if (row.related) {
+    parts.push(JSON.stringify(row.related));
+  }
   if (!row.includes) {
     return;
   }
@@ -103,7 +107,8 @@ function rowContainsDoc(row: MindooQueryRow, docIds: ReadonlySet<string>): boole
 
 /**
  * Every database a query reads from: the root plus each `include.db`
- * (recursively; an include without one stays on its parent's database).
+ * (recursively; an include without one stays on its parent's database)
+ * and each `related` entry's `db`.
  * Deduplicated by instance, so two slots on the same database do not
  * install two listeners.
  */
@@ -126,6 +131,13 @@ function collectQueryDatabases(db: MindooDB, query: MindooQuery): MindooDB[] {
 
   if (query.include) {
     walk(query.include, db);
+  }
+  for (const entry of Object.values(query.related ?? {})) {
+    const target = entry.db ?? db;
+    if (!seen.has(target)) {
+      seen.add(target);
+      databases.push(target);
+    }
   }
   return databases;
 }

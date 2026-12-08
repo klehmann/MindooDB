@@ -17,7 +17,7 @@ import { getSummarySqlMinEntries } from "./queryInternals";
 const TOTAL_OPS = new Set(["sum", "avg", "min", "max", "count"]);
 
 /** Running numbers of one total in one group. */
-interface Accumulator {
+export interface Accumulator {
   sum: number;
   min: number | null;
   max: number | null;
@@ -44,12 +44,7 @@ export async function executeAggregate(
   if (!Array.isArray(request.groupBy) || request.groupBy.length === 0) {
     throw new MindooQueryError("An aggregation needs at least one groupBy field.");
   }
-  const totals = Object.entries(request.totals ?? {});
-  for (const [name, total] of totals) {
-    if (!total || !TOTAL_OPS.has(total.op) || typeof total.field !== "string" || total.field.length === 0) {
-      throw new MindooQueryError(`Total "${name}" needs an op (sum, avg, min, max or count) and a field.`);
-    }
-  }
+  const totals = validateTotals(request.totals);
   if (options?.allowFullScan) {
     throw new MindooQueryError("Aggregations are answered from the summary buffer: allowFullScan is not supported.");
   }
@@ -67,6 +62,44 @@ export async function executeAggregate(
   const sql = request.text ? null : await aggregateWithSql(summary, request, totals, query.filter ?? null, idPrefixes, options);
   const { groups, total, coverage } = sql ?? (await aggregateInMemory(db, summary, request, totals, options));
   return { groups: orderGroups(groups, request), total, coverage };
+}
+
+/** The named totals as entries, each checked for an op and a field. */
+export function validateTotals(
+  totals: Record<string, MindooAggregateTotal> | undefined,
+  label = ""
+): Array<[string, MindooAggregateTotal]> {
+  const entries = Object.entries(totals ?? {});
+  for (const [name, total] of entries) {
+    if (!total || !TOTAL_OPS.has(total.op) || typeof total.field !== "string" || total.field.length === 0) {
+      throw new MindooQueryError(`${label}Total "${name}" needs an op (sum, avg, min, max or count) and a field.`);
+    }
+  }
+  return entries;
+}
+
+/** A fresh accumulator per total. */
+export function emptyAccumulators(count: number): Accumulator[] {
+  return Array.from({ length: count }, () => ({ sum: 0, min: null, max: null, n: 0 }));
+}
+
+/**
+ * What a document's value adds to a total: a number for `sum`, `avg`,
+ * `min` and `max` (finite numbers only), `1` for `count` when the value is
+ * not missing, null or "". `null` when it adds nothing.
+ */
+export function totalInput(value: unknown, op: MindooAggregateTotal["op"]): number | null {
+  if (op === "count") return value === undefined || value === null || value === "" ? null : 1;
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** Adds one input (see {@link totalInput}) to an accumulator. */
+export function accumulate(a: Accumulator, number: number | null): void {
+  if (number === null) return;
+  a.sum += number;
+  a.n++;
+  a.min = a.min === null ? number : Math.min(a.min, number);
+  a.max = a.max === null ? number : Math.max(a.max, number);
 }
 
 /** Identity of a group key part (1, "1" and true differ). */
@@ -92,7 +125,7 @@ function groupValues(value: unknown): unknown[] {
   return [value === undefined ? null : value];
 }
 
-function finish(accumulators: Accumulator[], totals: Array<[string, MindooAggregateTotal]>): Record<string, number | null> {
+export function finish(accumulators: Accumulator[], totals: Array<[string, MindooAggregateTotal]>): Record<string, number | null> {
   const out: Record<string, number | null> = {};
   totals.forEach(([name, total], i) => {
     const a = accumulators[i];
@@ -134,27 +167,16 @@ async function aggregateInMemory(
       const values = groupValues(getSummaryFieldValue(row.fields, field));
       combinations = combinations.flatMap((prefix) => values.map((value) => [...prefix, value]));
     }
-    const numbers = totals.map(([, total]) => {
-      const value = getSummaryFieldValue(row.fields, total.field);
-      if (total.op === "count") return value === undefined || value === null || value === "" ? null : 1;
-      return typeof value === "number" && Number.isFinite(value) ? value : null;
-    });
+    const numbers = totals.map(([, total]) => totalInput(getSummaryFieldValue(row.fields, total.field), total.op));
     for (const key of combinations) {
       const id = key.map(keyPart).join("\u0000");
       let group = groups.get(id);
       if (!group) {
-        group = { key, count: 0, accumulators: totals.map(() => ({ sum: 0, min: null, max: null, n: 0 })) };
+        group = { key, count: 0, accumulators: emptyAccumulators(totals.length) };
         groups.set(id, group);
       }
       group.count++;
-      numbers.forEach((number, i) => {
-        if (number === null) return;
-        const a = group!.accumulators[i];
-        a.sum += number;
-        a.n++;
-        a.min = a.min === null ? number : Math.min(a.min, number);
-        a.max = a.max === null ? number : Math.max(a.max, number);
-      });
+      numbers.forEach((number, i) => accumulate(group!.accumulators[i], number));
     }
   }
   return {

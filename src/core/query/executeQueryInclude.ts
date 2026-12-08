@@ -211,25 +211,39 @@ function joinSides(
 
 /** Builds the join plan of a slot from `localKey` and/or `filter`. */
 function planInclude(slot: string, include: ParsedMindooQueryInclude): JoinKeyPlan {
-  if (include.localKey !== undefined) {
+  return planJoin(`Include "${slot}"`, include);
+}
+
+/**
+ * Builds a join plan from `localKey` and/or `filter` (an include slot or a
+ * `related` entry). `subject` names it in errors, e.g. `Include "lines"`.
+ */
+export function planJoin(
+  subject: string,
+  source: { localKey?: string; filter?: MindooDBAppBooleanExpression }
+): JoinKeyPlan {
+  if (source.localKey !== undefined) {
     // `localKey` already IS the join key, so an additional filter must not
     // introduce a second one — it can only narrow the children further.
-    if (include.filter && referencesParent(include.filter)) {
+    if (source.filter && referencesParent(source.filter)) {
       throw new MindooQueryError(
-        `Include "${slot}" combines localKey with a filter that also references the parent document. ` +
+        `${subject} combines localKey with a filter that also references the parent document. ` +
         "Use either localKey or a parent join condition, not both."
       );
     }
     return {
       child: { kind: "docId" },
-      parent: { kind: "field", path: include.localKey },
-      residualFilter: include.filter ?? null,
+      parent: { kind: "field", path: source.localKey },
+      residualFilter: source.filter ?? null,
     };
   }
 
-  const extraction = extractJoinKey(include.filter!);
+  if (!source.filter) {
+    throw new MindooQueryError(`${subject} needs a localKey or a filter to relate documents to the parent row.`);
+  }
+  const extraction = extractJoinKey(source.filter);
   if (!extraction.ok) {
-    throw new MindooQueryError(`Include "${slot}" cannot be joined because ${extraction.reason}.`);
+    throw new MindooQueryError(`${subject} cannot be joined because ${extraction.reason}.`);
   }
   return extraction.plan;
 }
@@ -314,29 +328,34 @@ export function validateQueryIncludes(
 }
 
 function validateIncludeFilter(label: string, filter: MindooDBAppBooleanExpression): void {
+  validateJoinFilter(`Include "${label}"`, filter);
+}
+
+/** Checks a join filter for operations a summary scan cannot evaluate. */
+export function validateJoinFilter(subject: string, filter: MindooDBAppBooleanExpression): void {
   const unknown = findUnknownExpressionNode(filter);
   if (unknown !== null) {
     throw new MindooQueryError(
-      `Include "${label}" has a filter containing ${unknown}, which the expression language does not define. ` +
+      `${subject} has a filter containing ${unknown}, which the expression language does not define. ` +
       "Build expressions with createViewLanguage() (or pass the filter as formula source text)."
     );
   }
   const requirements = analyzeExpressionRequirements(filter);
   if (requirements.filingStores.length > 0) {
     throw new MindooQueryError(
-      `Include "${label}" cannot use folders() / inFolder(); they need a view that joins the filing store (VirtualViewBuilder.withFilingStore); ` +
+      `${subject} cannot use folders() / inFolder(); they need a view that joins the filing store (VirtualViewBuilder.withFilingStore); ` +
         `ad-hoc queries and ephemeral query views cannot evaluate them.`
     );
   }
   if (requirements.needsViewContext) {
     throw new MindooQueryError(
-      `Include "${label}" has a filter using view-tree operations ` +
+      `${subject} has a filter using view-tree operations ` +
       `(${requirements.viewContextOperations.join(", ")}); these only evaluate inside a materialized view.`
     );
   }
   if (requirements.needsDecryption) {
     throw new MindooQueryError(
-      `Include "${label}" has a filter referencing encrypted fields (decrypt), ` +
+      `${subject} has a filter referencing encrypted fields (decrypt), ` +
       "which the summary buffer does not store."
     );
   }

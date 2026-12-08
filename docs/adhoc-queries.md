@@ -696,6 +696,66 @@ Hosted apps reach it as `db.documents.aggregate()` (SDK) → `documents.aggregat
 RPC → `db.aggregate()`; the host caps `limit` at 1000 groups, `groupBy` at 4
 fields and `totals` at 16.
 
+### Questions about relations: the `related` clause
+
+`include` loads related rows onto the rows of a page; it cannot ask *about*
+them. `related` does: per candidate row it counts the related documents and
+totals their fields, **before** the rows are filtered, sorted and paged. That
+answers questions such as "customers with an open invoice", "contacts without
+an appointment since September" or "customers by open amount":
+
+```typescript
+const page = await customersDb.query({
+  filter: v.eq(v.field("type"), "customer"),
+  related: {
+    invoices: {
+      db: invoicesDb,                                   // omit for the same database
+      filter: v.and(v.eq(v.field("customerId"), v.parentDocId()), v.eq(v.field("status"), "open")),
+      totals: { open: { op: "sum", field: "amount" } }, // as in db.aggregate()
+      require: "some",                                  // or "none"; omit to keep every row
+      having: 'v.gte(v.field("open"), 1000)',           // over count and the totals
+    },
+  },
+  sortBy: [{ related: "invoices", total: "open", direction: "descending" }],
+  limit: 20,
+});
+page.rows[0].related.invoices; // { count: 3, totals: { open: 12840.5 } }
+```
+
+- **Join**: exactly as in an include filter, one equality relates a related
+  document to the row (`v.eq(v.field("customerId"), v.parentDocId())`, or
+  `v.docId()` against `v.parent(path)`); `localKey: "participantIds"` is the
+  shorthand for the latter. All other conditions narrow the related documents.
+- **Figures**: `count` (related documents) and the named `totals` with the
+  semantics of `db.aggregate()` — `sum`/`avg`/`min`/`max` over numbers, `null`
+  without any, `count` totals `0` without any. A total must not be named
+  `count`.
+- **`require`**: `"some"` keeps rows with at least one related document,
+  `"none"` rows without one. **`having`** is an expression (or formula text)
+  over the fields `count` and the totals' names.
+- **Sorting**: `{ related: "<entry>", total: "<name>" }`, or without `total`
+  by the count. Rows whose total is `null` come last in either direction.
+  Keyset paging (`after` / `nextCursor`) works as usual.
+- **Lists**: a related document whose join field is a list counts for every
+  element. A row whose join field is a list can only join by document id
+  (`localKey`); each related document counts once. Joined on a field, a list
+  on the row is an error, because a related document could be counted twice.
+- At most 4 entries per query. Not supported with `allowFullScan` or in
+  `queryAcross()`. Live queries also watch the related databases.
+- Figures appear under `row.related`, absent when the query had no `related`.
+
+**How it runs**: each entry is one pass over its related documents, never one
+per row. Joined on a field of the related documents it is a `db.aggregate()`
+grouped by that field (one `GROUP BY` where the summary is in SQLite); joined
+on their id it is a query for the related documents. The rows then look their
+figures up by join value. When `require: "some"` joins on the row's id, only
+the rows that have related documents are read at all.
+
+**Coverage**: only documents in the local summary count. With partial sync,
+or documents this user cannot decrypt, `"none"` means "none visible" and
+totals are lower bounds; the result's `coverage` is the minimum over all
+summaries involved.
+
 ### Several databases in one result: `queryAcross()`
 
 `queryAcross()` runs one ad-hoc query over several databases — also of
