@@ -200,6 +200,68 @@ describe("SqlViewNavigator over SQL RPC", () => {
     expect(await walk(remote)).toEqual(expected);
   });
 
+  /** The stored categories with their counts, root first. */
+  async function categoryCounts(executor: SqliteExecutor, viewId: string) {
+    return executor.all(
+      `SELECT cat_key, parent_key, child_cat_count, child_doc_count, descendant_cat_count, descendant_doc_count FROM mdb_view_cat WHERE view_id = ? ORDER BY cat_key`,
+      [viewId],
+    );
+  }
+
+  it("reports no change counts inside a transaction (the index must not rely on them)", async () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE t (k TEXT PRIMARY KEY)");
+    const { executor } = bridge(db);
+    await executor.exec("BEGIN IMMEDIATE");
+    const inside = await executor.run("INSERT OR IGNORE INTO t (k) VALUES (?)", ["a"]);
+    await executor.exec("COMMIT");
+    expect(inside.changes).toBe(-1);
+    expect(await executor.get("SELECT COUNT(*) AS n FROM t")).toEqual({ n: 1 });
+  });
+
+  it("writes a categorized view over SQL RPC with the same counts and entries as locally", async () => {
+    const { db, local, layout } = await setup();
+    const expectedCounts = await categoryCounts(local, "rpc");
+    const expected = await walk(await prepare(local, layout));
+    const { executor } = bridge(db);
+    const writer = new SqlViewIndex(executor, "rpc-written", layout);
+    for (const change of additionsByOrigin(conformanceDocs(500, 5))) await writer.applyChanges(change);
+    // Removing and re-adding documents moves categories in and out over RPC as well.
+    await writer.applyChanges({ origin: CONFORMANCE_ORIGIN, removals: ["d0003", "d0040"], additions: [] });
+    const readded = conformanceDocs(500, 5).filter((d) => d.docId === "d0003" || d.docId === "d0040");
+    await writer.applyChanges({ origin: CONFORMANCE_ORIGIN, removals: [], additions: readded });
+    const counts = await categoryCounts(executor, "rpc-written");
+    expect(counts.map((row) => ({ ...row }))).toEqual(expectedCounts.map((row) => ({ ...row })));
+    const root = counts.find((row) => row.cat_key === "")!;
+    expect(Number(root.child_cat_count)).toBeGreaterThan(0);
+    const nav = new SqlViewNavigator(new SqlViewIndex(executor, "rpc-written", layout), executor);
+    expect(await nav.gotoFirst()).toBe(true);
+    nav.expandToLevel(1);
+    for (const folder of ["Archiv", "Zebra"]) {
+      const category = await nav.findCategoryEntryByParts([folder]);
+      if (category) nav.collapse(category.origin, category.docId);
+    }
+    for (const i of [3, 40, 77, 120, 300]) nav.select(CONFORMANCE_ORIGIN, `d${String(i).padStart(4, "0")}`, true);
+    expect(await walk(nav)).toEqual(expected);
+  });
+
+  it("repairs the category counts of a view stored before the fix, once", async () => {
+    const { db, local, layout } = await setup();
+    const expectedCounts = await categoryCounts(local, "rpc");
+    const expected = await walk(await prepare(local, layout));
+    // What an RPC-written index looked like: no category counted on its parent.
+    db.exec(`UPDATE mdb_view_cat SET child_cat_count = 0, descendant_cat_count = 0 WHERE view_id = 'rpc'`);
+    db.exec(`DELETE FROM mdb_view_meta WHERE view_id = 'rpc' || char(1) || 'catcounts'`);
+    const { executor } = bridge(db);
+    expect(db.prepare(`SELECT child_cat_count FROM mdb_view_cat WHERE view_id = 'rpc' AND cat_key = ''`).get()).toEqual({ child_cat_count: 0 });
+    expect(await walk(await prepare(executor, layout))).toEqual(expected);
+    expect(await categoryCounts(executor, "rpc")).toEqual(expectedCounts);
+    // Marked: a later count change is not overwritten by another repair.
+    db.exec(`UPDATE mdb_view_cat SET child_cat_count = 99 WHERE view_id = 'rpc' AND cat_key = ''`);
+    await new SqlViewIndex(executor, "rpc", layout).init();
+    expect((await executor.get(`SELECT child_cat_count FROM mdb_view_cat WHERE view_id = 'rpc' AND cat_key = ''`))!.child_cat_count).toBe(99);
+  });
+
   it("reads locally when the server has no procedures", async () => {
     const { db, local, layout } = await setup();
     const expected = await walk(await prepare(local, layout));
