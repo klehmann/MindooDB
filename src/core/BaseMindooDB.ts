@@ -1069,6 +1069,16 @@ export class BaseMindooDB implements MindooDB {
    */
   private legacyCheckpointNeedsAuthorTrustScan = false;
   /**
+   * Set while restoring a metadata checkpoint written before the author-trust
+   * heal read the sealed key of a document sealed to its recipients. Such a
+   * heal could skip the changeSeq bump in a cold session after purging the
+   * summary and full-text entries, so the document stayed readable but missing
+   * from the summary, every view and the full-text index. At open, every
+   * document with its own sealed key series is re-emitted once
+   * ({@link reemitOwnSealedDocumentsOnce}).
+   */
+  private sealedTrustHealReemitPending = false;
+  /**
    * Ids of documents that exist in the local store but cannot be read with
    * the current KeyBag, so they are absent from the index and from every
    * document listing.
@@ -3316,6 +3326,12 @@ export class BaseMindooDB implements MindooDB {
       }
     }
     checkpoint.pendingUntrustedAuthors = pendingUntrusted;
+    // Marks the checkpoint as written after the sealed-key author-trust fix
+    // (see sealedTrustHealReemitPending). Only written once the re-emission
+    // ran, so an interrupted session repeats it.
+    if (!this.sealedTrustHealReemitPending) {
+      checkpoint.sealedTrustHealReemitted = true;
+    }
 
     // Persist the unreadable-document tally (additive field). Written even
     // when empty, for the same reason as above: the field's PRESENCE marks
@@ -3592,6 +3608,7 @@ export class BaseMindooDB implements MindooDB {
       } else {
         this.legacyCheckpointNeedsAuthorTrustScan = true;
       }
+      this.sealedTrustHealReemitPending = checkpoint.sealedTrustHealReemitted !== true;
       // Unreadable-document tally. Missing field means the checkpoint predates
       // it: the count would otherwise stay at zero for as long as the KeyBag
       // is unchanged, because that is exactly when the visibility scan is
@@ -5582,10 +5599,51 @@ export class BaseMindooDB implements MindooDB {
       this.cacheMetaDirty = true;
       this.cacheManager?.markDirty();
     }
+    if (this.sealedTrustHealReemitPending) {
+      this.reemitOwnSealedDocumentsOnce();
+    }
     if (this.pendingUntrustedAuthors.size === 0) {
       return;
     }
     await this.reconcileAuthorTrust();
+  }
+
+  /**
+   * One-time repair (see {@link sealedTrustHealReemitPending}): bump the
+   * changeSeq of every readable document sealed with its own key series
+   * (`$sealed:<docId>`: internal mail, deposited drafts, guest deposits), so
+   * the summary buffer, views and the full-text index re-read them. Documents
+   * of a group key series are written by the group's own members and were not
+   * affected. Cheap: only the index is touched; consumers re-read lazily.
+   */
+  private reemitOwnSealedDocumentsOnce(): void {
+    this.sealedTrustHealReemitPending = false;
+    let reemitted = 0;
+    for (const entry of this.index.toArray()) {
+      if (
+        entry.accessState !== "visible" ||
+        entry.isDeleted ||
+        sealedKeyDocId(entry.decryptionKeyId) !== entry.docId
+      ) {
+        continue;
+      }
+      this.updateIndex(
+        entry.docId,
+        entry.lastModified,
+        entry.isDeleted,
+        entry.decryptionKeyId,
+        entry.accessState,
+        entry.awaitingWitness,
+        entry.witnessed,
+        true,
+      );
+      reemitted++;
+    }
+    if (reemitted > 0) {
+      this.logger.info(`Re-emitted ${reemitted} document(s) with their own sealed key for the summary, views and full-text index`);
+    }
+    this.cacheMetaDirty = true;
+    this.cacheManager?.markDirty();
   }
 
   /**
