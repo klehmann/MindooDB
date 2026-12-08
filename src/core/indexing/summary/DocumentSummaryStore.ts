@@ -1189,7 +1189,6 @@ export class DocumentSummaryStore implements ICacheable {
       configFingerprint: this.configFingerprint,
       bucketCount: this.bucketCount,
       needsBackfill: this.needsBackfill,
-      repairLevel: SUMMARY_REPAIR_LEVEL,
       backfillCursor: this.backfillCursor,
       generation: this.generation,
       updateSeq: this.updateSeq,
@@ -1275,7 +1274,6 @@ export class DocumentSummaryStore implements ICacheable {
       configFingerprint: this.configFingerprint,
       bucketCount: this.bucketCount,
       needsBackfill: this.needsBackfill,
-      repairLevel: SUMMARY_REPAIR_LEVEL,
       backfillCursor: this.backfillCursor,
       generation: this.generation,
       updateSeq: this.updateSeq,
@@ -1349,7 +1347,6 @@ export class DocumentSummaryStore implements ICacheable {
         configFingerprint: this.configFingerprint,
         bucketCount: this.bucketCount,
         needsBackfill: this.needsBackfill,
-        repairLevel: SUMMARY_REPAIR_LEVEL,
         backfillCursor: this.backfillCursor,
         generation: this.generation,
         updateSeq: this.updateSeq,
@@ -1583,10 +1580,6 @@ export class DocumentSummaryStore implements ICacheable {
       this.pruneOutOfScope();
       this.scheduleBackfill();
       this.metaDirty = true;
-    } else if ((meta.repairLevel ?? 0) < SUMMARY_REPAIR_LEVEL) {
-      // Written before a repair: re-extract every document once.
-      this.scheduleBackfill();
-      this.metaDirty = true;
     } else if (meta.needsBackfill) {
       // Resume an interrupted backfill where it left off.
       this.needsBackfill = true;
@@ -1594,16 +1587,6 @@ export class DocumentSummaryStore implements ICacheable {
     }
   }
 }
-
-/**
- * Repairs of persisted summaries; a cache with a lower level re-extracts every
- * document once (a background backfill, entries stay usable meanwhile).
- *
- * 1: the author-trust heal dropped the entries of sealed documents
- *    (`$sealed:<docId>`, e.g. internal mail) whose author became trusted in a
- *    later session; the documents were readable but missing from the summary.
- */
-const SUMMARY_REPAIR_LEVEL = 1;
 
 /** Longest string value the interner considers (longer values are rarely repeated). */
 const INTERN_MAX_LENGTH = 256;
