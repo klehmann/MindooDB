@@ -237,10 +237,11 @@ describe("guest tickets on a real server (HTTP)", () => {
     guestTenant: MindooTenant,
     session: GuestTicketSession,
     docs: Array<{ id: string; wraps?: number; attachmentBytes?: number }>,
+    target: { dbId: string; depositKeyPem: string } = { dbId: t.janeMail, depositKeyPem: t.depositKey.publicKeyPem },
   ) {
     const local = await guestTenant.openDB("guestdrafts");
     for (const doc of docs) {
-      const recipients = [{ devicePem: t.depositKey.publicKeyPem, label: "mailbox" }];
+      const recipients = [{ devicePem: target.depositKeyPem, label: "mailbox" }];
       if ((doc.wraps ?? 1) > 1) recipients.push({ devicePem: t.otherKey.publicKeyPem, label: "other" });
       await local.createDocument({
         id: doc.id,
@@ -261,7 +262,7 @@ describe("guest tickets on a real server (HTTP)", () => {
       const entries = await store.getEntries(metas.map((m) => m.id));
       for (const m of metas) known.add(m.id);
       sent.set(kind, known);
-      const ack = await session.openStore(t.janeMail, kind).putEntries(entries);
+      const ack = await session.openStore(target.dbId, kind).putEntries(entries);
       return ack.rejected;
     };
     const sent = sentByTenant.get(guestTenant) ?? new Map<StoreKind, Set<string>>();
@@ -618,5 +619,53 @@ describe("guest tickets on a real server (HTTP)", () => {
     await push(t.jane, USER_DIRECTORY_DB_ID);
     expect((await signIn(t, read.privateKeyPkcs8!)).ticketId).toBe(read.ticketId);
     expect((await signIn(t, reply.privateKeyPkcs8!)).ticketId).toBe(reply.ticketId);
+  });
+
+  test("shared ticket database (evspk_): any member who reads it issues tickets; hand-ins and the speaker's folder", async () => {
+    const t = await setup();
+    const dbId = "evspk_events";
+    // The event team's group in the shared database (Jane and Karsten) with a deposit key for hand-ins.
+    const janeDb = await openDb(t.jane, dbId);
+    const team = await janeDb.createDocument({ recipients: [t.karstenUser.username], initialValues: { name: "Event team" } });
+    const depositKey = await janeDb.createDepositKey!(team.getId());
+    // The speaker's folder, encrypted with a key that only the link carries.
+    const { keyId, contentKey } = await t.jane.createGuestShareKey!();
+    const folder = await janeDb.createDocument({ id: "evspkfile_lena", assumeUniqueId: true, decryptionKeyId: keyId, initialValues: { form: "speakerfolder", name: "Dr. Lena Hoffmann" } });
+    await push(t.jane, dbId);
+
+    // Karsten (no owner of anything here, but he reads the database) issues the hand-in ticket.
+    const guest = await makeGuest(t);
+    const karstenDirectory = (await t.karsten.openDirectory()) as MindooTenantDirectory;
+    await pull(t.karsten, USER_DIRECTORY_DB_ID);
+    const upload = await karstenDirectory.createGuestTicket!({ mode: "deposit", dbId, displayName: "Mindoo Events", pin: PIN, pinParams: PIN_PARAMS, expiresAt: Date.now() + 86400000, maxDocs: 5, publicKey: guest.publicKey });
+    await push(t.karsten, USER_DIRECTORY_DB_ID);
+    const session = await signIn(t, guest.privateKeyPkcs8);
+    const id = `${guestTicketDepositPrefix(upload.ticketId)}_slides`;
+    const { rejected } = await deposit(t, guest.asGuest, session, [{ id, attachmentBytes: 3000 }], { dbId, depositKeyPem: depositKey.publicKeyPem });
+    expect(rejected).toEqual([]);
+    // The guest reads nothing back; the team opens the hand-in.
+    await expect(session.openStore(dbId).findNewEntries([])).rejects.toThrow(DENIED);
+    const karstenView = await pull(t.karsten, dbId, true);
+    expect((await karstenView.getDocument(id)).getData().subject).toBe(`hello from the guest (${id})`);
+    // Every member who reads the database sees the team's tickets.
+    await pull(t.jane, USER_DIRECTORY_DB_ID);
+    expect((await ((await t.jane.openDirectory()) as MindooTenantDirectory).listGuestTickets!({ dbId })).map((info) => info.ticketId)).toEqual([upload.ticketId]);
+
+    // Jane's read ticket opens exactly the folder.
+    const read = await issue(t, { mode: "read", dbId, docId: folder.getId(), maxUses: 10 });
+    const doc = await readGuestDocument(await signIn(t, read.privateKeyPkcs8!), { dbId, docId: folder.getId(), contentKey });
+    expect(doc.data.name).toBe("Dr. Lena Hoffmann");
+    expect(await (await signIn(t, read.privateKeyPkcs8!)).openStore(dbId).findNewEntriesForDoc([], team.getId())).toEqual([]);
+  });
+
+  test("shared ticket databases: only who reads them issues tickets, and only with guest tickets on", async () => {
+    const t = await setup({ guestTickets: "off" });
+    const directory = (await t.jane.openDirectory()) as MindooTenantDirectory;
+    await expect(
+      directory.createGuestTicket!({ mode: "deposit", dbId: "evspk_events", displayName: "x", pin: PIN, pinParams: PIN_PARAMS, expiresAt: Date.now() + 1000 }),
+    ).rejects.toThrow(/switched off/);
+    await expect(
+      directory.createGuestTicket!({ mode: "deposit", dbId: "evgw_events", displayName: "x", pin: PIN, pinParams: PIN_PARAMS, expiresAt: Date.now() + 1000 }),
+    ).rejects.toThrow(/not a database of the current user/);
   });
 });

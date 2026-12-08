@@ -93,7 +93,11 @@ describe("guest ticket records", () => {
     expect(guestTicketRecordProblem(base())).toBeNull();
     expect(guestTicketRecordProblem({ ...base(), docIdPrefix: "memo_" })).toMatch(/memo_tabcdefghij0123456789/);
     expect(guestTicketRecordProblem({ ...base(), dbId: "mcal_grant1" })).toMatch(/mailbox/);
-    expect(guestTicketRecordProblem({ ...base(), dbId: "contacts" })).toMatch(/not a personal or team database/);
+    expect(guestTicketRecordProblem({ ...base(), dbId: "contacts" })).toMatch(/not a personal, team or shared ticket database/);
+    // Shared ticket databases (speakers' folders of Mindoo Events): deposit and read.
+    expect(guestTicketRecordProblem({ ...base(), dbId: "evspk_events" })).toBeNull();
+    expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "evspk_events", docId: "evspkfile_lena", docIdPrefix: undefined, maxDocs: undefined })).toBeNull();
+    expect(guestTicketRecordProblem({ ...base(), dbId: "evspk_" })).toMatch(/not a personal/);
     expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "mshare_grant1" })).toMatch(/one document/);
     expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "mshare_grant1", docId: "msg_1", docIdPrefix: undefined })).toBeNull();
     expect(guestTicketRecordProblem({ ...base(), pin: { ...base().pin, iterations: 99 } })).toMatch(/PIN/);
