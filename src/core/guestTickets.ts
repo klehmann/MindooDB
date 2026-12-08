@@ -25,8 +25,8 @@
  * Who may write tickets for a database: for `mmail_<grant>` (and the other
  * personal databases) a device of that grant's person, for `tmail_<id>` a
  * current member of the team's group, for a shared ticket database
- * ({@link GUEST_TICKET_SHARED_DATABASE_PREFIXES}, e.g. `evspk_<site>`, the
- * speakers' folders of Mindoo Events) any current member who may read it. A
+ * ({@link GUEST_TICKET_SHARED_DATABASE_PREFIXES}: `gfolders_<name>`, a team's
+ * folders for outside people) any current member who may read it. A
  * ticket written by anyone else counts for nothing.
  */
 
@@ -48,12 +48,14 @@ export const GUEST_TICKET_ID_REGEX = /^[a-z0-9]{12,40}$/;
 
 /**
  * Shared databases of a team that guest tickets may target (deposit and read)
- * although they belong to no person: `evspk_<site>` holds the speakers'
- * folders of Mindoo Events (read tickets, one folder each) and what speakers
- * hand in (deposit tickets, sealed to the team's deposit key). Whoever may
- * read such a database may issue tickets for it, as for calls (§6.15).
+ * although they belong to no person: `gfolders_<name>` holds folders a team
+ * keeps for people outside the tenant (read tickets, one folder each: a
+ * speaker, a client, a supplier) and what they hand in (deposit tickets,
+ * sealed to the team's deposit key). Any app can use them; Mindoo Events keeps
+ * its speakers' folders in `gfolders_events`. Whoever may read such a
+ * database may issue tickets for it, as for calls (§6.15).
  */
-export const GUEST_TICKET_SHARED_DATABASE_PREFIXES: readonly string[] = ["evspk_"];
+export const GUEST_TICKET_SHARED_DATABASE_PREFIXES: readonly string[] = ["gfolders_"];
 
 /** Whether `dbId` is a shared ticket database ({@link GUEST_TICKET_SHARED_DATABASE_PREFIXES}). */
 export function isSharedGuestTicketDatabase(dbId: string): boolean {

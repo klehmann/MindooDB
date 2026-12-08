@@ -95,9 +95,9 @@ describe("guest ticket records", () => {
     expect(guestTicketRecordProblem({ ...base(), dbId: "mcal_grant1" })).toMatch(/mailbox/);
     expect(guestTicketRecordProblem({ ...base(), dbId: "contacts" })).toMatch(/not a personal, team or shared ticket database/);
     // Shared ticket databases (speakers' folders of Mindoo Events): deposit and read.
-    expect(guestTicketRecordProblem({ ...base(), dbId: "evspk_events" })).toBeNull();
-    expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "evspk_events", docId: "evspkfile_lena", docIdPrefix: undefined, maxDocs: undefined })).toBeNull();
-    expect(guestTicketRecordProblem({ ...base(), dbId: "evspk_" })).toMatch(/not a personal/);
+    expect(guestTicketRecordProblem({ ...base(), dbId: "gfolders_events" })).toBeNull();
+    expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "gfolders_events", docId: "gfolder_lena", docIdPrefix: undefined, maxDocs: undefined })).toBeNull();
+    expect(guestTicketRecordProblem({ ...base(), dbId: "gfolders_" })).toMatch(/not a personal/);
     expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "mshare_grant1" })).toMatch(/one document/);
     expect(guestTicketRecordProblem({ ...base(), mode: "read", dbId: "mshare_grant1", docId: "msg_1", docIdPrefix: undefined })).toBeNull();
     expect(guestTicketRecordProblem({ ...base(), pin: { ...base().pin, iterations: 99 } })).toMatch(/PIN/);
@@ -263,8 +263,8 @@ describe("guest links", () => {
   });
 
   test("folder: a folder to read, with hand-ins", () => {
-    const read = { ticketId: "abcdefghij0123456780", privateKey: "MC4CAQAwBQYDK2VwBCIEJ", dbId: "evspk_events", docId: "gfolder_lena", contentKey: "a".repeat(43) };
-    const deposit = { ticketId: "abcdefghij0123456781", privateKey: "MC4CAQAwBQYDK2VwBCIEK", dbId: "evspk_events", depositKey: pem };
+    const read = { ticketId: "abcdefghij0123456780", privateKey: "MC4CAQAwBQYDK2VwBCIEJ", dbId: "gfolders_events", docId: "gfolder_lena", contentKey: "a".repeat(43) };
+    const deposit = { ticketId: "abcdefghij0123456781", privateKey: "MC4CAQAwBQYDK2VwBCIEK", dbId: "gfolders_events", depositKey: pem };
     const link = { mode: "folder" as const, serverUrl: "https://sync.example.com", tenantId: "acme", displayName: "Mindoo Events", read, deposit };
     const decoded = decodeGuestLink(encodeGuestLink(link))!;
     expect(decoded.mode).toBe("folder");
@@ -273,5 +273,27 @@ describe("guest links", () => {
     // Without hand-ins it still opens; without the folder it is no link.
     expect(decodeGuestLink(encodeGuestLink({ ...link, deposit: undefined }))?.deposit).toBeUndefined();
     expect(decodeGuestLink(encodeGuestLink({ ...link, read: undefined } as never))).toBeNull();
+  });
+
+  test("ui: the app page for the link, only https origins and plain relative paths", () => {
+    const read = { ticketId: "abcdefghij0123456780", privateKey: "MC4CAQAwBQYDK2VwBCIEJ", dbId: "gfolders_events", docId: "gfolder_lena", contentKey: "a".repeat(43) };
+    const base = { mode: "folder" as const, serverUrl: "https://sync.example.com", tenantId: "acme", displayName: "Mindoo Events", read };
+    const ui = { app: "mindoodb-app-events", entry: "speaker", origin: "https://app-events.mindoodb.com", path: "guest/speaker.html" };
+    expect(decodeGuestLink(encodeGuestLink({ ...base, ui }))?.ui).toEqual(ui);
+    expect(decodeGuestLink(encodeGuestLink({ ...base, ui: { ...ui, origin: "http://localhost:4840" } }))?.ui?.origin).toBe("http://localhost:4840");
+    for (const bad of [
+      { ...ui, origin: "http://evil.example.com" },
+      { ...ui, origin: "javascript:alert(1)" },
+      { ...ui, origin: "https://app.example.com/sub" },
+      { ...ui, path: "/guest.html" },
+      { ...ui, path: "../guest.html" },
+      { ...ui, path: "guest.html?x=1" },
+      { ...ui, app: "a b" },
+    ]) {
+      // A bad page is dropped; the link still opens with the host's own page.
+      const decoded = decodeGuestLink(encodeGuestLink({ ...base, ui: bad }));
+      expect({ bad, ui: decoded?.ui }).toEqual({ bad, ui: undefined });
+      expect(decoded?.read).toEqual(read);
+    }
   });
 });

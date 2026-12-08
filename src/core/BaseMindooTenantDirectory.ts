@@ -2398,7 +2398,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    * The owner of `dbId` if `signingKey` acts for them at `trustedTime`: a
    * device (or certified device) of the person whose grant the personal
    * database is named after, a member of a team database's group, or, for a
-   * shared ticket database (`evspk_<site>`), a member who may read it. Null
+   * shared ticket database (`gfolders_<name>`), a member who may read it. Null
    * otherwise.
    */
   private async guestTicketOwner(
@@ -2654,7 +2654,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    */
   async createGuestTicket(input: {
     mode: GuestTicketMode;
-    /** `mmail_<grant>` / `tmail_<id>` / `evspk_<site>` for deposit, any database of the owner (or a shared ticket database) for read. */
+    /** `mmail_<grant>` / `tmail_<id>` / `gfolders_<name>` for deposit, any database of the owner (or a shared ticket database) for read. */
     dbId: string;
     /** Read: the one document. */
     docId?: string;

@@ -180,6 +180,39 @@ function messageFields(input: GuestMessageInput, docId: string, ticketId: string
 }
 
 /**
+ * A document of an app's own format that a guest hands in (app guest pages,
+ * guest folders): `type` and `fields` are the app's; the deposit adds
+ * `attachments` (metadata of the files), `receivedAt` and `delivery`
+ * (`by: "guest-ticket"`, the ticket id) and never lets the app set those.
+ */
+export interface GuestDocumentInput {
+  /** The app's document type, e.g. `speaker.slides`: 1 to 80 letters, digits, `.`, `-`, `_`. */
+  type: string;
+  /** Plain JSON (strings become atomic values). */
+  fields: Record<string, unknown>;
+  attachments?: GuestMessageAttachment[];
+}
+
+const RESERVED_DOCUMENT_FIELDS = new Set(["type", "formatVersion", "attachments", "receivedAt", "delivery", "_attachments", "_encryptFor"]);
+
+function documentFields(input: GuestDocumentInput, ticketId: string, receivedAt: string, attachments: Array<Record<string, unknown>>) {
+  if (!/^[A-Za-z0-9._-]{1,80}$/.test(input.type)) throw new Error("guest deposit: type must be 1 to 80 letters, digits, '.', '-' or '_'");
+  const json = JSON.stringify(input.fields ?? {});
+  if (json.length > 256 * 1024) throw new Error("guest deposit: the fields are too large");
+  const fields = JSON.parse(json) as Record<string, unknown>;
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) throw new Error("guest deposit: fields must be an object");
+  for (const key of Object.keys(fields)) if (RESERVED_DOCUMENT_FIELDS.has(key) || key.startsWith("_")) delete fields[key];
+  return {
+    ...fields,
+    type: input.type,
+    formatVersion: 1,
+    attachments,
+    receivedAt,
+    delivery: { by: GUEST_DELIVERY_BY, ticketId, receivedAt },
+  };
+}
+
+/**
  * Build the entries of a deposit. `sign` signs with the ticket key
  * (`session.sign`), `signingPublicKey` is its PEM (`session.signingPublicKey`,
  * the key the server's token names).
@@ -191,10 +224,14 @@ export async function buildGuestDeposit(input: {
   signingPublicKey: string;
   sign: (bytes: Uint8Array) => Promise<Uint8Array>;
   cryptoAdapter: CryptoAdapter;
-  message: GuestMessageInput;
+  /** A Mindoo Mail message (mailboxes) … */
+  message?: GuestMessageInput;
+  /** … or a document of the app's own format (guest folders, app guest pages). */
+  document?: GuestDocumentInput;
   /** Defaults to now. */
   receivedAt?: string;
 }): Promise<GuestDeposit> {
+  if (!input.message === !input.document) throw new Error("guest deposit: give either a message or a document");
   const crypto = input.cryptoAdapter;
   const subtle = crypto.getSubtle();
   const docId = `${guestTicketDepositPrefix(input.ticketId)}_${generateObjectId()}`;
@@ -209,7 +246,7 @@ export async function buildGuestDeposit(input: {
   const refs: AttachmentReference[] = [];
   const metadata: Array<Record<string, unknown>> = [];
   const usedNames = new Set<string>();
-  for (const [index, attachment] of (input.message.attachments ?? []).entries()) {
+  for (const [index, attachment] of ((input.message ?? input.document)!.attachments ?? []).entries()) {
     let fileName = safeAttachmentName(attachment.name, `attachment-${index + 1}`);
     if (usedNames.has(fileName.toLowerCase())) {
       const dot = fileName.lastIndexOf(".");
@@ -278,7 +315,9 @@ export async function buildGuestDeposit(input: {
     [fingerprint]: { kind: "device", addedAt: now, addedBy: input.signingPublicKey, keyFingerprint: fingerprint, label: "mailbox" },
   };
 
-  const fields = messageFields(input.message, docId, input.ticketId, receivedAt, metadata);
+  const fields = input.message
+    ? messageFields(input.message, docId, input.ticketId, receivedAt, metadata)
+    : documentFields(input.document!, input.ticketId, receivedAt, metadata);
   const doc = Automerge.change(Automerge.init<Record<string, unknown>>(), (d: Record<string, unknown>) => {
     d._attachments = refs.map((ref) => ({ ...ref }));
     d[ENCRYPT_FOR_FIELD] = JSON.parse(JSON.stringify(encryptFor));
@@ -312,6 +351,38 @@ export async function buildGuestDeposit(input: {
 }
 
 /**
+ * Hand in a document of the app's own format (see {@link GuestDocumentInput}):
+ * sealed to the deposit key like a message, under the ticket's prefix.
+ */
+export async function depositGuestDocument(
+  session: GuestTicketSession,
+  input: { dbId: string; depositPublicKey: string; document: GuestDocumentInput },
+): Promise<{ docId: string; rejected: PutEntriesAck["rejected"] }> {
+  const deposit = await buildGuestDeposit({
+    ticketId: session.ticketId,
+    depositPublicKey: input.depositPublicKey,
+    signingPublicKey: session.signingPublicKey,
+    sign: (bytes) => session.sign(bytes),
+    cryptoAdapter: session.cryptoAdapter,
+    document: input.document,
+  });
+  return pushDeposit(session, input.dbId, deposit);
+}
+
+async function pushDeposit(session: GuestTicketSession, dbId: string, deposit: GuestDeposit): Promise<{ docId: string; rejected: PutEntriesAck["rejected"] }> {
+  const docsAck = await session.openStore(dbId, StoreKind.docs).putEntries(deposit.docEntries);
+  if (docsAck.rejected.length > 0) return { docId: deposit.docId, rejected: docsAck.rejected };
+  const rejected: PutEntriesAck["rejected"] = [];
+  const store = session.openStore(dbId, StoreKind.attachments);
+  // Batches of chunks, so one large file does not become one huge request.
+  for (let i = 0; i < deposit.attachmentEntries.length; i += 8) {
+    const ack = await store.putEntries(deposit.attachmentEntries.slice(i, i + 8));
+    rejected.push(...ack.rejected);
+  }
+  return { docId: deposit.docId, rejected };
+}
+
+/**
  * Build and push a deposit with a signed-in session: the document first, then
  * its attachment chunks (skipped when the document is refused, e.g. over the
  * ticket's quota). Returns the server's refusals; empty means delivered.
@@ -328,14 +399,5 @@ export async function depositGuestMessage(
     cryptoAdapter: session.cryptoAdapter,
     message: input.message,
   });
-  const docsAck = await session.openStore(input.dbId, StoreKind.docs).putEntries(deposit.docEntries);
-  if (docsAck.rejected.length > 0) return { docId: deposit.docId, rejected: docsAck.rejected };
-  const rejected: PutEntriesAck["rejected"] = [];
-  const store = session.openStore(input.dbId, StoreKind.attachments);
-  // Batches of chunks, so one large file does not become one huge request.
-  for (let i = 0; i < deposit.attachmentEntries.length; i += 8) {
-    const ack = await store.putEntries(deposit.attachmentEntries.slice(i, i + 8));
-    rejected.push(...ack.rejected);
-  }
-  return { docId: deposit.docId, rejected };
+  return pushDeposit(session, input.dbId, deposit);
 }
