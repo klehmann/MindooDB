@@ -572,7 +572,22 @@ export interface EventGatewayPolicy {
    * (or `http` on a loopback host), no path, credentials, query or fragment.
    */
   gatewayUrl?: string;
+  /**
+   * Address of the tenant's Mindoo Events website as apps should link to it,
+   * e.g. `https://events.example.com` behind a reverse proxy, or the fixed
+   * `e-<tenantId>.<gateway base host>` name of a shared gateway. Same origin
+   * rules as `gatewayUrl`. Absent: apps compute the fixed name themselves.
+   */
+  eventsUrl?: string;
+  /**
+   * Address of the tenant's Mindoo Booking website as apps should link to it
+   * (`b-<tenantId>.…`, or an own domain). Same origin rules as `gatewayUrl`.
+   */
+  bookingUrl?: string;
 }
+
+/** The members of {@link EventGatewayPolicy}, each an origin. */
+export const EVENT_GATEWAY_POLICY_FIELDS = ["gatewayUrl", "eventsUrl", "bookingUrl"] as const;
 
 /**
  * The effective baseline defaults when a policy document exists but omits a
@@ -1174,23 +1189,51 @@ export function isValidEventGatewayUrl(value: string): boolean {
   return isBareOrigin(value, ["https:"], ["http:"]);
 }
 
-/** Validate the `events` block of a policy before it is written. Throws on violation. */
+/**
+ * True for an event or booking website address (`events.eventsUrl`,
+ * `events.bookingUrl`): like {@link isValidEventGatewayUrl}, and also `http`
+ * on a `*.localhost` name, the fixed site names a local test gateway answers
+ * under (`http://e-<tenantId>.localhost:4780`).
+ */
+export function isValidEventSiteUrl(value: string): boolean {
+  if (isValidEventGatewayUrl(value)) return true;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  return url.protocol === "http:" && url.hostname.endsWith(".localhost") && isBareOrigin(value, ["http:"], []);
+}
+
+/**
+ * Validate the `events` block of a policy before it is written. Throws on
+ * violation: every member must be a valid origin, and `eventsUrl` /
+ * `bookingUrl` need a `gatewayUrl`.
+ */
 export function validateEventGatewayPolicy(events: unknown): void {
   if (typeof events !== "object" || events === null || Array.isArray(events)) {
     throw new Error("events must be an object");
   }
+  const fields: readonly string[] = EVENT_GATEWAY_POLICY_FIELDS;
   for (const key of Object.keys(events)) {
-    if (key !== "gatewayUrl") {
+    if (!fields.includes(key)) {
       throw new Error(`events.${key} is not a known field`);
     }
   }
-  const { gatewayUrl } = events as EventGatewayPolicy;
-  if (gatewayUrl !== undefined) {
-    if (typeof gatewayUrl !== "string" || !isValidEventGatewayUrl(gatewayUrl)) {
+  const block = events as Record<string, unknown>;
+  for (const field of EVENT_GATEWAY_POLICY_FIELDS) {
+    const value = block[field];
+    if (value === undefined) continue;
+    const valid = field === "gatewayUrl" ? isValidEventGatewayUrl : isValidEventSiteUrl;
+    if (typeof value !== "string" || !valid(value)) {
       throw new Error(
-        "events.gatewayUrl must be an https origin (http on localhost) without path, credentials, query or fragment",
+        `events.${field} must be an https origin (http on localhost) without path, credentials, query or fragment`,
       );
     }
+  }
+  if ((block.eventsUrl !== undefined || block.bookingUrl !== undefined) && block.gatewayUrl === undefined) {
+    throw new Error("events.eventsUrl and events.bookingUrl need events.gatewayUrl");
   }
 }
 

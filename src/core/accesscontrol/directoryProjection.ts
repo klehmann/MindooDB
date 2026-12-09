@@ -12,6 +12,7 @@ import {
   LlmEndpointPolicy,
   MediaGatewayPolicy,
   EventGatewayPolicy,
+  EVENT_GATEWAY_POLICY_FIELDS,
   RULE_TYPES,
   RuleType,
   TrustedWitnessDoc,
@@ -179,8 +180,11 @@ export function parseEventGatewayPolicy(value: unknown): EventGatewayPolicy | un
   }
   const raw = value as Record<string, unknown>;
   const result: EventGatewayPolicy = {};
-  if (typeof raw.gatewayUrl === "string" && raw.gatewayUrl.trim()) {
-    result.gatewayUrl = raw.gatewayUrl.trim();
+  for (const field of EVENT_GATEWAY_POLICY_FIELDS) {
+    const entry = raw[field];
+    if (typeof entry === "string" && entry.trim()) {
+      result[field] = entry.trim();
+    }
   }
   return result;
 }

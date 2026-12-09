@@ -163,6 +163,8 @@ export {
   type EventGatewayPolicy,
   validateEventGatewayPolicy,
   isValidEventGatewayUrl,
+  EVENT_GATEWAY_POLICY_FIELDS,
+  isValidEventSiteUrl,
   type AclRuleDoc,
   type RuleTargets,
   type TrustedWitnessDoc,

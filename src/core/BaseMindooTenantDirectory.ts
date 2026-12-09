@@ -154,6 +154,7 @@ import {
   validateAccessPolicy,
   isValidMediaGatewayUrl,
   isValidEventGatewayUrl,
+  isValidEventSiteUrl,
   isValidMediaServerUrl,
   validateAclRule,
   validateKeyDistribution,
@@ -3381,7 +3382,9 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   /**
    * The tenant's event gateway (`events` block of `acl_defaultpolicy`, §6.9b)
    * at the directory head, or `null` when the tenant names none. Like `media`
-   * it does not follow the master switch, and an invalid origin is left out.
+   * it does not follow the master switch, and an invalid origin is left out:
+   * without a valid `gatewayUrl` the answer is `null`, an invalid `eventsUrl`
+   * or `bookingUrl` is dropped.
    */
   async getEventGatewayPolicy(): Promise<EventGatewayPolicy | null> {
     const head = await this.getDirectoryStateHead();
@@ -3389,7 +3392,10 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     if (!events?.gatewayUrl || !isValidEventGatewayUrl(events.gatewayUrl)) {
       return null;
     }
-    return { gatewayUrl: events.gatewayUrl };
+    const result: EventGatewayPolicy = { gatewayUrl: events.gatewayUrl };
+    if (events.eventsUrl && isValidEventSiteUrl(events.eventsUrl)) result.eventsUrl = events.eventsUrl;
+    if (events.bookingUrl && isValidEventSiteUrl(events.bookingUrl)) result.bookingUrl = events.bookingUrl;
+    return result;
   }
 
   /**

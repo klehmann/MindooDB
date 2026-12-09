@@ -1239,16 +1239,29 @@ databases reach it through key distribution (§13.6).
 
 ```ts
 events?: {
-  gatewayUrl?: string;   // e.g. "https://events.example.com"
+  gatewayUrl?: string;   // e.g. "https://eventgw1.example.com"
+  eventsUrl?: string;    // the Mindoo Events website, e.g. "https://e-acme.eventgw1.example.com"
+  bookingUrl?: string;   // the Mindoo Booking website, e.g. "https://booking.acme.org"
 }
 ```
 
 - **Tenant-level only**, read from `acl_defaultpolicy`, like `media`.
-- **Origin only**: `https` (`http` on a loopback host), no path, credentials,
-  query, fragment or wildcard.
+- **Origin only**, for all three: `https` (`http` on a loopback host), no path,
+  credentials, query, fragment or wildcard. `eventsUrl` and `bookingUrl` also
+  take `http` on a `*.localhost` name (a local test gateway's
+  `http://e-<tenantId>.localhost:4780`); `isValidEventSiteUrl()` checks them.
+- **`eventsUrl` / `bookingUrl`** are the addresses apps link to ("Open", "Copy
+  link", QR codes) for the tenant's Events and Booking websites: the fixed names
+  a shared gateway gives every tenant (`e-<tenantId>.<base host>`,
+  `b-<tenantId>.<base host>`), or an own domain behind a reverse proxy. Both are
+  optional and need `gatewayUrl`; without them apps compute the fixed names.
+  Tenant admin clients write the effective address here (an own domain, or the
+  fixed name) and the same own domain as `publicUrl` into the gateway's sealed
+  configuration, which the gateway uses for links in mails.
+  Booking shares this block ("event and booking gateway").
 - **Read** with `MindooTenantDirectory.getEventGatewayPolicy()`: `null` when
-  the tenant names no gateway or the value is not a valid origin. It ignores the
-  master switch.
+  the tenant names no gateway or `gatewayUrl` is not a valid origin; an invalid
+  `eventsUrl` or `bookingUrl` is left out. It ignores the master switch.
 - **Write** with `setDefaultAccessPolicy({ events })`. The block is replaced as
   a whole; `{ events: {} }` clears it. `setDatabaseAccessPolicy` rejects it.
 - **Not interpreted by the sync server**, and it grants the gateway nothing:
