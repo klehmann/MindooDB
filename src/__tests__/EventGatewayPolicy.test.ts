@@ -13,7 +13,13 @@ import {
 import { KeyBag } from "../core/keys/KeyBag";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 import { parseEventGatewayPolicy } from "../core/accesscontrol/directoryProjection";
-import { isValidEventGatewayUrl, isValidEventSiteUrl, validateAccessPolicy, validateEventGatewayPolicy } from "../core/accesscontrol/types";
+import {
+  isValidEventGatewayUrl,
+  isValidEventSiteUrl,
+  isValidMediaGatewayUrl,
+  validateAccessPolicy,
+  validateEventGatewayPolicy,
+} from "../core/accesscontrol/types";
 
 /**
  * Event gateway policy: the `events` block of the tenant default policy
@@ -72,13 +78,27 @@ describe("parseEventGatewayPolicy / validateEventGatewayPolicy", () => {
     expect(() => validateEventGatewayPolicy({ gatewayUrl: "https://events.example.com", secret: "x" })).toThrow(/not a known field/);
   });
 
-  it("accepts http on *.localhost for the site addresses only", () => {
+  it("accepts http on *.localhost for the gateway and the site addresses", () => {
     expect(isValidEventSiteUrl("https://events.acme.org")).toBe(true);
     expect(isValidEventSiteUrl("http://e-acme.localhost:4780")).toBe(true);
     expect(isValidEventSiteUrl("http://localhost:4780")).toBe(true);
     expect(isValidEventSiteUrl("http://e-acme.localhost:4780/")).toBe(false);
     expect(isValidEventSiteUrl("http://acme.org")).toBe(false);
-    expect(isValidEventGatewayUrl("http://e-acme.localhost:4780")).toBe(false);
+    expect(isValidEventGatewayUrl("http://e-acme.localhost:4780")).toBe(true);
+    expect(isValidEventGatewayUrl("http://gw.localhost")).toBe(true);
+    expect(isValidEventGatewayUrl("http://gw.localhost:4780/")).toBe(false);
+    expect(isValidEventGatewayUrl("http://gw.localhost:4780/admin")).toBe(false);
+    expect(isValidEventGatewayUrl("http://user:pw@gw.localhost:4780")).toBe(false);
+    expect(isValidEventGatewayUrl("http://*.localhost:4780")).toBe(false);
+    expect(isValidEventGatewayUrl("http://localhost.example.com")).toBe(false);
+    expect(isValidEventGatewayUrl("http://evil-localhost:4780")).toBe(false);
+    expect(isValidEventGatewayUrl("ws://gw.localhost:4780")).toBe(false);
+    expect(() => validateEventGatewayPolicy({ gatewayUrl: "http://gw.localhost:4780" })).not.toThrow();
+  });
+
+  it("keeps the media gateway on exact loopback hosts for http", () => {
+    expect(isValidMediaGatewayUrl("http://localhost:4310")).toBe(true);
+    expect(isValidMediaGatewayUrl("http://calls.localhost:4310")).toBe(false);
   });
 
   it("validates the site addresses eventsUrl and bookingUrl like gatewayUrl", () => {

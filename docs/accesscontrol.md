@@ -1246,10 +1246,15 @@ events?: {
 ```
 
 - **Tenant-level only**, read from `acl_defaultpolicy`, like `media`.
-- **Origin only**, for all three: `https` (`http` on a loopback host), no path,
-  credentials, query, fragment or wildcard. `eventsUrl` and `bookingUrl` also
-  take `http` on a `*.localhost` name (a local test gateway's
-  `http://e-<tenantId>.localhost:4780`); `isValidEventSiteUrl()` checks them.
+- **Origin only**, for all three: `https`, or `http` on a loopback host
+  (`localhost`, `127.0.0.1`, `[::1]`) or on a `*.localhost` name, with no path,
+  credentials, query, fragment or wildcard. `*.localhost` names resolve to the
+  loopback address and serve local test gateways: an admin host such as
+  `http://gw.localhost:4780` for `gatewayUrl`, the fixed site names
+  `http://e-<tenantId>.localhost:4780` for `eventsUrl` / `bookingUrl`.
+  `isValidEventGatewayUrl()` checks `gatewayUrl`, `isValidEventSiteUrl()` the
+  two site addresses (today the same rule). The media gateway (§6.9a) keeps
+  `http` on exact loopback hosts only.
 - **`eventsUrl` / `bookingUrl`** are the addresses apps link to ("Open", "Copy
   link", QR codes) for the tenant's Events and Booking websites: the fixed names
   a shared gateway gives every tenant (`e-<tenantId>.<base host>`,

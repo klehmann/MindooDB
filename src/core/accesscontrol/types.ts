@@ -1184,19 +1184,14 @@ export function validateMediaGatewayPolicy(media: unknown): void {
   }
 }
 
-/** True for an event gateway origin: `https`, or `http` on a loopback host. */
-export function isValidEventGatewayUrl(value: string): boolean {
-  return isBareOrigin(value, ["https:"], ["http:"]);
-}
-
 /**
- * True for an event or booking website address (`events.eventsUrl`,
- * `events.bookingUrl`): like {@link isValidEventGatewayUrl}, and also `http`
- * on a `*.localhost` name, the fixed site names a local test gateway answers
- * under (`http://e-<tenantId>.localhost:4780`).
+ * True for an event gateway origin: `https`, or `http` on a loopback host or
+ * on a `*.localhost` name (`http://gw.localhost:4780`). Browsers resolve
+ * `*.localhost` to the loopback address, and the gateway itself treats such
+ * names as loopback, so a local test gateway can use one for its admin host.
  */
-export function isValidEventSiteUrl(value: string): boolean {
-  if (isValidEventGatewayUrl(value)) return true;
+export function isValidEventGatewayUrl(value: string): boolean {
+  if (isBareOrigin(value, ["https:"], ["http:"])) return true;
   let url: URL;
   try {
     url = new URL(value);
@@ -1204,6 +1199,16 @@ export function isValidEventSiteUrl(value: string): boolean {
     return false;
   }
   return url.protocol === "http:" && url.hostname.endsWith(".localhost") && isBareOrigin(value, ["http:"], []);
+}
+
+/**
+ * True for an event or booking website address (`events.eventsUrl`,
+ * `events.bookingUrl`): the same origins as {@link isValidEventGatewayUrl},
+ * including `http` on the fixed `*.localhost` site names a local test gateway
+ * answers under (`http://e-<tenantId>.localhost:4780`).
+ */
+export function isValidEventSiteUrl(value: string): boolean {
+  return isValidEventGatewayUrl(value);
 }
 
 /**
@@ -1228,7 +1233,7 @@ export function validateEventGatewayPolicy(events: unknown): void {
     const valid = field === "gatewayUrl" ? isValidEventGatewayUrl : isValidEventSiteUrl;
     if (typeof value !== "string" || !valid(value)) {
       throw new Error(
-        `events.${field} must be an https origin (http on localhost) without path, credentials, query or fragment`,
+        `events.${field} must be an https origin (http on localhost or *.localhost) without path, credentials, query or fragment`,
       );
     }
   }
