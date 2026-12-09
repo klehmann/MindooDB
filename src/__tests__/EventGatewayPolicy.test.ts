@@ -13,7 +13,7 @@ import {
 import { KeyBag } from "../core/keys/KeyBag";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 import { parseEventGatewayPolicy } from "../core/accesscontrol/directoryProjection";
-import { isValidEventGatewayUrl, validateAccessPolicy, validateEventGatewayPolicy } from "../core/accesscontrol/types";
+import { isValidEventGatewayUrl, isValidEventSiteUrl, validateAccessPolicy, validateEventGatewayPolicy } from "../core/accesscontrol/types";
 
 /**
  * Event gateway policy: the `events` block of the tenant default policy
@@ -53,6 +53,14 @@ describe("parseEventGatewayPolicy / validateEventGatewayPolicy", () => {
     expect(parseEventGatewayPolicy({ gatewayUrl: 5 })).toEqual({});
     expect(parseEventGatewayPolicy(undefined)).toBeUndefined();
     expect(parseEventGatewayPolicy(["https://events.example.com"])).toBeUndefined();
+    expect(
+      parseEventGatewayPolicy({
+        gatewayUrl: "https://eventgw1.example.com",
+        eventsUrl: " https://e-acme.eventgw1.example.com ",
+        bookingUrl: 7,
+        other: "https://x.example",
+      }),
+    ).toEqual({ gatewayUrl: "https://eventgw1.example.com", eventsUrl: "https://e-acme.eventgw1.example.com" });
   });
 
   it("validates a block before it is written", () => {
@@ -62,6 +70,28 @@ describe("parseEventGatewayPolicy / validateEventGatewayPolicy", () => {
     expect(() => validateEventGatewayPolicy({ gatewayUrl: "http://events.example.com" })).toThrow(/gatewayUrl/);
     expect(() => validateEventGatewayPolicy({ gatewayUrl: "https://events.example.com/x" })).toThrow(/gatewayUrl/);
     expect(() => validateEventGatewayPolicy({ gatewayUrl: "https://events.example.com", secret: "x" })).toThrow(/not a known field/);
+  });
+
+  it("accepts http on *.localhost for the site addresses only", () => {
+    expect(isValidEventSiteUrl("https://events.acme.org")).toBe(true);
+    expect(isValidEventSiteUrl("http://e-acme.localhost:4780")).toBe(true);
+    expect(isValidEventSiteUrl("http://localhost:4780")).toBe(true);
+    expect(isValidEventSiteUrl("http://e-acme.localhost:4780/")).toBe(false);
+    expect(isValidEventSiteUrl("http://acme.org")).toBe(false);
+    expect(isValidEventGatewayUrl("http://e-acme.localhost:4780")).toBe(false);
+  });
+
+  it("validates the site addresses eventsUrl and bookingUrl like gatewayUrl", () => {
+    const gatewayUrl = "https://eventgw1.example.com";
+    expect(() =>
+      validateEventGatewayPolicy({ gatewayUrl, eventsUrl: "https://events.acme.org", bookingUrl: "https://b-acme.eventgw1.example.com" }),
+    ).not.toThrow();
+    expect(() => validateEventGatewayPolicy({ gatewayUrl: "http://localhost:4780", eventsUrl: "http://e-acme.localhost:4780" })).not.toThrow();
+    expect(() => validateEventGatewayPolicy({ gatewayUrl, eventsUrl: "http://events.acme.org" })).toThrow(/events\.eventsUrl/);
+    expect(() => validateEventGatewayPolicy({ gatewayUrl, eventsUrl: "https://acme.org/events" })).toThrow(/events\.eventsUrl/);
+    expect(() => validateEventGatewayPolicy({ gatewayUrl, bookingUrl: "https://acme.org?x=1" })).toThrow(/events\.bookingUrl/);
+    expect(() => validateEventGatewayPolicy({ gatewayUrl, bookingUrl: 5 })).toThrow(/events\.bookingUrl/);
+    expect(() => validateEventGatewayPolicy({ eventsUrl: "https://events.acme.org" })).toThrow(/need events\.gatewayUrl/);
   });
 });
 
@@ -78,7 +108,7 @@ describe("tenant event gateway policy (directory round trip)", () => {
   type EventsDirectory = Awaited<ReturnType<MindooTenant["openDirectory"]>> & {
     setDefaultAccessPolicy(policy: Record<string, unknown>, key: string, password: string): Promise<unknown>;
     setDatabaseAccessPolicy(dbid: string, policy: Record<string, unknown>, key: string, password: string): Promise<unknown>;
-    getEventGatewayPolicy(): Promise<{ gatewayUrl?: string } | null>;
+    getEventGatewayPolicy(): Promise<{ gatewayUrl?: string; eventsUrl?: string; bookingUrl?: string } | null>;
     getMediaGatewayPolicy(): Promise<{ gatewayUrl?: string; mediaUrls?: string[] } | null>;
   };
 
@@ -133,6 +163,22 @@ describe("tenant event gateway policy (directory round trip)", () => {
     await d.setDefaultAccessPolicy({ events: {} }, key(), adminPassword);
     expect(await d.getEventGatewayPolicy()).toBeNull();
     expect(await d.getMediaGatewayPolicy()).toEqual({ gatewayUrl: "https://calls.example.com" });
+  }, 90000);
+
+  it("round-trips the site addresses and replaces the block as a whole", async () => {
+    const d = await dir();
+    const block = {
+      gatewayUrl: "https://eventgw1.example.com",
+      eventsUrl: "https://events.acme.org",
+      bookingUrl: "https://b-acme.eventgw1.example.com",
+    };
+    await d.setDefaultAccessPolicy({ events: block }, key(), adminPassword);
+    expect(await d.getEventGatewayPolicy()).toEqual(block);
+    await d.setDefaultAccessPolicy({ events: { gatewayUrl: block.gatewayUrl, bookingUrl: block.bookingUrl } }, key(), adminPassword);
+    expect(await d.getEventGatewayPolicy()).toEqual({ gatewayUrl: block.gatewayUrl, bookingUrl: block.bookingUrl });
+    await expect(
+      d.setDefaultAccessPolicy({ events: { gatewayUrl: block.gatewayUrl, eventsUrl: "https://events.acme.org/web" } }, key(), adminPassword),
+    ).rejects.toThrow(/eventsUrl/);
   }, 90000);
 
   it("is tenant-level only, applies with the master switch on, and refuses invalid origins", async () => {
