@@ -39,6 +39,7 @@ import { BaseMindooTenantDirectory } from "./BaseMindooTenantDirectory";
 import { extractRevokedKeyPairs, extractWipeRequestedSigningKeys } from "./accesscontrol/grantKeys";
 import { PaperRescueManager } from "./recovery/PaperRescueDevice";
 import { RecoveryContactsManager, approveOwnRescueDevices } from "./recovery/RecoveryContactsManager";
+import { computeRecoveryProtectionState } from "./recovery/recoveryProtection";
 import { UserKeyManager } from "./userkeys/UserKeyManager";
 import type {
   PendingUserKeyDevice,
@@ -686,6 +687,24 @@ export class BaseMindooTenant implements MindooTenant {
 
   async getPaperRescueStatus(): Promise<import("./recovery/RecoveryContactsManager").RescueDeviceStatus | null> {
     return this.paperRescue.status();
+  }
+
+  /**
+   * How well this person's User-Key is protected against losing devices
+   * (docs/recovery.md §7): own devices holding it, recovery contacts, paper
+   * rescue device, and whether losing this device would lose the key.
+   */
+  async getRecoveryProtectionState(): Promise<import("./recovery/recoveryProtection").RecoveryProtectionState> {
+    const directory = (await this.openDirectory()) as BaseMindooTenantDirectory;
+    return computeRecoveryProtectionState({
+      userKeys: this.userKeys,
+      directory,
+      selfGrant: () => this.userKeys.canIssueDeviceCertificates(),
+      contactsSetup: () => this.recoveryContacts.getSetup(),
+      contactsStatus: () => this.recoveryContacts.status(),
+      paperRecords: () => this.paperRescue.list(),
+      paperStatus: () => this.paperRescue.status(),
+    });
   }
 
   async reconcileUserKeysSafe(): Promise<void> {

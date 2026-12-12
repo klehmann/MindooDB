@@ -173,7 +173,28 @@ Contacts must read the document to find their share; the recovering device never
 
 ---
 
-## 7) Related documents
+## 7) Checking how well a person is protected
+
+Every way back above is opt-in, so a person can work for months with one device and nothing prepared. `tenant.getRecoveryProtectionState()` lets an app notice that and remind them:
+
+```ts
+const state = await tenant.getRecoveryProtectionState();
+// { ownDevices: 1, selfGrant: true, recoveryContacts: null, paperRescue: null, protected: false }
+```
+
+| Field | Meaning |
+|---|---|
+| `ownDevices` | Own devices holding the User-Key now: active grant devices and validly certified devices with a wrap. Rescue devices and devices marked for remote wipe do not count. `0` without a User-Key. |
+| `selfGrant` | Whether this device may certify further own devices. |
+| `recoveryContacts` | `{ status, contacts, reachableContacts }` of the current setup, or `null`. A contact is reachable while they still have an active device on their grant. |
+| `paperRescue` | Status of the newest paper rescue device, or `null`. |
+| `protected` | `true` when losing this device would not lose the key: a second own device, recovery contacts that are `active` with at least the threshold reachable, or an `active` paper rescue device. |
+
+Waiting states (`waiting-for-admin`, `waiting-for-key`) do not count as protection yet. Legacy printouts and backup files are not visible in the tenant; an app that made one can remember that locally. Haven shows a reminder while `protected` is `false` and `ownDevices` is 1.
+
+---
+
+## 8) Related documents
 
 - [userkeys.md](userkeys.md) §12 — recovery contacts, paper rescue devices and admin approval: schemas, API, tests; §9 — device self-grant, signed generations, device certificates, cloned identities.
 - [accesscontrol.md](accesscontrol.md) — grants, administrators and revocation.
