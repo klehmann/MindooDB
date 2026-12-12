@@ -132,9 +132,28 @@ export interface ResolvedSummaryConfig {
   indexes: string[][];
 }
 
-/** A field name an index can address (top level, no quotes or control characters). */
+/**
+ * A field name SQL can address as a JSON path of the summary rows: a
+ * top-level key without dots, quotes (`"` or `'`), backslashes or control
+ * characters. The name becomes part of the SQL text (index expressions
+ * cannot take parameters), so anything else could change the statement.
+ * Queries on other fields are answered in JavaScript; indexes on them are
+ * not created.
+ */
 export function isIndexableSummaryField(field: string): boolean {
-  return field.length > 0 && !field.includes(".") && !/["\\\u0000-\u001f]/.test(field) && !(field in Object.prototype);
+  return field.length > 0 && !field.includes(".") && !/["'\\\u0000-\u001f]/.test(field) && !(field in Object.prototype);
+}
+
+/**
+ * The SQL string literal of the JSON path of a top-level summary field,
+ * e.g. `'$."status"'`. Throws for a name {@link isIndexableSummaryField}
+ * rejects, so no caller can put an unchecked name into SQL.
+ */
+export function summaryFieldPathLiteral(field: string): string {
+  if (!isIndexableSummaryField(field)) {
+    throw new Error(`Field name cannot be used in SQL: ${JSON.stringify(field)}`);
+  }
+  return `'$."${field}"'`;
 }
 
 function resolveIndexes(indexes: SummaryConfig["indexes"]): string[][] {

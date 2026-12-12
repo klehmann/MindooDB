@@ -2,7 +2,7 @@ import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/Sql
 import { listCacheIds, type LocalCacheStore } from "./LocalCacheStore";
 import { migrateSchema } from "../appendonlystores/sqlite/sqliteSchema";
 import { getDocStateTable } from "./DocStateTable";
-import type { DocumentSummaryEntry } from "../indexing/summary/types";
+import { summaryFieldPathLiteral, type DocumentSummaryEntry } from "../indexing/summary/types";
 import { collationKey, type CollationName } from "../collation/collationKey";
 import { deviceCollation, EMPTY_SORT_KEY, summarySortKey } from "../indexing/summary/summarySortKey";
 
@@ -11,7 +11,7 @@ import { deviceCollation, EMPTY_SORT_KEY, summarySortKey } from "../indexing/sum
  * key. Query SQL must use the same expression for SQLite to use the index.
  */
 export function summaryIndexColumn(field: string): string {
-  return field === "_lastModified" ? "last_modified" : `json_extract(sort_keys, '$."${field}"')`;
+  return field === "_lastModified" ? "last_modified" : `json_extract(sort_keys, ${summaryFieldPathLiteral(field)})`;
 }
 
 /**
@@ -19,7 +19,7 @@ export function summaryIndexColumn(field: string): string {
  * answers an exact match (and counts it) without reading the rows.
  */
 export function summaryValueColumn(field: string): string {
-  return field === "_lastModified" ? "last_modified" : `json_extract(fields, '$."${field}"')`;
+  return field === "_lastModified" ? "last_modified" : `json_extract(fields, ${summaryFieldPathLiteral(field)})`;
 }
 
 /** An entry from a `summary_row` row. */

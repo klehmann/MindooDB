@@ -4,6 +4,7 @@ import { compareOrdered, expressionToNumber } from "../../expressions/evaluateEx
 import { collationKey, type CollationName } from "../../collation/collationKey";
 import { summarySortKey } from "./summarySortKey";
 import { summaryIndexColumn, summaryValueColumn } from "../../cache/SummaryTable";
+import { isIndexableSummaryField, summaryFieldPathLiteral } from "./types";
 
 /**
  * Compiles query filters and sort orders to SQL over the summary rows of a
@@ -48,16 +49,19 @@ export interface SummarySqlContext {
 
 const TRUE: CompiledSqlCondition = { sql: "1", params: [], exact: false };
 
-/** Quoted JSON path of a top-level key. */
+/** SQL string literal of the JSON path of a top-level key (quotes included), e.g. `'$."status"'`. */
 function jsonPath(key: string): string {
-  return `$."${key}"`;
+  return summaryFieldPathLiteral(key);
 }
 
-/** Keys the compiler can address with a JSON path literal. */
+/**
+ * Keys the compiler can address with a JSON path literal (see
+ * isIndexableSummaryField). Keys inherited from Object.prototype resolve to
+ * functions in the evaluator (`"toString" in {}`), never to a missing value,
+ * so they are left to it as well.
+ */
 function isAddressableKey(key: string): boolean {
-  // Keys inherited from Object.prototype resolve to functions in the
-  // evaluator (`"toString" in {}`), never to a missing value.
-  return key.length > 0 && !key.includes(".") && !/["\\\u0000-\u001f]/.test(key) && !(key in Object.prototype);
+  return isIndexableSummaryField(key);
 }
 
 type Operand =
@@ -114,7 +118,7 @@ function equalsLiteralByValue(target: Operand, literal: unknown): CompiledSqlCon
   const path = jsonPath(target.key);
   if (typeof literal === "string") {
     return {
-      sql: `IFNULL(json_type(fields, '${path}') = 'text' AND json_extract(fields, '${path}') = ?, 0)`,
+      sql: `IFNULL(json_type(fields, ${path}) = 'text' AND json_extract(fields, ${path}) = ?, 0)`,
       params: [literal],
       exact: true,
     };
@@ -122,16 +126,16 @@ function equalsLiteralByValue(target: Operand, literal: unknown): CompiledSqlCon
   if (typeof literal === "number") {
     if (!Number.isFinite(literal)) return { sql: "0", params: [], exact: true };
     return {
-      sql: `IFNULL(json_type(fields, '${path}') IN ('integer', 'real') AND json_extract(fields, '${path}') = ?, 0)`,
+      sql: `IFNULL(json_type(fields, ${path}) IN ('integer', 'real') AND json_extract(fields, ${path}) = ?, 0)`,
       params: [literal],
       exact: true,
     };
   }
   if (typeof literal === "boolean") {
-    return { sql: `IFNULL(json_type(fields, '${path}') = '${literal ? "true" : "false"}', 0)`, params: [], exact: true };
+    return { sql: `IFNULL(json_type(fields, ${path}) = '${literal ? "true" : "false"}', 0)`, params: [], exact: true };
   }
   if (literal === null) {
-    return { sql: `IFNULL(json_type(fields, '${path}') = 'null', 0)`, params: [], exact: true };
+    return { sql: `IFNULL(json_type(fields, ${path}) = 'null', 0)`, params: [], exact: true };
   }
   return null;
 }
@@ -177,9 +181,9 @@ function compareLiteral(target: Operand, op: OrderOp, literal: unknown): Compile
     // (constant per value); strings may be numeric: decided in JavaScript.
     return {
       sql:
-        `CASE json_type(fields, '${path}') ` +
-        `WHEN 'integer' THEN json_extract(fields, '${path}') ${sqlOp} ? ` +
-        `WHEN 'real' THEN json_extract(fields, '${path}') ${sqlOp} ? ` +
+        `CASE json_type(fields, ${path}) ` +
+        `WHEN 'integer' THEN json_extract(fields, ${path}) ${sqlOp} ? ` +
+        `WHEN 'real' THEN json_extract(fields, ${path}) ${sqlOp} ? ` +
         `WHEN 'null' THEN ${constant(null)} ` +
         `WHEN 'true' THEN ${constant(true)} ` +
         `WHEN 'false' THEN ${constant(false)} ` +
@@ -206,8 +210,8 @@ function compareLiteral(target: Operand, op: OrderOp, literal: unknown): Compile
     // the same order as long as one side has no character from U+D800 up.
     return {
       sql:
-        `CASE json_type(fields, '${path}') ` +
-        `WHEN 'text' THEN json_extract(fields, '${path}') ${sqlOp} ? ` +
+        `CASE json_type(fields, ${path}) ` +
+        `WHEN 'text' THEN json_extract(fields, ${path}) ${sqlOp} ? ` +
         `WHEN 'integer' THEN 1 WHEN 'real' THEN 1 ` +
         `WHEN 'null' THEN ${constant(null)} ` +
         `WHEN 'true' THEN ${constant(true)} ` +
@@ -227,7 +231,7 @@ function existsCondition(target: Operand): CompiledSqlCondition | null {
   if (target.kind !== "field") return null;
   const path = jsonPath(target.key);
   return {
-    sql: `IFNULL(json_type(fields, '${path}') NOT IN ('null') AND NOT (json_type(fields, '${path}') = 'text' AND json_extract(fields, '${path}') = ''), 0)`,
+    sql: `IFNULL(json_type(fields, ${path}) NOT IN ('null') AND NOT (json_type(fields, ${path}) = 'text' AND json_extract(fields, ${path}) = ''), 0)`,
     params: [],
     exact: true,
   };
@@ -372,7 +376,7 @@ export function compileJoinKeyConditions(key: string, values: readonly unknown[]
   return [
     { sql: `${summaryValueColumn(key)} IN (${list})`, params, exact: false },
     {
-      sql: `json_type(fields, '${path}') = 'array' AND EXISTS (SELECT 1 FROM json_each(fields, '${path}') WHERE value IN (${list}))`,
+      sql: `json_type(fields, ${path}) = 'array' AND EXISTS (SELECT 1 FROM json_each(fields, ${path}) WHERE value IN (${list}))`,
       params,
       exact: false,
     },
@@ -393,18 +397,18 @@ export function compileAggregateFields(
   const sources = groupBy.map((key) => {
     const p = jsonPath(key);
     return (
-      `json_each(CASE json_type(fields, '${p}') ` +
-      `WHEN 'array' THEN json_extract(fields, '${p}') ` +
+      `json_each(CASE json_type(fields, ${p}) ` +
+      `WHEN 'array' THEN json_extract(fields, ${p}) ` +
       `WHEN 'true' THEN '[true]' WHEN 'false' THEN '[false]' ` +
-      `WHEN 'object' THEN json_array(json(json_extract(fields, '${p}'))) ` +
-      `ELSE json_array(json_extract(fields, '${p}')) END)`
+      `WHEN 'object' THEN json_array(json(json_extract(fields, ${p}))) ` +
+      `ELSE json_array(json_extract(fields, ${p})) END)`
     );
   });
   const expressions = totals.map(({ op, field }) => {
     const p = jsonPath(field);
     return op === "count"
-      ? `CASE WHEN json_type(fields, '${p}') IS NULL OR json_type(fields, '${p}') = 'null' OR (json_type(fields, '${p}') = 'text' AND json_extract(fields, '${p}') = '') THEN NULL ELSE 1 END`
-      : `CASE WHEN json_type(fields, '${p}') IN ('integer', 'real') THEN json_extract(fields, '${p}') END`;
+      ? `CASE WHEN json_type(fields, ${p}) IS NULL OR json_type(fields, ${p}) = 'null' OR (json_type(fields, ${p}) = 'text' AND json_extract(fields, ${p}) = '') THEN NULL ELSE 1 END`
+      : `CASE WHEN json_type(fields, ${p}) IN ('integer', 'real') THEN json_extract(fields, ${p}) END`;
   });
   return { sources, totals: expressions };
 }
