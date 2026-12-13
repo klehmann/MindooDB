@@ -1487,6 +1487,11 @@ export interface MindooTenant {
   /** Where the rescue device of the recovery contacts / the newest paper sheet stands. */
   getRecoveryContactsStatus?(): Promise<import("./recovery/RecoveryContactsManager").RescueDeviceStatus | null>;
   getPaperRescueStatus?(): Promise<import("./recovery/RecoveryContactsManager").RescueDeviceStatus | null>;
+  /**
+   * How well this person's User-Key is protected against losing devices
+   * (docs/recovery.md §7).
+   */
+  getRecoveryProtectionState?(): Promise<import("./recovery/recoveryProtection").RecoveryProtectionState>;
   /** This person's paper rescue devices (public half). */
   listPaperRescueDevices?(): Promise<import("./recovery/PaperRescueDevice").PaperRescueRecord[]>;
   /** Withdraw every paper rescue device of this person. */

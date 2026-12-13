@@ -338,6 +338,35 @@ export class UserKeyManager {
   }
 
   /**
+   * This person's devices that hold the User-Key now: active grant devices and
+   * devices with a valid certificate, each with a wrap in the user-key
+   * document. Devices marked for remote wipe do not count. Rescue devices are
+   * included (they are devices too); callers that want real hardware remove
+   * them (see `getRecoveryProtectionState`).
+   */
+  async listOwnDevicesHoldingUserKey(): Promise<
+    Array<{ fingerprint: string; signingPublicKey: string; label?: string }>
+  > {
+    const resolved = await this.resolveOwnUserKeyDocument();
+    if (!resolved) return [];
+    const username = (await this.tenant.getCurrentUserId()).username;
+    const wrapped = this.wrappedDeviceFingerprints(resolved.payload);
+    const subtle = this.tenant.getCryptoAdapter().getSubtle();
+    const out: Array<{ fingerprint: string; signingPublicKey: string; label?: string }> = [];
+    for (const device of await this.devicesForWrapping(username)) {
+      if (device.wipeRequested) continue;
+      const fingerprint = await fingerprintEncryptionPublicKey(device.encryptionPublicKey, subtle);
+      if (!wrapped.has(fingerprint)) continue;
+      out.push({
+        fingerprint,
+        signingPublicKey: device.signingPublicKey,
+        ...(device.label ? { label: device.label } : {}),
+      });
+    }
+    return out;
+  }
+
+  /**
    * Grant devices plus devices this person certified, for wrapping the
    * User-Key and the self-grant key (rotation, self-grant distribution).
    */

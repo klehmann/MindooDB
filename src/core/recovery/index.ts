@@ -69,3 +69,8 @@ export {
   type RescueDeviceApproval,
   type RescueDeviceAttestation,
 } from "./rescueApproval";
+export {
+  computeRecoveryProtectionState,
+  type RecoveryProtectionState,
+  type RecoveryProtectionInputs,
+} from "./recoveryProtection";
