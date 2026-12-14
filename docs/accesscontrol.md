@@ -1399,9 +1399,12 @@ any configured policy and even while the master switch is on.
   it with `accessPrefixes`, sends it and answers with status documents),
   `mbusy_` (free/busy, readable by other members, see below), `mcal_` (the
   calendar; depositors deliver invitation requests, `cinv_` ids) and `mcon_`
-  (contacts; nobody deposits) and `mshare_` (things the person shares with
+  (contacts; nobody deposits), `mshare_` (things the person shares with
   guests outside the tenant; a read guest ticket opens one document there,
-  §6.14) (`BUILTIN_PERSONAL_DATABASE_PREFIXES`). The
+  §6.14) and `mshelf_` (Haven's shelf: files and texts the person puts aside
+  to take into another app on any of their devices; taken-off and expired
+  items are removed with a purge request; nobody deposits)
+  (`BUILTIN_PERSONAL_DATABASE_PREFIXES`). The
   tenant default policy can add more with `personalDatabasePrefixes`
   (`["notes_"]`); adding one only ever makes databases more private. A prefix
   is lowercase letters and digits ending in `_`.
