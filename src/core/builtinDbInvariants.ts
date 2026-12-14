@@ -140,11 +140,22 @@ export interface BuiltinWriteDecision {
  * `mshare_` — secured messages and files the person shares with guests
  *   outside the tenant: a read guest ticket (guestTickets.ts) opens exactly
  *   one document here; nobody deposits.
+ * `mshelf_` — Haven's shelf ("Ablage"): files and texts the person puts aside
+ *   to take into another app, on all their devices. Items expire after a few
+ *   days and are purged (purge request) when taken off; nobody deposits.
  *
  * Mailbox, calendar, contacts and outbox can be delegated to colleagues by the
  * owner's `pbox_` record in `userdirectory` (personalShares.ts).
  */
-export const BUILTIN_PERSONAL_DATABASE_PREFIXES = ["mmail_", "mmailout_", "mbusy_", "mcal_", "mcon_", "mshare_"] as const;
+export const BUILTIN_PERSONAL_DATABASE_PREFIXES = [
+  "mmail_",
+  "mmailout_",
+  "mbusy_",
+  "mcal_",
+  "mcon_",
+  "mshare_",
+  "mshelf_",
+] as const;
 
 /**
  * Team databases (§6.11): `tmail_<mailboxId>` (team mailbox) and
