@@ -105,6 +105,13 @@ export class DeviceDiscoveryAuthError extends Error {
 
 export class DeviceDiscoveryService {
   private challenges = new Map<string, DeviceChallenge>();
+  /**
+   * Tenants whose lookup ran past the time budget and has not finished yet.
+   * A joining device asks every few seconds; waiting the full budget again
+   * for the same stuck tenant made every answer slow (30 s on demo-server1).
+   * They are skipped until that lookup settles, then checked as usual.
+   */
+  private stuckTenantLookups = new Set<string>();
 
   private readonly tenantLookupTimeoutMs: number;
   private readonly tenantLookupConcurrency: number;
@@ -187,9 +194,11 @@ export class DeviceDiscoveryService {
     const worker = async (): Promise<void> => {
       while (next < tenantIds.length) {
         const tenantId = tenantIds[next++]!;
+        if (this.stuckTenantLookups.has(tenantId)) continue;
         const started = Date.now();
+        const lookup = lookupTenant(tenantId);
         try {
-          const match = await withTimeout(lookupTenant(tenantId), this.tenantLookupTimeoutMs);
+          const match = await withTimeout(lookup, this.tenantLookupTimeoutMs);
           if (match) matches.push(match);
           const elapsed = Date.now() - started;
           if (elapsed >= SLOW_TENANT_LOOKUP_MS) {
@@ -198,8 +207,16 @@ export class DeviceDiscoveryService {
         } catch (error) {
           if (error instanceof TenantLookupTimeout) {
             console.warn(
-              `[DeviceDiscovery] tenant ${tenantId}: skipped, ${error.message} (directory lookup still running)`,
+              `[DeviceDiscovery] tenant ${tenantId}: skipped, ${error.message} (directory lookup still running; skipped until it ends)`,
             );
+            this.stuckTenantLookups.add(tenantId);
+            const release = () => {
+              this.stuckTenantLookups.delete(tenantId);
+              console.warn(
+                `[DeviceDiscovery] tenant ${tenantId}: lookup ended after ${Date.now() - started} ms`,
+              );
+            };
+            lookup.then(release, release);
           }
           // Otherwise: tenant missing directory / not loadable — skip.
         }

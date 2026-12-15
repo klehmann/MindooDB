@@ -182,6 +182,72 @@ describe("DeviceDiscoveryService", () => {
     }
   }, 60000);
 
+  test("a tenant still stuck from an earlier request is skipped without waiting again", async () => {
+    const cryptoAdapter = new NodeCryptoAdapter();
+    const factory = new BaseMindooTenantFactory(
+      new InMemoryContentAddressedStoreFactory(),
+      cryptoAdapter,
+    );
+    const user = await factory.createUserId("cn=carol/o=discover", "carol-pass-123");
+    const subtle = cryptoAdapter.getSubtle();
+    const signingKey = await subtle.importKey(
+      "pkcs8",
+      await decryptPrivateKey(cryptoAdapter, user.userSigningKeyPair.privateKey, "carol-pass-123", "signing"),
+      { name: "Ed25519" },
+      false,
+      ["sign"],
+    );
+    let finishStuck: (value: null) => void = () => {};
+    const stuck = new Promise<null>((resolve) => {
+      finishStuck = resolve;
+    });
+    let stuckCalls = 0;
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const service = new DeviceDiscoveryService(
+        {
+          listTenants: () => ["tenant-stuck"],
+          getTenant: async () => {
+            throw new Error("unused");
+          },
+          getPublicInfosKeysForTenant: async () => [],
+        } as never,
+        cryptoAdapter,
+        {
+          tenantLookupTimeoutMs: 300,
+          lookupTenant: () => {
+            stuckCalls += 1;
+            return stuck;
+          },
+        },
+      );
+      const ask = async () => {
+        const challenge = service.createChallenge(user.userSigningKeyPair.publicKey);
+        const sig = await subtle.sign("Ed25519", signingKey, new TextEncoder().encode(challenge));
+        const started = Date.now();
+        const result = await service.discover(challenge, new Uint8Array(sig));
+        return { result, ms: Date.now() - started };
+      };
+
+      const first = await ask();
+      expect(first.ms).toBeGreaterThanOrEqual(250);
+      expect(first.result.tenants).toEqual([]);
+
+      // Still stuck: answered at once, the tenant is not asked again.
+      const second = await ask();
+      expect(second.ms).toBeLessThan(250);
+      expect(stuckCalls).toBe(1);
+
+      // Once that lookup ends, the tenant is checked again.
+      finishStuck(null);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await ask();
+      expect(stuckCalls).toBe(2);
+    } finally {
+      warn.mockRestore();
+    }
+  }, 60000);
+
   test("rejects invalid signatures", async () => {
     const cryptoAdapter = new NodeCryptoAdapter();
     const subtle = cryptoAdapter.getSubtle();
