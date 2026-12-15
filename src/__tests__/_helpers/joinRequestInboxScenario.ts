@@ -33,7 +33,7 @@ import {
   fetchJoinRequestSummary,
   InvitationRequestError,
 } from "../../core/joinrequests/invitations";
-import { parseInvitationLinkFragment } from "../../core/joinrequests/crypto";
+import { hashInvitationNonce, parseInvitationLinkFragment } from "../../core/joinrequests/crypto";
 import { JOIN_REQUESTS_DB_ID } from "../../core/joinrequests/types";
 
 const PASSWORD = "inbox-pass";
@@ -112,6 +112,22 @@ export async function runJoinRequestInboxScenario(options: {
   )!;
   expect(labelled.tenantLabel).toBe("Schule am See");
   expect(await fetchInvitationForLink(cryptoAdapter, labelled)).not.toHaveProperty("tenantLabel");
+
+  // The row's name and e-mail reach the joining device, readable only with the link nonce.
+  expect((await fetchInvitationForLink(cryptoAdapter, link)).invitee).toEqual({
+    firstName: "Jane",
+    lastName: "Doe",
+    username: `cn=Jane Doe/o=${tenantId}`,
+    email: "jane@example.com",
+  });
+  const invitationUrl = `${baseUrl}/${tenantId}/invitations/${personal.invitationId}`;
+  expect(await (await fetch(invitationUrl)).json()).not.toHaveProperty("prefill");
+  const janeNonceHash = await hashInvitationNonce(cryptoAdapter.getSubtle(), janeRow.nonce!);
+  const rawWithHash = (await (await fetch(`${invitationUrl}?nonceHash=${janeNonceHash}`)).json()) as Record<string, unknown>;
+  expect(typeof rawWithHash.prefill).toBe("string");
+  expect(String(rawWithHash.prefill)).not.toContain("Jane");
+  expect(rawWithHash).not.toHaveProperty("invitee");
+  expect((await fetchInvitationForLink(cryptoAdapter, { ...link, nonce: undefined })).invitee).toBeUndefined();
 
   // A server handing out another key is caught by the fingerprint.
   await expect(

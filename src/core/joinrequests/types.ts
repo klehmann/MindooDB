@@ -139,6 +139,21 @@ export interface InvitationDoc {
   serverUrl?: string;
   /** JSON of {@link AdminSealedBlob}. */
   sealed: string;
+  /**
+   * Name and e-mail of each list row for the invitee's join form, keyed by the
+   * row's nonce hash. Each value is encrypted with a key derived from the link
+   * nonce (`sealInviteePrefill`), so only the holder of that link can read it.
+   */
+  prefills?: Record<string, string>;
+}
+
+/** What the admin entered for one invited person; prefills the join form. */
+export interface InviteePrefill {
+  firstName?: string;
+  lastName?: string;
+  /** Canonical username (`CN=…/O=…`). */
+  username?: string;
+  email?: string;
 }
 
 /** Public part of an invitation as served by `GET /:tenantId/invitations/:id`. */
@@ -151,6 +166,13 @@ export interface InvitationPublicInfo {
   expiresAt: number;
   ended: boolean;
   maxUses?: number;
+  /**
+   * Sealed {@link InviteePrefill} of the row whose nonce hash the device asked
+   * for (`?nonceHash=`). Servers before 0.4.6 never send it.
+   */
+  prefill?: string;
+  /** Opened by the device from {@link prefill} with the link nonce; never sent by the server. */
+  invitee?: InviteePrefill;
 }
 
 /** What a joining device sends (`POST /:tenantId/join-requests`). */

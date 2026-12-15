@@ -13,6 +13,7 @@ import type { JoinRequest } from "../types";
 import type {
   AdminSealedBlob,
   InvitationLink,
+  InviteePrefill,
   JoinRequestSubmission,
 } from "./types";
 
@@ -458,4 +459,76 @@ export function parseInvitationLinkFragment(input: string): InvitationLink | nul
     keyFingerprint,
     ...(tenantLabel ? { tenantLabel } : {}),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Invitee prefill (name and e-mail for the join form)
+// ---------------------------------------------------------------------------
+
+const INVITEE_PREFILL_DOMAIN = "mindoodb-invite-prefill/v1";
+
+/**
+ * AES-256-GCM key for the invitee prefill of one list row, derived from the
+ * row's link nonce with HKDF-SHA-256. The server only knows the nonce hash
+ * (another derivation), so it stores the prefill but cannot read it.
+ */
+async function inviteePrefillKey(subtle: SubtleCrypto, nonce: string, usage: KeyUsage): Promise<CryptoKey> {
+  const base = await subtle.importKey("raw", encoder.encode(nonce) as unknown as BufferSource, "HKDF", false, ["deriveKey"]);
+  return subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt: new Uint8Array(0) as unknown as BufferSource,
+      info: encoder.encode(INVITEE_PREFILL_DOMAIN) as unknown as BufferSource,
+    },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    [usage],
+  );
+}
+
+/** Encrypt the prefill of one row under its link nonce (base64 of IV + ciphertext). */
+export async function sealInviteePrefill(
+  cryptoAdapter: CryptoAdapter,
+  nonce: string,
+  prefill: InviteePrefill,
+): Promise<string> {
+  const subtle = cryptoAdapter.getSubtle();
+  const key = await inviteePrefillKey(subtle, nonce, "encrypt");
+  const iv = cryptoAdapter.getRandomValues(new Uint8Array(12));
+  const encrypted = new Uint8Array(
+    await subtle.encrypt(
+      { name: "AES-GCM", iv: iv as unknown as BufferSource },
+      key,
+      encoder.encode(JSON.stringify({ v: 1, ...prefill })) as unknown as BufferSource,
+    ),
+  );
+  const combined = new Uint8Array(12 + encrypted.length);
+  combined.set(iv, 0);
+  combined.set(encrypted, 12);
+  return bytesToBase64(combined);
+}
+
+/** Decrypt a prefill with the link nonce; null when it does not open or carries nothing usable. */
+export async function openInviteePrefill(subtle: SubtleCrypto, nonce: string, sealed: string): Promise<InviteePrefill | null> {
+  try {
+    const combined = base64ToBytes(sealed);
+    if (combined.length <= 12) return null;
+    const key = await inviteePrefillKey(subtle, nonce, "decrypt");
+    const plaintext = await subtle.decrypt(
+      { name: "AES-GCM", iv: combined.slice(0, 12) as unknown as BufferSource },
+      key,
+      combined.slice(12) as unknown as BufferSource,
+    );
+    const parsed = JSON.parse(decoder.decode(plaintext)) as Record<string, unknown>;
+    const out: InviteePrefill = {};
+    for (const field of ["firstName", "lastName", "username", "email"] as const) {
+      const value = parsed[field];
+      if (typeof value === "string" && value.trim()) out[field] = value.trim().slice(0, 256);
+    }
+    return Object.keys(out).length ? out : null;
+  } catch {
+    return null;
+  }
 }

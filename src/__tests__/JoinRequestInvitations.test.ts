@@ -13,8 +13,10 @@ import {
   newInvitationId,
   newInvitationNonce,
   openAdminSeal,
+  openInviteePrefill,
   parseInvitationLinkFragment,
   sealForAdmins,
+  sealInviteePrefill,
   verificationCodeFromHash,
   verifyJoinRequestHmac,
 } from "../core/joinrequests/crypto";
@@ -120,6 +122,25 @@ describe("invitation primitives", () => {
       `s=https%3A%2F%2Fs&t=acme&i=${invitationId}&f=abcdefghijklmnopqrstuv&l=${"x".repeat(200)}`,
     );
     expect(long?.tenantLabel).toHaveLength(80);
+  });
+
+  test("invitee prefill opens only with its link nonce", async () => {
+    const nonce = newInvitationNonce(cryptoAdapter);
+    const sealed = await sealInviteePrefill(cryptoAdapter, nonce, {
+      firstName: "Gerda",
+      lastName: "Meier",
+      username: "cn=Gerda Meier/o=Acme",
+      email: "gerda@example.com",
+    });
+    expect(sealed).not.toContain("Gerda");
+    expect(await openInviteePrefill(subtle, nonce, sealed)).toEqual({
+      firstName: "Gerda",
+      lastName: "Meier",
+      username: "cn=Gerda Meier/o=Acme",
+      email: "gerda@example.com",
+    });
+    expect(await openInviteePrefill(subtle, newInvitationNonce(cryptoAdapter), sealed)).toBeNull();
+    expect(await openInviteePrefill(subtle, nonce, "not base64!")).toBeNull();
   });
 
   test("HMAC binds the request to the nonce", async () => {
