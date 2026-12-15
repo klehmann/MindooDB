@@ -1581,6 +1581,19 @@ export class UserKeyManager {
         await this.wrapPrivateKeyForActiveGrantDevices(doc, payload, {
           legacyUnstampedOnly: true,
         });
+      } else if (await this.selfSignedByKeyHolder(payload, epoch)) {
+        // The generation carries a signature by its own generation signing
+        // key, which only a holder of its private key can make: this is a
+        // User-Key some device minted, not one an administrator planted from
+        // a join request. Its wraps were written in later changes this device
+        // has not received yet (a partial userdirectory sync, typically right
+        // after pairing). Replacing it would fork the person's User-Key; the
+        // wrap for this device is on its way, so wait for it.
+        console.info(
+          "[userkeys] pending-looking User-Key was minted by a device that holds it; waiting for its wrap",
+          { epoch },
+        );
+        return { doc, payload };
       } else {
         console.warn(
           "[userkeys] sealing pending document by adopting a new pair",
@@ -1600,6 +1613,35 @@ export class UserKeyManager {
     const afterDoc = await db.getDocument(doc.getId());
     const afterPayload = asUserKeyPayload(afterDoc.getData());
     return afterPayload ? { doc: afterDoc, payload: afterPayload } : { doc, payload };
+  }
+
+  /**
+   * True when generation `epoch` is signed by its own generation signing key
+   * (rule 3 of docs/userkeys.md §9.3, set when a device mints its User-Key).
+   * That key is derived from the generation's private key, so the signature
+   * proves the minting device held it. Documents an administrator publishes
+   * from a join request carry no such signature.
+   */
+  private async selfSignedByKeyHolder(
+    payload: UserKeyDocumentPayload,
+    epoch: string | null | undefined,
+  ): Promise<boolean> {
+    const gen = epoch ? payload.userKeys[epoch] : undefined;
+    if (!epoch || !gen?.signingPublicKey || !gen.signatures?.length) return false;
+    const own = normalizePublicKeyPem(gen.signingPublicKey);
+    const message = userKeyGenerationSigningMessage(payload.username_hash, epoch, gen);
+    for (const sig of gen.signatures) {
+      if (!sig?.signerPublicKey || !sig.signature) continue;
+      if (normalizePublicKeyPem(sig.signerPublicKey) !== own) continue;
+      try {
+        if (await verifyEd25519(this.tenant.getCryptoAdapter(), sig.signerPublicKey, sig.signature, message)) {
+          return true;
+        }
+      } catch {
+        // A malformed signature proves nothing.
+      }
+    }
+    return false;
   }
 
   isReconciling(): boolean {

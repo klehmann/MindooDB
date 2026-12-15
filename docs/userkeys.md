@@ -1010,7 +1010,7 @@ Things to know:
 
 ### 9.7 Limits
 
-- **The pending window.** Until the first device seals a new person's document, any device on the grant may adopt it, as before.
+- **The pending window.** Until the first device seals a new person's document, any device on the grant may adopt it, as before — but only a document an administrator published from a join request. A generation signed by its own generation signing key was minted by a device that holds its private key; a device that sees it without wraps has only part of `userdirectory` (typically right after pairing) and waits for its wrap instead of adopting (`UserKeyPartialSyncCertifiedDevice`).
 - **Legacy generations stay as trustworthy as they were.** A generation that counts because of the cutoff is not more trustworthy than before; the cutoff only stops new unsigned ones.
 - **Unwitnessed changes.** A change no trusted witness has stamped yet takes the current time as its trusted time, so it counts as after the cutoff. In tenants without a witness, every unsigned generation stops counting once a cutoff is set. New tenants avoid this because all their generations are signed or roots.
 - **Several self-grant keys.** Two devices without a self-grant key that reconcile at the same time may each create one. The key the administrator grants decides; devices prefer a wrap of the granted key.
