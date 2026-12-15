@@ -429,6 +429,10 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   private metadataSignatureCutoffResolved = false;
   private metadataSignatureCutoffChangeSeq: number | null = null;
   private resolvingMetadataSignatureCutoff = false;
+  // True while runTimeTravelPass builds the directory-state chain. Verifying a
+  // legacy (v1) entry during the pass asks for the storage-format floor, which
+  // reads the head; waiting for the head there would wait for the pass itself.
+  private timeTravelPassRunning = false;
   private logger: Logger;
 
   constructor(tenant: BaseMindooTenant, logger?: Logger) {
@@ -1729,6 +1733,15 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   }
 
   private async runTimeTravelPass(): Promise<DirectoryTimeTravelIndex> {
+    this.timeTravelPassRunning = true;
+    try {
+      return await this.buildTimeTravelIndex();
+    } finally {
+      this.timeTravelPassRunning = false;
+    }
+  }
+
+  private async buildTimeTravelIndex(): Promise<DirectoryTimeTravelIndex> {
     const directoryDB = await this.getDirectoryDB();
 
     // Projection used to (re)build the chain from stored revisions in
@@ -3437,7 +3450,12 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    * the floor by its callers).
    */
   async getRequireMetadataSignatureSince(): Promise<number | undefined> {
-    if (this.resolvingMetadataSignatureCutoff) {
+    // Re-entry (resolving the floor verifies entries) or a call while the
+    // time-travel pass runs: the pass verifies legacy (v1) directory entries,
+    // which asks for this floor, and reading the head here would wait for that
+    // very pass forever. Answer from the cache instead (undefined before the
+    // first resolution: fail-open, see BaseMindooTenant.requiresMetadataSignature).
+    if (this.resolvingMetadataSignatureCutoff || this.timeTravelPassRunning) {
       return this.metadataSignatureCutoffCache;
     }
     if (
