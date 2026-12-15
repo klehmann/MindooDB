@@ -1624,7 +1624,7 @@ export class UserKeyManager {
    */
   private async selfSignedByKeyHolder(
     payload: UserKeyDocumentPayload,
-    epoch: string | undefined,
+    epoch: string | null | undefined,
   ): Promise<boolean> {
     const gen = epoch ? payload.userKeys[epoch] : undefined;
     if (!epoch || !gen?.signingPublicKey || !gen.signatures?.length) return false;
