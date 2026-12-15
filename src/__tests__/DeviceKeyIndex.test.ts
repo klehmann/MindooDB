@@ -62,13 +62,14 @@ describe("DeviceKeyIndex", () => {
     expect(first.pending.sort()).toEqual(["t1", "t2", "t3"]);
     await env.background.settle();
 
-    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1", "t2"], pending: [] });
-    expect(await index.candidates(KEY_B)).toEqual({ indexed: ["t2"], pending: [] });
+    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1", "t2"], pending: [], unavailable: [] });
+    expect(await index.candidates(KEY_B)).toEqual({ indexed: ["t2"], pending: [], unavailable: [] });
     // PEM line breaks do not matter.
     expect((await index.candidates(KEY_C.replace(/\n/g, "\r\n  "))).indexed).toEqual(["t3"]);
     expect(await index.candidates("-----BEGIN PUBLIC KEY-----\nZZZZ\n-----END PUBLIC KEY-----")).toEqual({
       indexed: [],
       pending: [],
+      unavailable: [],
     });
     expect(env.listTenantKeys).toHaveBeenCalledTimes(3);
   });
@@ -85,7 +86,7 @@ describe("DeviceKeyIndex", () => {
     env.listTenantKeys.mockClear();
 
     const restarted = env.make();
-    expect(await restarted.candidates(KEY_B)).toEqual({ indexed: ["t2"], pending: [] });
+    expect(await restarted.candidates(KEY_B)).toEqual({ indexed: ["t2"], pending: [], unavailable: [] });
     expect(env.listTenantKeys).not.toHaveBeenCalled();
   });
 
@@ -98,7 +99,7 @@ describe("DeviceKeyIndex", () => {
     const index = env.make();
     expect((await index.candidates(KEY_A)).pending).toEqual(["t1"]);
     await env.background.settle();
-    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1"], pending: [] });
+    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1"], pending: [], unavailable: [] });
   });
 
   test("a directory write makes the tenant pending until its keys are read again", async () => {
@@ -112,15 +113,15 @@ describe("DeviceKeyIndex", () => {
     index.markChanged("T2");
     // Right after the write, t2 is checked directly: no window where the new
     // device would not be found.
-    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1"], pending: ["t2"] });
+    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1"], pending: ["t2"], unavailable: [] });
     await env.background.settle();
-    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1", "t2"], pending: [] });
+    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1", "t2"], pending: [], unavailable: [] });
 
     // The key is removed again (revocation).
     env.keys.t2 = [KEY_B];
     index.markChanged("t2");
     await env.background.settle();
-    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1"], pending: [] });
+    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1"], pending: [], unavailable: [] });
   });
 
   test("a change during a running refresh reads the tenant once more", async () => {
@@ -137,7 +138,7 @@ describe("DeviceKeyIndex", () => {
     index.markChanged("t1"); // while the first read is still running
     release();
     await env.background.settle();
-    expect(await index.candidates(KEY_B)).toEqual({ indexed: ["t1"], pending: [] });
+    expect(await index.candidates(KEY_B)).toEqual({ indexed: ["t1"], pending: [], unavailable: [] });
     expect(env.listTenantKeys).toHaveBeenCalledTimes(2);
   });
 
@@ -151,10 +152,10 @@ describe("DeviceKeyIndex", () => {
     env.keys.t2 = [KEY_A];
     expect((await index.candidates(KEY_A)).pending).toEqual(["t2"]);
     await env.background.settle();
-    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1", "t2"], pending: [] });
+    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1", "t2"], pending: [], unavailable: [] });
 
     env.tenants.delete("t1");
-    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t2"], pending: [] });
+    expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t2"], pending: [], unavailable: [] });
   });
 
   test("a tenant whose keys cannot be read stays pending and is not retried on every call", async () => {
@@ -168,7 +169,8 @@ describe("DeviceKeyIndex", () => {
       const index = env.make();
       index.startBackfill();
       await env.background.settle();
-      expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1"], pending: ["t2"] });
+      // It failed fast, so discovery still asks it directly.
+      expect(await index.candidates(KEY_A)).toEqual({ indexed: ["t1"], pending: ["t2"], unavailable: [] });
       await env.background.settle();
       await index.candidates(KEY_A);
       await env.background.settle();
@@ -178,7 +180,7 @@ describe("DeviceKeyIndex", () => {
       env.listTenantKeys.mockImplementation(async (tenantId: string) => (tenantId === "t2" ? [KEY_B] : [KEY_A]));
       index.markChanged("t2");
       await env.background.settle();
-      expect(await index.candidates(KEY_B)).toEqual({ indexed: ["t2"], pending: [] });
+      expect(await index.candidates(KEY_B)).toEqual({ indexed: ["t2"], pending: [], unavailable: [] });
       index.stop();
     } finally {
       warn.mockRestore();
@@ -206,7 +208,13 @@ describe("DeviceKeyIndex time budget", () => {
       });
       index.startBackfill();
       await env.background.settle();
-      expect(await index.candidates(KEY_C)).toEqual({ indexed: ["t3"], pending: ["t1"] });
+      // It did not answer: discovery skips it instead of waiting for it again.
+    expect(await index.candidates(KEY_C)).toEqual({ indexed: ["t3"], pending: [], unavailable: ["t1"] });
+    expect(index.unavailableTenants()).toEqual(["t1"]);
+    // A write to its directory: checked directly again until it is read.
+    index.markChanged("t1");
+    expect(index.unavailableTenants()).toEqual([]);
+    expect((await index.candidates(KEY_C)).pending).toEqual(["t1"]);
       index.stop();
     } finally {
       warn.mockRestore();

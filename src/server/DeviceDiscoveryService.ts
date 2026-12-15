@@ -273,7 +273,12 @@ export class DeviceDiscoveryService {
     const all = this.tenantManager.listTenants();
     if (!this.keyIndex) return all;
     try {
-      const { indexed, pending } = await this.keyIndex.candidates(signingPublicKey);
+      const { indexed, pending, unavailable } = await this.keyIndex.candidates(signingPublicKey);
+      if (unavailable.length > 0) {
+        console.warn(
+          `[DeviceDiscovery] skipped ${unavailable.length} tenant(s) whose directory could not be indexed: ${unavailable.join(", ")}`,
+        );
+      }
       const wanted = new Set([...indexed, ...pending]);
       return all.filter((tenantId) => wanted.has(tenantId.toLowerCase()));
     } catch (error) {
