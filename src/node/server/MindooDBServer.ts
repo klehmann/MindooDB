@@ -38,6 +38,7 @@ import { TenantManager } from "./TenantManager";
 import { CapabilityMatcher } from "../../server/CapabilityMatcher";
 import { SystemAdminAuthService } from "../../server/SystemAdminAuth";
 import { DeviceDiscoveryService } from "../../server/DeviceDiscoveryService";
+import { type DeviceKeyIndex, deviceKeyIndexWatchesDb } from "../../server/DeviceKeyIndex";
 import { FileServerConfigRepository } from "./config";
 import {
   isSystemIpAllowListDisabled,
@@ -121,6 +122,7 @@ export class MindooDBServer {
   private capabilityMatcher: CapabilityMatcher;
   private systemAdminAuth: SystemAdminAuthService;
   private deviceDiscovery: DeviceDiscoveryService;
+  private deviceKeyIndex: DeviceKeyIndex;
   /** Peer sessions, replicators, cluster jobs and the audit log. */
   private cluster: ClusterManager;
   /** The platform-neutral route handlers. */
@@ -193,9 +195,14 @@ export class MindooDBServer {
           this.tenantManager.isRegisteredTenantAdminSigningKey(publicsignkey),
       },
     );
+    // Discovery asks only the tenants this index names. It follows every write
+    // to a directory: pushes over HTTP and Iroh (onAcceptedWrite) and pulls
+    // from peers (onEntriesPulled).
+    this.deviceKeyIndex = this.tenantManager.createDeviceKeyIndex();
     this.deviceDiscovery = new DeviceDiscoveryService(
       this.tenantManager,
       cryptoAdapter,
+      { keyIndex: this.deviceKeyIndex },
     );
     this.cluster = new ClusterManager({
       cryptoAdapter,
@@ -214,6 +221,9 @@ export class MindooDBServer {
       getPurgedDocIds: (tenantId, dbId) =>
         this.tenantManager.getPurgedDocIds(tenantId, dbId),
       onDirectoryPulled: (tenantId) => this.tenantManager.executePendingPurges(tenantId),
+      onEntriesPulled: (tenantId, dbId) => {
+        if (deviceKeyIndexWatchesDb(dbId)) this.deviceKeyIndex.markChanged(tenantId);
+      },
       localRole: this.serverConfig.cluster?.role,
       getIrohStreamIO: () => this.irohEndpoint.getStreamIO(),
       openIrohLink: (io, ticket) => new IrohPeerLink(io, ticket),
@@ -243,6 +253,7 @@ export class MindooDBServer {
       capabilityMatcher: this.capabilityMatcher,
       deviceDiscovery: this.deviceDiscovery,
       syncEvents: this.syncEventBus,
+      onAcceptedWrite: (tenantId, dbId) => this.noteAcceptedWrite(tenantId, dbId),
       liveChannel: true,
       configRepository: new FileServerConfigRepository(this.configPath),
       getServerConfig: () => this.serverConfig,
@@ -323,6 +334,11 @@ export class MindooDBServer {
     this.systemAdminAuth.reloadPrincipals(newConfig);
   }
 
+  /** A push stored entries: device discovery's index reads a changed directory again. */
+  private noteAcceptedWrite(tenantId: string, dbId: string): void {
+    if (deviceKeyIndexWatchesDb(dbId)) this.deviceKeyIndex.markChanged(tenantId);
+  }
+
   listen(port: number, host = "0.0.0.0"): void {
     const server = this.app.listen(port, host, () => {
       console.log(`[MindooDBServer] Listening on ${host}:${port}`);
@@ -330,6 +346,7 @@ export class MindooDBServer {
 
     server.setTimeout(DEFAULT_SERVER_SOCKET_TIMEOUT_MS);
     void this.startIrohIfEnabled();
+    this.deviceKeyIndex.startBackfill();
   }
 
   /**
@@ -353,6 +370,7 @@ export class MindooDBServer {
 
     server.setTimeout(DEFAULT_SERVER_SOCKET_TIMEOUT_MS);
     void this.startIrohIfEnabled();
+    this.deviceKeyIndex.startBackfill();
   }
 
   getIrohStatus() {
@@ -400,6 +418,7 @@ export class MindooDBServer {
             registerTenant: (request) => this.tenantManager.registerTenant(request),
           },
           syncEventBus: this.syncEventBus,
+          onAcceptedWrite: (tenantId, dbId) => this.noteAcceptedWrite(tenantId, dbId),
           peerAuth: {
             generateChallenge: (publicsignkey) => this.cluster.auth.generateChallenge(publicsignkey),
             authenticate: (challenge, signature) => this.cluster.auth.authenticate(challenge, signature),

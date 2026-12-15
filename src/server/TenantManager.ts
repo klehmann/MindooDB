@@ -35,6 +35,7 @@ import type {
   ServerTrustedWitnessResolver,
 } from "../appendonlystores/network/ServerNetworkContentAddressedStore";
 import { PurgedDocRegistry } from "./PurgedDocRegistry";
+import { DeviceKeyIndex, type DeviceKeyIndexOptions } from "./DeviceKeyIndex";
 import { GuestTicketService } from "./GuestTicketService";
 import { GuestAdmissionService } from "./GuestAdmissionService";
 import type { GuestAdmissionAccess, GuestAdmissionInfo } from "../core/guestAdmissions";
@@ -193,6 +194,10 @@ export class SimpleMindooDirectory implements Pick<
     };
   }
 
+  async listDiscoverySigningKeys(): Promise<string[]> {
+    return [...this.usersByKey.keys()];
+  }
+
   async getUserBySigningPublicKey(
     publicKey: string,
   ): Promise<DirectoryUserLookup | null> {
@@ -289,6 +294,7 @@ class CompositeMindooDirectory implements Pick<
           | "getWipeGrantDocId"
           | "getRevokedDecryptionKeyIdsForSigningKey"
           | "resolveUsernameHashForSigningKey"
+          | "listDiscoverySigningKeys"
         >
       > &
       Partial<
@@ -411,6 +417,19 @@ class CompositeMindooDirectory implements Pick<
   // BaseMindooTenantDirectory inner enables the key-based auth, read gate, and
   // remote-wipe paths (docs/accesscontrol.md §6.5).
   // -----------------------------------------------------------------------
+
+  /**
+   * Keys {@link getUserBySigningPublicKey} answers for, for the device
+   * discovery index. Trusted servers are left out: they match every tenant
+   * and never use device discovery.
+   */
+  async listDiscoverySigningKeys(): Promise<string[]> {
+    if (typeof this.inner.listDiscoverySigningKeys !== "function") {
+      throw new Error("directory cannot list its signing keys");
+    }
+    const keys = await this.inner.listDiscoverySigningKeys();
+    return this.adminBootstrapIdentity ? [...keys, this.adminBootstrapIdentity.signingPublicKey] : keys;
+  }
 
   async getUserBySigningPublicKey(
     publicKey: string,
@@ -2371,6 +2390,38 @@ export class TenantManager {
 
   getCryptoAdapter(): CryptoAdapter {
     return this.cryptoAdapter;
+  }
+
+  /**
+   * Index of device signing keys per tenant for device discovery, stored next
+   * to the tenant configs. By default a tenant's keys come from its loaded
+   * directory; hosts whose directories live elsewhere pass `listTenantKeys`.
+   */
+  createDeviceKeyIndex(
+    options: Partial<Pick<DeviceKeyIndexOptions, "listTenantKeys" | "runInBackground" | "refreshConcurrency" | "retryMs">> = {},
+  ): DeviceKeyIndex {
+    return new DeviceKeyIndex({
+      dataStore: this.dataStore,
+      listTenants: () => this.listTenants(),
+      listTenantKeys:
+        options.listTenantKeys ??
+        (async (tenantId) => {
+          const { directory } = await this.getTenant(tenantId);
+          if (typeof directory.listDiscoverySigningKeys !== "function") {
+            throw new Error("directory cannot list its signing keys");
+          }
+          return directory.listDiscoverySigningKeys();
+        }),
+      sha256Hex: async (text) => {
+        const digest = await this.cryptoAdapter
+          .getSubtle()
+          .digest("SHA-256", new TextEncoder().encode(text) as BufferSource);
+        return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+      },
+      runInBackground: options.runInBackground,
+      refreshConcurrency: options.refreshConcurrency,
+      retryMs: options.retryMs,
+    });
   }
 
   async reloadTenant(tenantId: string): Promise<LoadedTenant> {

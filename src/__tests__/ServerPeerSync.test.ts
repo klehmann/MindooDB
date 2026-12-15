@@ -622,9 +622,16 @@ describe("two servers replicating a shared tenant", () => {
     try {
       const replicator = alpha.server.getClusterManager().getReplicator(beta.name)!;
       await replicator.refreshIntersection();
+      const alphaIndex = (alpha.server as unknown as { deviceKeyIndex: { markChanged(id: string): void } })
+        .deviceKeyIndex;
+      const indexChanged = jest.spyOn(alphaIndex, "markChanged");
       const run = await replicator.syncNow({ tenantId });
       expect(run.errors).toEqual([]);
       expect(run.pulled).toBeGreaterThan(0);
+      // A pulled directory change reaches device discovery's key index too,
+      // although no client pushed to alpha.
+      expect(indexChanged).toHaveBeenCalledWith(tenantId);
+      indexChanged.mockRestore();
 
       expect(await docEntryIds(alpha, tenantId, "notes", docId)).toEqual([]);
       expect(alpha.server.getTenantManager().getPurgedDocIds(tenantId, "notes").has(docId)).toBe(

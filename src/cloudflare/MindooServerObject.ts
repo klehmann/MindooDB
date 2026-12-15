@@ -14,6 +14,7 @@ import { TenantManager } from "../server/TenantManager";
 import { CapabilityMatcher } from "../server/CapabilityMatcher";
 import { SystemAdminAuthService } from "../server/SystemAdminAuth";
 import { DeviceDiscoveryService, type DeviceTenantMatch } from "../server/DeviceDiscoveryService";
+import { type DeviceKeyIndex, deviceKeyIndexWatchesDb } from "../server/DeviceKeyIndex";
 import { SyncEventBus } from "../server/SyncEventBus";
 import {
   isConfigBackupFilename,
@@ -136,6 +137,7 @@ export class MindooServerObject {
   private readonly settings: HostSettings;
   private readonly dataStore: DurableObjectServerDataStore;
   private readonly tenantManager: TenantManager;
+  private readonly deviceKeyIndex: DeviceKeyIndex;
   private readonly capabilityMatcher: CapabilityMatcher;
   private readonly systemAdminAuth: SystemAdminAuthService;
   private readonly core: MindooDBServerCore;
@@ -186,6 +188,13 @@ export class MindooServerObject {
         },
       },
     });
+    // Which tenants know a device key, so discovery does not ask every tenant
+    // object. Directory objects report writes (/internal/device-keys/changed);
+    // tenants not indexed yet are read on the first discovery that meets them.
+    this.deviceKeyIndex = this.tenantManager.createDeviceKeyIndex({
+      listTenantKeys: (tenantId) => this.listTenantDeviceKeys(tenantId),
+      runInBackground: (task) => ctx.waitUntil(task),
+    });
     this.capabilityMatcher = new CapabilityMatcher(this.serverConfig);
     this.systemAdminAuth = new SystemAdminAuthService(cryptoAdapter, this.serverConfig, {
       isTenantAdminSigningKey: (publicsignkey) =>
@@ -199,6 +208,7 @@ export class MindooServerObject {
       // device key has a grant there.
       deviceDiscovery: new DeviceDiscoveryService(this.tenantManager, cryptoAdapter, {
         lookupTenant: (tenantId, signingPublicKey) => this.lookupDevice(tenantId, signingPublicKey),
+        keyIndex: this.deviceKeyIndex,
       }),
       syncEvents: new SyncEventBus(),
       configRepository: new StoredServerConfigRepository(this.dataStore),
@@ -262,6 +272,9 @@ export class MindooServerObject {
           return ((await response.json()) as { databases: string[] }).databases;
         },
         getLocalStore: async (tenantId, dbId, storeKind) => this.localStore(tenantId, dbId, storeKind),
+        onEntriesPulled: (tenantId, dbId) => {
+          if (deviceKeyIndexWatchesDb(dbId)) this.deviceKeyIndex.markChanged(tenantId);
+        },
         onDirectoryPulled: async (tenantId) => {
           await databaseObject(env, tenantId, "directory").fetch(
             `${INTERNAL_ORIGIN}/internal/directory/announce`,
@@ -345,6 +358,11 @@ export class MindooServerObject {
       if (internal) return this.tenantState(decodeURIComponent(internal[1]));
       if (url.pathname === "/internal/cluster/tick") return this.tick();
       if (url.pathname === "/internal/cluster/change") return this.localChange(request);
+      if (url.pathname === "/internal/device-keys/changed") {
+        const { tenantId } = (await request.json()) as { tenantId: string };
+        if (typeof tenantId === "string" && tenantId) this.deviceKeyIndex.markChanged(tenantId);
+        return jsonResponse(200, { ok: true });
+      }
     }
 
     const route = matchRoute(request.method, url.pathname);
@@ -385,6 +403,15 @@ export class MindooServerObject {
   }
 
   /** Device discovery: the tenant's directory object looks the key up. */
+  private async listTenantDeviceKeys(tenantId: string): Promise<string[]> {
+    const response = await databaseObject(this.env, tenantId, "directory").fetch(
+      `${INTERNAL_ORIGIN}/internal/device-keys`,
+      { method: "POST", headers: internalHeaders(tenantId, "directory") },
+    );
+    if (!response.ok) throw new Error(`Listing device keys of ${tenantId} failed with HTTP ${response.status}`);
+    return ((await response.json()) as { keys: string[] }).keys;
+  }
+
   private async lookupDevice(tenantId: string, signingPublicKey: string): Promise<DeviceTenantMatch | null> {
     const response = await databaseObject(this.env, tenantId, "directory").fetch(
       `${INTERNAL_ORIGIN}/internal/device-lookup`,

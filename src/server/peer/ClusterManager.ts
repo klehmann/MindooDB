@@ -83,6 +83,8 @@ export interface ClusterManagerDeps {
   getPurgedDocIds?(tenantId: string, dbId: string): ReadonlySet<string>;
   /** See {@link PeerReplicatorHost.onDirectoryPulled}. */
   onDirectoryPulled?(tenantId: string): Promise<void>;
+  /** See {@link PeerReplicatorHost.onEntriesPulled}. */
+  onEntriesPulled?(tenantId: string, dbId: string, storeKind: StoreKind): void;
   logger?: Logger;
 }
 
@@ -170,6 +172,7 @@ export class ClusterManager {
         transferLimits: this.deps.transferLimits,
         getPurgedDocIds: this.deps.getPurgedDocIds?.bind(this.deps),
         onDirectoryPulled: this.deps.onDirectoryPulled?.bind(this.deps),
+        onEntriesPulled: this.deps.onEntriesPulled?.bind(this.deps),
         logger: this.logger,
       });
       this.replicators.set(name, replicator);
