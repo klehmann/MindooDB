@@ -45,7 +45,9 @@ import {
   newInvitationNonce,
   newInvitationRowId,
   openAdminSeal,
+  openInviteePrefill,
   sealForAdmins,
+  sealInviteePrefill,
   verificationCodeFromHash,
   verifyJoinRequestEnvelope,
   verifyJoinRequestHmac,
@@ -238,6 +240,27 @@ async function rowsFromInput(
   return rows;
 }
 
+/**
+ * Encrypted name and e-mail of each personal row, keyed by nonce hash, for the
+ * invitee's join form (`InvitationDoc.prefills`). Rows without any of these
+ * fields get no entry.
+ */
+async function prefillsForRows(cryptoAdapter: CryptoAdapter, rows: InvitationRow[]): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const row of rows) {
+    if (!row.nonce || !row.nonceHash) continue;
+    const prefill = {
+      ...(row.firstName ? { firstName: row.firstName } : {}),
+      ...(row.lastName ? { lastName: row.lastName } : {}),
+      ...(row.username ? { username: row.username } : {}),
+      ...(row.email ? { email: row.email } : {}),
+    };
+    if (!Object.keys(prefill).length) continue;
+    out[row.nonceHash] = await sealInviteePrefill(cryptoAdapter, row.nonce, prefill);
+  }
+  return out;
+}
+
 async function fetchServerSigningKey(serverUrl: string): Promise<string> {
   const response = await fetch(`${serverUrl.replace(/\/$/, "")}/.well-known/mindoodb-server-info`);
   if (!response.ok) throw new Error(`Server info not available (HTTP ${response.status})`);
@@ -280,6 +303,7 @@ export async function createInvitation(
     expiresAt: options.expiresAt ?? now + DEFAULT_INVITATION_TTL_MS,
     ...(typeof options.maxUses === "number" && options.maxUses > 0 ? { maxUses: Math.floor(options.maxUses) } : {}),
     nonceHashes: rows.map((row) => row.nonceHash).filter((hash): hash is string => !!hash),
+    ...(options.kind === "personal" ? { prefills: await prefillsForRows(cryptoAdapter, rows) } : {}),
     ended: false,
     serverSigningPublicKey: options.serverSigningPublicKey ?? (await fetchServerSigningKey(options.serverUrl)),
     serverUrl: options.serverUrl.replace(/\/$/, ""),
@@ -391,6 +415,7 @@ async function changeInvitation(
   );
   state.doc.sealed = JSON.stringify(blob);
   state.doc.nonceHashes = state.content.rows.map((row) => row.nonceHash).filter((hash): hash is string => !!hash);
+  if (state.doc.kind === "personal") state.doc.prefills = await prefillsForRows(cryptoAdapter, state.content.rows);
   const mindooDoc = await entry.db.getDocument(docId);
   await entry.db.changeDoc(
     mindooDoc,
@@ -398,6 +423,7 @@ async function changeInvitation(
       const data = d.getData() as Record<string, unknown>;
       data.sealed = state.doc.sealed;
       data.nonceHashes = [...state.doc.nonceHashes];
+      if (state.doc.prefills) data.prefills = { ...state.doc.prefills };
       data.ended = state.doc.ended === true;
       data.expiresAt = state.doc.expiresAt;
       if (typeof state.doc.maxUses === "number") data.maxUses = state.doc.maxUses;
@@ -458,7 +484,9 @@ export function endInvitation(
 /**
  * Add wraps for admins that were added after an invitation was sealed. Run on
  * an admin device that can open the seals (Haven does it when the admin opens
- * the invitation list). Returns the ids of re-sealed invitations.
+ * the invitation list). Also adds the invitee prefills to personal
+ * invitations written before they existed. Returns the ids of re-sealed
+ * invitations.
  */
 export async function resealInvitationsForAdmins(
   tenant: MindooTenant,
@@ -481,7 +509,8 @@ export async function resealInvitationsForAdmins(
     } catch {
       continue;
     }
-    if (fingerprints.every(({ fp }) => blob.wraps?.[fp])) continue;
+    const missingPrefills = doc.kind === "personal" && doc.nonceHashes.length > 0 && !doc.prefills;
+    if (fingerprints.every(({ fp }) => blob.wraps?.[fp]) && !missingPrefills) continue;
     const opened = await openInvitationSeal(tenant, doc, admin);
     if (!opened) continue;
     await changeInvitation(tenant, admin, doc.invitationId, () => undefined);
@@ -538,16 +567,25 @@ export async function fetchInvitationForLink(
   cryptoAdapter: CryptoAdapter,
   link: InvitationLink,
 ): Promise<InvitationPublicInfo> {
-  const url = `${link.serverUrl}/${encodeURIComponent(link.tenantId)}/invitations/${encodeURIComponent(link.invitationId)}`;
+  const subtle = cryptoAdapter.getSubtle();
+  const nonceHash = link.nonce ? await hashInvitationNonce(subtle, link.nonce) : undefined;
+  const url =
+    `${link.serverUrl}/${encodeURIComponent(link.tenantId)}/invitations/${encodeURIComponent(link.invitationId)}` +
+    (nonceHash ? `?nonceHash=${encodeURIComponent(nonceHash)}` : "");
   const response = await fetch(url);
   const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
     throw new InvitationRequestError(String(body.error ?? `HTTP ${response.status}`), response.status, body.code as string | undefined);
   }
   const info = body as unknown as InvitationPublicInfo;
-  const fingerprint = await invitationKeyFingerprint(cryptoAdapter.getSubtle(), info.publicKey);
+  const fingerprint = await invitationKeyFingerprint(subtle, info.publicKey);
   if (fingerprint !== link.keyFingerprint || info.keyFingerprint !== link.keyFingerprint) {
     throw new InvitationRequestError("The invitation key does not match the link", 409, "key_mismatch");
+  }
+  delete info.invitee;
+  if (link.nonce && typeof info.prefill === "string") {
+    const invitee = await openInviteePrefill(subtle, link.nonce, info.prefill);
+    if (invitee) info.invitee = invitee;
   }
   return info;
 }

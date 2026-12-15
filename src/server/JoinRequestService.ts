@@ -121,10 +121,25 @@ export class JoinRequestService {
   // Public invitation info
   // ---------------------------------------------------------------------------
 
-  async getInvitation(tenantId: string, invitationId: string): Promise<InvitationPublicInfo> {
+  /**
+   * `nonceHash` (optional) asks for the sealed invitee prefill of that list row.
+   * The server cannot read it: it is encrypted with the link nonce.
+   */
+  async getInvitation(tenantId: string, invitationId: string, nonceHash?: string): Promise<InvitationPublicInfo> {
     const tenant = await this.requireTenant(tenantId);
     const invitation = await this.readInvitation(tenant, invitationId);
     if (!invitation) throw new JoinRequestError(404, "Invitation not found", "invitation_not_found");
+    const prefills = invitation.prefills;
+    const prefill =
+      nonceHash &&
+      invitation.kind === "personal" &&
+      invitation.nonceHashes.includes(nonceHash) &&
+      prefills &&
+      typeof prefills === "object" &&
+      Object.prototype.hasOwnProperty.call(prefills, nonceHash) &&
+      typeof prefills[nonceHash] === "string"
+        ? prefills[nonceHash]
+        : undefined;
     return {
       tenantId: tenantId.toLowerCase(),
       invitationId: invitation.invitationId,
@@ -134,6 +149,7 @@ export class JoinRequestService {
       expiresAt: invitation.expiresAt,
       ended: invitation.ended === true,
       ...(typeof invitation.maxUses === "number" ? { maxUses: invitation.maxUses } : {}),
+      ...(prefill ? { prefill } : {}),
     };
   }
 

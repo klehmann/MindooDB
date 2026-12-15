@@ -28,6 +28,7 @@ invite_<id>  (directory, $publicinfos)
   publicKey, keyFingerprint            ← requests are encrypted to this key
   createdAt, expiresAt, maxUses?, ended
   nonceHashes[]                        ← one per personal link
+  prefills?: { <nonceHash>: <AES-GCM ciphertext> }  ← name/e-mail per personal link
   serverSigningPublicKey, serverUrl    ← the server that stores the requests
   sealed: { ciphertext, wraps: { <admin key fingerprint>: <RSA-wrapped AES key> } }
            └─ { privateKey, rows[], label }
@@ -36,6 +37,8 @@ invite_<id>  (directory, $publicinfos)
 `personal` invitations carry one row per person, each with a random 128-bit nonce. Only the hash of the nonce is public; the nonce itself is in the person's link and in the sealed list. `open` invitations have one shared link without a nonce, optionally capped by `maxUses` (distinct devices).
 
 **Admin seal.** The sealed part is AES-256-GCM encrypted once and the AES key is wrapped to the RSA encryption key of every admin: the root admin key and every active delegated admin (docs/accesscontrol.md §6.13). An admin who is added later has no wrap yet; the next admin device that opens the invitations adds it (`resealInvitationsForAdmins`). The `directory` database can hold this because only the field is sealed: the document itself stays `$publicinfos`-encrypted, so the server can still read the public fields it needs to check requests. A sealed *document* (docs/userkeys.md) would have hidden those fields from the server as well, and admins are keys rather than persons with a User-Key, so document sealing would not address them anyway.
+
+**Invitee prefill.** So the invited person does not have to type again what the admin entered, each personal row's first name, last name, username and e-mail are also stored in `prefills`, keyed by the row's nonce hash and encrypted with AES-256-GCM under a key derived from the row's nonce (HKDF-SHA-256, info `mindoodb-invite-prefill/v1`). The server can store and hand out the ciphertext but not read it: it only knows the nonce hash, a different derivation. The joining device asks for its row with `GET /:tenantId/invitations/:id?nonceHash=<hash>` and `fetchInvitationForLink` opens the answer's `prefill` into `invitee`. Nothing personal goes into the link itself. Admin devices add `prefills` to older personal invitations when they open the list (`resealInvitationsForAdmins`); older servers ignore the query and send no `prefill`.
 
 ### The link
 
@@ -70,7 +73,7 @@ The server then writes the outer envelope as `jr_<random>` into `joinrequests`, 
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `GET /:tenantId/invitations/:invitationId` | none | public part (key, kind, expiry, ended) |
+| `GET /:tenantId/invitations/:invitationId[?nonceHash=]` | none | public part (key, kind, expiry, ended); with `nonceHash`, that row's sealed `prefill` |
 | `POST /:tenantId/join-requests` | device signature in the body | store a request; returns `{ id, expiresAt }` |
 | `GET /:tenantId/join-requests/:id` | none (the id is 128 random bits) | `pending`, `accepted`, `rejected`, `withdrawn`, `expired`, `replaced` or `unknown` |
 | `POST /:tenantId/join-requests/:id/withdraw` | signature of the device that sent it | take the request back; the server purges it |
@@ -153,6 +156,7 @@ import {
 
 const link = parseInvitationLinkFragment(location.hash)!;
 const invitation = await fetchInvitationForLink(cryptoAdapter, link); // throws on key mismatch
+// invitation.invitee: { firstName, lastName, username, email } of a personal link, when the admin entered them
 const { id, expiresAt, verificationCode } = await submitJoinRequest(cryptoAdapter, {
   link,
   invitation,

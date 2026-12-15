@@ -398,7 +398,11 @@ export class MindooDBServerCore {
   async getInvitation(req: ServerRequest): Promise<ServerResponse> {
     try {
       const tenantId = (req.tenantId ?? req.params.tenantId ?? "").toLowerCase();
-      return jsonResponse(200, await this.joinRequests.getInvitation(tenantId, String(req.params.invitationId ?? "")));
+      const nonceHash = typeof req.query?.nonceHash === "string" ? req.query.nonceHash : undefined;
+      return jsonResponse(
+        200,
+        await this.joinRequests.getInvitation(tenantId, String(req.params.invitationId ?? ""), nonceHash),
+      );
     } catch (error) {
       return joinRequestErrorResponse(error);
     }
