@@ -7,6 +7,7 @@
 //   docker compose exec -T mindoodb node - kltest_1904 < discover-hang-diag.cjs
 //
 "use strict";
+Error.stackTraceLimit = 60;
 const fs = require("fs");
 const path = require("path");
 
@@ -42,6 +43,7 @@ const out = (...a) => origLog(...a);
 let nextId = 1;
 const open = new Map(); // id -> { name, started, depthPath }
 const stats = new Map(); // name -> { calls, done, maxMs }
+const stacks = []; // call stacks of directory-state lookups made inside a running state pass
 const events = []; // last MAX_EVENTS lines
 const MAX_EVENTS = 150;
 
@@ -64,6 +66,13 @@ function trace(proto, cls, name) {
     stats.set(label, s);
     const started = Date.now();
     const openNow = [...open.values()].map((o) => o.label).slice(-6).join(" > ");
+    if (
+      /getDirectoryState(Head|At)$/.test(label) &&
+      [...open.values()].some((o) => o.label === "Directory.runTimeTravelPass") &&
+      stacks.length < 3
+    ) {
+      stacks.push(`#${id} ${label}\n${String(new Error().stack).split("\n").slice(2, 40).join("\n")}`);
+    }
     open.set(id, { label, started, openNow });
     record(`${String(started % 100000).padStart(5)} → #${id} ${label}${openNow ? `   [open: ${openNow}]` : ""}`);
     const finish = (ok) => {
@@ -125,6 +134,9 @@ function report(title) {
   out("still running:");
   if (open.size === 0) out("  (none)");
   for (const [id, o] of open) out(`  #${id} ${o.label} for ${Date.now() - o.started} ms   [open when it started: ${o.openNow || "-"}]`);
+  out("stacks of state lookups made while a state pass was running:");
+  if (stacks.length === 0) out("  (none)");
+  for (const s of stacks) out(s);
   out("calls (name: calls/finished, max ms):");
   for (const [name, s] of [...stats.entries()].sort()) out(`  ${name}: ${s.calls}/${s.done}, ${s.maxMs}`);
 }
@@ -155,6 +167,10 @@ function report(title) {
       break;
     }
     out(`\nSTEP ${name}: ${r.ok ? "ok" : `threw ${r.e && r.e.message}`} in ${ms} ms`);
+  }
+  if (stacks.length > 0) {
+    out("\n=== stacks of state lookups made while a state pass was running ===");
+    for (const st of stacks) out(st);
   }
   out(`\n=== trace (last ${MAX_EVENTS} events) ===`);
   for (const line of events) out(line);
