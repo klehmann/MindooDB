@@ -15,7 +15,10 @@
  * an older index format, a change not yet processed), it is "pending" and
  * discovery checks it the old way. Pending tenants are the only part of the
  * work that still grows with the number of tenants, and only until the
- * background refresh caught up.
+ * background refresh caught up. A tenant whose directory did not answer
+ * within the refresh time budget is "unavailable": discovery skips it, since
+ * asking it directly would only run into its time budget again, until the
+ * next write to its directory or a successful retry.
  *
  * Persisted per tenant as `<tenantId>/device-key-index.json` next to the
  * tenant config, so it goes away with the tenant.
@@ -66,6 +69,8 @@ export interface DeviceKeyCandidates {
   indexed: string[];
   /** Tenants not (yet) indexed or changed since: check these the old way. */
   pending: string[];
+  /** Tenants whose keys could not be read: skipped, they would not answer either. */
+  unavailable: string[];
 }
 
 /** Hash the index is keyed by, for a signing key PEM. */
@@ -86,6 +91,8 @@ export class DeviceKeyIndex {
   private readonly refreshing = new Map<string, Promise<void>>();
   /** When a tenant's last refresh failed: not retried before `retryMs`, unless it changes. */
   private readonly failedAt = new Map<string, number>();
+  /** Tenants whose last refresh failed and that have not changed since. */
+  private readonly unavailable = new Set<string>();
   private readonly queue: string[] = [];
   private activeWorkers = 0;
   private loaded = false;
@@ -114,11 +121,13 @@ export class DeviceKeyIndex {
   async candidates(signingPublicKey: string): Promise<DeviceKeyCandidates> {
     this.reconcile();
     const hash = await deviceKeyIndexHash(this.options.sha256Hex, signingPublicKey);
-    const pending = [...this.pending];
-    const pendingSet = new Set(pending);
+    const allPending = [...this.pending];
+    const pendingSet = new Set(allPending);
     const indexed = [...(this.tenantsByKey.get(hash) ?? [])].filter((id) => !pendingSet.has(id));
-    this.schedule(pending);
-    return { indexed, pending };
+    this.schedule(allPending);
+    const unavailable = allPending.filter((id) => this.unavailable.has(id));
+    const pending = allPending.filter((id) => !this.unavailable.has(id));
+    return { indexed, pending, unavailable };
   }
 
   /** A write reached the tenant's directory or user directory: read its keys again. */
@@ -127,6 +136,7 @@ export class DeviceKeyIndex {
     this.ensureLoaded();
     this.pending.add(id);
     this.failedAt.delete(id);
+    this.unavailable.delete(id);
     if (this.refreshing.has(id)) this.changedDuringRefresh.add(id);
     this.schedule([id]);
   }
@@ -157,6 +167,12 @@ export class DeviceKeyIndex {
       ranOnce = true;
       if (!this.pending.has(id)) return;
     }
+  }
+
+  /** Tenants whose keys could not be read and that discovery skips (tests, diagnostics). */
+  unavailableTenants(): string[] {
+    this.reconcile();
+    return [...this.unavailable].filter((id) => this.pending.has(id)).sort();
   }
 
   /** Tenants still pending (tests, diagnostics). */
@@ -208,6 +224,9 @@ export class DeviceKeyIndex {
     }
     for (const id of [...this.pending]) {
       if (!current.has(id)) this.pending.delete(id);
+    }
+    for (const id of [...this.unavailable]) {
+      if (!current.has(id)) this.unavailable.delete(id);
     }
   }
 
@@ -291,6 +310,7 @@ export class DeviceKeyIndex {
       this.options.dataStore.writeText(`${tenantId}/${INDEX_FILE}`, JSON.stringify(stored));
       this.setTenantKeys(tenantId, stored.keys);
       this.failedAt.delete(tenantId);
+      this.unavailable.delete(tenantId);
       if (!this.changedDuringRefresh.has(tenantId)) this.pending.delete(tenantId);
       const elapsed = Date.now() - started;
       if (elapsed >= 2_000) {
@@ -298,10 +318,15 @@ export class DeviceKeyIndex {
       }
     } catch (error) {
       console.warn(
-        `[DeviceKeyIndex] tenant ${tenantId}: indexing failed, discovery keeps checking it directly:`,
+        error instanceof RefreshTimeout
+          ? `[DeviceKeyIndex] tenant ${tenantId}: no answer, discovery skips it until its directory changes or a retry succeeds:`
+          : `[DeviceKeyIndex] tenant ${tenantId}: indexing failed, discovery keeps checking it directly:`,
         error instanceof Error ? error.message : error,
       );
       this.failedAt.set(tenantId, Date.now());
+      // Only a tenant that did not answer at all is skipped by discovery: one
+      // that failed fast costs discovery nothing and may still answer there.
+      if (error instanceof RefreshTimeout) this.unavailable.add(tenantId);
       this.scheduleRetry();
     } finally {
       this.refreshing.delete(tenantId);
@@ -323,10 +348,12 @@ export class DeviceKeyIndex {
   }
 }
 
+class RefreshTimeout extends Error {}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms);
+    timer = setTimeout(() => reject(new RefreshTimeout(`no answer within ${ms} ms`)), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
