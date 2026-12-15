@@ -4420,6 +4420,16 @@ export interface MindooTenantDirectory {
   getUserBySigningPublicKey(publicKey: string): Promise<DirectoryUserLookup | null>;
 
   /**
+   * Every signing key (PEM) that {@link getUserBySigningPublicKey} may answer
+   * for: keys on grant documents and devices certified by a person. A superset
+   * is fine (revoked keys may be included); the server builds its device
+   * discovery index from it and still verifies each hit with
+   * {@link getUserBySigningPublicKey}. Optional: directories without it are
+   * always scanned.
+   */
+  listDiscoverySigningKeys?(): Promise<string[]>;
+
+  /**
    * Resolve the signing keys relevant to authenticating a device for `username`
    * (docs/accesscontrol.md §6.5): currently-granted (`active`) keys and keys an
    * admin has targeted for remote wipe (`wipeRequested`). The two are

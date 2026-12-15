@@ -170,6 +170,12 @@ export interface MindooDBServerCoreOptions {
    * other databases elsewhere passes the change on to them instead.
    */
   onDirectoryWrite?: (tenantId: string) => Promise<void>;
+  /**
+   * Called synchronously for every write that stored at least one entry, on
+   * the write path before the response (device discovery's key index). Must
+   * be cheap and must not throw.
+   */
+  onAcceptedWrite?: (tenantId: string, dbId: string, storeKind: StoreKind) => void;
   /** Join-request inbox (docs/invitations.md); built from the tenant manager when omitted. */
   joinRequests?: JoinRequestService;
 }
@@ -1723,6 +1729,11 @@ export class MindooDBServerCore {
   ): void {
     // Announce the accepted write to SSE subscribers (sync-v5, phase 5).
     if (receiptCount > 0) {
+      try {
+        this.options.onAcceptedWrite?.(tenantId, dbId, storeKind);
+      } catch (error) {
+        console.warn(`[MindooDBServer] onAcceptedWrite failed for ${tenantId}/${dbId}:`, error);
+      }
       this.publishSyncChangeEvent(tenantId, dbId, storeKind, serverStore, token);
     }
     if (dbId === "directory") {

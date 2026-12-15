@@ -36,6 +36,7 @@ import { TenantManager } from "../server/TenantManager";
 import { CapabilityMatcher } from "../server/CapabilityMatcher";
 import { SystemAdminAuthService } from "../server/SystemAdminAuth";
 import { DeviceDiscoveryService, lookupDeviceInTenant } from "../server/DeviceDiscoveryService";
+import { deviceKeyIndexWatchesDb } from "../server/DeviceKeyIndex";
 import { SyncEventBus, type SyncChangeEvent } from "../server/SyncEventBus";
 import { buildAuthRateLimitKey, buildSyncRateLimitKey, buildTimestampRateLimitKey } from "../server/rateLimits";
 import { isEventStreamResponse, type ServerRequest, type SyncEventPublisher, type SyncEventStreamSpec } from "../server/http/types";
@@ -364,6 +365,9 @@ export class MindooDatabaseObject {
       getServerConfig: () => config,
       reloadConfig: () => undefined,
       syncEvents,
+      onAcceptedWrite: (_tenantId, dbId) => {
+        if (deviceKeyIndexWatchesDb(dbId)) this.ctx.waitUntil(this.reportDeviceKeysChanged());
+      },
       tsaProviders: this.settings.tsaProviders,
       jsonBodyLimit: this.settings.jsonBodyLimit,
       allowInsecureSyncUrls: this.settings.allowInsecureSyncUrls,
@@ -393,6 +397,19 @@ export class MindooDatabaseObject {
       });
     } catch (error) {
       console.warn("[MindooDatabaseObject] Could not report change to the cluster:", error);
+    }
+  }
+
+  /** Device discovery's key index (server object) reads this tenant's keys again. */
+  private async reportDeviceKeysChanged(): Promise<void> {
+    try {
+      await serverObject(this.env).fetch(`${INTERNAL_ORIGIN}/internal/device-keys/changed`, {
+        method: "POST",
+        headers: internalHeaders(),
+        body: JSON.stringify({ tenantId: this.tenantId }),
+      });
+    } catch (error) {
+      console.warn("[MindooDatabaseObject] Could not report a directory change to the device key index:", error);
     }
   }
 
@@ -536,6 +553,17 @@ export class MindooDatabaseObject {
         return jsonResponse(200, {
           match: await lookupDeviceInTenant(this.tenantManager!, this.tenantId!, signingPublicKey),
         });
+      }
+      case "/internal/device-keys": {
+        // Device discovery's key index (server object): which keys answer here?
+        if (!this.isDirectory) break;
+        const state = await this.loadTenantState();
+        if (!state.exists) return jsonResponse(200, { keys: [] });
+        const { directory } = await this.tenantManager!.getTenant(this.tenantId!);
+        if (typeof directory.listDiscoverySigningKeys !== "function") {
+          return jsonResponse(501, { error: "directory cannot list its signing keys" });
+        }
+        return jsonResponse(200, { keys: await directory.listDiscoverySigningKeys() });
       }
       case "/internal/databases/register": {
         if (!this.isDirectory) break;

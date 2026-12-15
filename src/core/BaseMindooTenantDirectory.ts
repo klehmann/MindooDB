@@ -6408,6 +6408,18 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     };
   }
 
+  /** See {@link MindooTenantDirectory.listDiscoverySigningKeys}. */
+  async listDiscoverySigningKeys(): Promise<string[]> {
+    const directoryDB = await this.getDirectoryDB();
+    await directoryDB.syncStoreChanges();
+    await this.updateUnifiedCache();
+    const keys = new Set<string>(this.userLookupCache.keys());
+    for (const key of (await this.loadDeviceCertificateIndex()).keys()) keys.add(key);
+    // Delegated admin keys authenticate without a grant (accesscontrol.md §6.13).
+    for (const admin of await this.listAdminKeys()) keys.add(admin.signingPublicKey);
+    return [...keys];
+  }
+
   async getUserBySigningPublicKey(publicKey: string): Promise<DirectoryUserLookup | null> {
     const directoryDB = await this.getDirectoryDB();
     await directoryDB.syncStoreChanges();

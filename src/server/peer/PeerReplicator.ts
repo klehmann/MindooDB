@@ -150,6 +150,11 @@ export interface PeerReplicatorHost {
    * replication, which no client push would otherwise trigger here.
    */
   onDirectoryPulled?(tenantId: string): Promise<void>;
+  /**
+   * Called after a pull stored new entries in a local store, like a client
+   * push publishes a change event (which a pull does not). Must not throw.
+   */
+  onEntriesPulled?(tenantId: string, dbId: string, storeKind: StoreKind): void;
   logger?: Logger;
 }
 
@@ -844,6 +849,14 @@ export class PeerReplicator {
       rejected += result.rejected;
       held ||= result.held;
       deniedReason ??= result.deniedReason;
+
+      if (pulled > 0) {
+        try {
+          this.host.onEntriesPulled?.(tenantId, dbId, storeKind);
+        } catch {
+          // Only a notification.
+        }
+      }
 
       // The directory is mirrored first, so purges it carries are executed
       // (and the registry armed) before any database they apply to.

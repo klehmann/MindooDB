@@ -1,6 +1,6 @@
 /**
  * Server-wide device discovery: prove possession of a device signing key,
- * then scan all tenants for an active grant and deliver RSA-wrapped
+ * then look up the tenants with an active grant and deliver RSA-wrapped
  * `$publicinfos` plus admin public keys and the per-device join bootstrap —
  * no join-response URI required.
  */
@@ -10,6 +10,7 @@ import type { CryptoAdapter } from "../core/crypto/CryptoAdapter";
 import { RSAEncryption } from "../core/crypto/RSAEncryption";
 import type { DeviceTenantDelivery } from "../core/types";
 import type { TenantManager } from "./TenantManager";
+import type { DeviceKeyIndex } from "./DeviceKeyIndex";
 
 const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const MAX_CHALLENGES = 10_000;
@@ -44,6 +45,11 @@ export interface DeviceDiscoveryOptions {
    * object per tenant directory) ask there instead.
    */
   lookupTenant?: (tenantId: string, signingPublicKey: string) => Promise<DeviceTenantMatch | null>;
+  /**
+   * Index of signing keys per tenant. With it, only the tenants the index
+   * names (plus tenants not indexed yet) are asked, instead of every tenant.
+   */
+  keyIndex?: DeviceKeyIndex;
 }
 
 /** {@link DeviceTenantMatch} for `signingPublicKey` from a loaded tenant's directory. */
@@ -109,6 +115,7 @@ export class DeviceDiscoveryService {
   private readonly tenantLookupTimeoutMs: number;
   private readonly tenantLookupConcurrency: number;
   private readonly lookupTenant: (tenantId: string, signingPublicKey: string) => Promise<DeviceTenantMatch | null>;
+  private readonly keyIndex: DeviceKeyIndex | undefined;
 
   constructor(
     private readonly tenantManager: TenantManager,
@@ -122,6 +129,7 @@ export class DeviceDiscoveryService {
     );
     this.lookupTenant =
       options.lookupTenant ?? ((tenantId, key) => lookupDeviceInTenant(this.tenantManager, tenantId, key));
+    this.keyIndex = options.keyIndex;
   }
 
   /**
@@ -147,8 +155,9 @@ export class DeviceDiscoveryService {
   }
 
   /**
-   * Verify the Ed25519 signature over the challenge, then scan every local
-   * tenant for an active grant containing this signing key. Matching tenants
+   * Verify the Ed25519 signature over the challenge, then ask the tenants that
+   * may hold this signing key (see {@link DeviceKeyIndex}; without an index,
+   * every local tenant) for an active grant containing it. Matching tenants
    * receive a delivery with RSA-wrapped `$publicinfos` (parallelized).
    */
   async discover(challenge: string, signature: Uint8Array): Promise<DeviceDiscoverResult> {
@@ -175,7 +184,7 @@ export class DeviceDiscoveryService {
     }
 
     const signingPublicKey = authChallenge.signingPublicKey;
-    const tenantIds = this.tenantManager.listTenants();
+    const tenantIds = await this.tenantsToAsk(signingPublicKey);
 
     const matches: DeviceTenantMatch[] = [];
     const lookupTenant = (tenantId: string) => this.lookupTenant(tenantId, signingPublicKey);
@@ -253,6 +262,24 @@ export class DeviceDiscoveryService {
     );
 
     return { tenants: deliveries.filter((d): d is DeviceTenantDelivery => d !== null) };
+  }
+
+  /**
+   * Tenants that may hold a grant for the key, in the server's tenant order:
+   * with an index the ones it names plus those it has not caught up with,
+   * otherwise every tenant.
+   */
+  private async tenantsToAsk(signingPublicKey: string): Promise<string[]> {
+    const all = this.tenantManager.listTenants();
+    if (!this.keyIndex) return all;
+    try {
+      const { indexed, pending } = await this.keyIndex.candidates(signingPublicKey);
+      const wanted = new Set([...indexed, ...pending]);
+      return all.filter((tenantId) => wanted.has(tenantId.toLowerCase()));
+    } catch (error) {
+      console.warn("[DeviceDiscovery] key index unavailable, asking every tenant:", error);
+      return all;
+    }
   }
 
   private async verifySignature(

@@ -55,6 +55,13 @@ export {
   DeviceDiscoveryService,
   type DeviceDiscoverResult,
 } from "./DeviceDiscoveryService";
+export {
+  DeviceKeyIndex,
+  DEVICE_KEY_INDEX_VERSION,
+  deviceKeyIndexWatchesDb,
+  type DeviceKeyIndexOptions,
+  type DeviceKeyCandidates,
+} from "./DeviceKeyIndex";
 export * from "./serverConfig";
 export * from "./rateLimits";
 export * from "./validation";

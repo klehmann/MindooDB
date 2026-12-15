@@ -125,6 +125,8 @@ export interface IrohServerRpcHost {
   getAuthService(tenantId: string): Promise<IrohServerAuthService>;
   getServerStore(tenantId: string, dbId: string, storeKind: StoreKind): Promise<IrohServerStore>;
   syncEventBus?: SyncEventBus;
+  /** See MindooDBServerCoreOptions.onAcceptedWrite. */
+  onAcceptedWrite?: (tenantId: string, dbId: string, storeKind: StoreKind) => void;
   peerAuth?: IrohPeerAuthHost;
   peerCluster?: IrohPeerClusterHost;
   systemAdmin?: IrohSystemAdminHost;
@@ -560,6 +562,13 @@ async function dispatchStoreMethod(
       const ack = (await store.handlePutEntries(token, (args[1] as unknown[]) ?? [])) as {
         receipts?: unknown[];
       };
+      if ((ack.receipts?.length ?? 0) > 0) {
+        try {
+          host.onAcceptedWrite?.(scope.tenantId, scope.dbId, scope.storeKind);
+        } catch {
+          // Only a notification.
+        }
+      }
       if ((ack.receipts?.length ?? 0) > 0 && host.syncEventBus) {
         const head = (await store.handleGetStoreHead(token).catch(() => null)) as {
           epoch?: string;
