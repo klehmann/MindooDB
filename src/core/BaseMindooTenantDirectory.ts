@@ -707,12 +707,37 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
         .filter((u) => u.length > 0 && u.toLowerCase() !== usernameLower);
 
       const pushto: KeyDistributionPushRecipient[] = [];
+      let mergedIn = false;
       for (const pushtoUsername of pushtoNames) {
-        const override = pushtoUsername.trim() === username.trim() ? publicKeyOverride : undefined;
+        const isNew = pushtoUsername.trim() === username.trim();
+        const override = isNew ? publicKeyOverride : undefined;
         const wrapped = await this.wrapKeyForUser(keyId, pushtoUsername, override);
-        if (wrapped) pushto.push(wrapped);
+        if (wrapped) {
+          pushto.push(wrapped);
+          if (isNew) mergedIn = true;
+          continue;
+        }
+        if (isNew) continue;
+        // A distribution is rewritten whole, so a recipient left out here loses the
+        // key. One whose User-Key this replica cannot see (not published yet, or not
+        // pulled here yet) still has active devices: wrap to those, as the admin
+        // dialog does, instead of dropping the person silently.
+        const perDevice = await this.wrapKeyForUserDevices(keyId, pushtoUsername).catch((error) => {
+          this.logger.warn(`autoDistributeKeysToUser: cannot re-wrap "${keyId}" for "${pushtoUsername}": ${error}`);
+          return null;
+        });
+        if (perDevice && Object.keys(perDevice.devices).length > 0) {
+          pushto.push(perDevice);
+          continue;
+        }
+        // No User-Key and no active device: nothing of theirs could open the key any
+        // more (a removed or fully revoked person), so they leave the distribution.
+        this.logger.warn(
+          `autoDistributeKeysToUser: "${pushtoUsername}" has neither a visible User-Key nor an active device; ` +
+            `leaving them out of "${keyId}"`,
+        );
       }
-      if (pushto.length === 0) {
+      if (!mergedIn || pushto.length === 0) {
         this.logger.warn(
           `autoDistributeKeysToUser: skipping "${keyId}" — no published User-Key wrap yet for "${username}"`,
         );
