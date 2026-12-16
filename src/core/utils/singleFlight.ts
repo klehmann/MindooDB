@@ -36,6 +36,11 @@ export class SingleFlight<T> {
     return this.queued;
   }
 
+  /** True while a run is executing (a queued follow-up alone does not count). */
+  isRunning(): boolean {
+    return this.inFlight !== null;
+  }
+
   /** True while a run is in flight or queued. */
   isBusy(): boolean {
     return this.inFlight !== null || this.queued !== null;
