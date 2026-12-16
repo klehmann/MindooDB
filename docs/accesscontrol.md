@@ -1688,7 +1688,10 @@ await directory.setDefaultAccessPolicy({ calendarShareMax: "business", calendarS
 tombstone; the history stays in the append-only store. A personal database
 carries its own purge requests, so the owner (and a service working on it)
 can remove deleted documents for good without an admin and without the
-directory:
+directory. This holds for the built-in prefixes and for those the tenant's
+default policy adds with `personalDatabasePrefixes`; client and server read
+the added ones from the directory head (`resolvePersonalDatabaseOwner`), the
+server through the `getDirectoryStateHead` forward of its composite directory:
 
 - **Request.** `db.requestPurgeOfDeletedDocuments(docIds)` writes a document
   `purgereq_<id>` into the personal database: `$publicinfos`-encrypted (so the

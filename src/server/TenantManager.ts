@@ -73,6 +73,8 @@ import {
 import {
   isPurgeRequestDocId,
   personalDatabaseOwner,
+  resolvePersonalDatabaseOwner,
+  type PersonalDatabasePolicySource,
   purgeRequestDocIdsFromCreateBytes,
   usernameHashFromCreateChangeBytes,
 } from "../core/builtinDbInvariants";
@@ -295,6 +297,7 @@ class CompositeMindooDirectory implements Pick<
           | "getRevokedDecryptionKeyIdsForSigningKey"
           | "resolveUsernameHashForSigningKey"
           | "listDiscoverySigningKeys"
+          | "getDirectoryStateHead"
         >
       > &
       Partial<
@@ -549,6 +552,20 @@ class CompositeMindooDirectory implements Pick<
     }
     // Config-based directories carry no database-open policy -> unrestricted.
     return true;
+  }
+
+  /**
+   * Forwarded so the server knows the personal-database prefixes the tenant's
+   * default policy adds (`personalDatabasePrefixes`, docs/accesscontrol.md
+   * §6.11): purge requests in those databases are checked and executed like in
+   * the built-in ones. Throws when the inner directory has no state chain
+   * (config-based directories); callers then use the built-in prefixes only.
+   */
+  async getDirectoryStateHead(): Promise<Awaited<ReturnType<NonNullable<MindooTenantDirectory["getDirectoryStateHead"]>>>> {
+    if (typeof this.inner.getDirectoryStateHead !== "function") {
+      throw new Error("This directory has no access-control state");
+    }
+    return this.inner.getDirectoryStateHead();
   }
 
   /**
@@ -1717,7 +1734,7 @@ export class TenantManager {
     // Purge requests in personal databases (§6.11): checked on push (only in
     // the docs store, where the request documents live).
     const purgeRequestValidator: ServerPurgeRequestValidator | undefined =
-      storeKind === StoreKind.docs && personalDatabaseOwner(dbId)
+      storeKind === StoreKind.docs && (await resolvePersonalDatabaseOwner(dbId, directory))
         ? this.buildPurgeRequestValidator(tenant, directory, localStore, dbId)
         : undefined;
 
@@ -2287,9 +2304,20 @@ export class TenantManager {
     return run;
   }
 
+  /**
+   * Whether `dbId` is a personal database of the tenant (§6.11): a built-in
+   * prefix, or one the tenant's default policy adds (`personalDatabasePrefixes`).
+   */
+  async isPersonalDatabase(tenantId: string, dbId: string): Promise<boolean> {
+    if (personalDatabaseOwner(dbId)) return true;
+    if (!/^[a-z][a-z0-9]*_./.test(dbId)) return false;
+    const tenant = await this.getTenant(tenantId.toLowerCase());
+    return (await resolvePersonalDatabaseOwner(dbId, tenant.directory)) !== null;
+  }
+
   private async executePersonalPurgesInternal(normalizedId: string, dbId: string): Promise<void> {
-    if (!personalDatabaseOwner(dbId)) return;
     const tenant = await this.getTenant(normalizedId);
+    if (!(await resolvePersonalDatabaseOwner(dbId, tenant.directory))) return;
     const mindooTenant = tenant.mindooTenant;
     if (!mindooTenant) return;
     const docsStore = await this.getStore(normalizedId, dbId, StoreKind.docs);

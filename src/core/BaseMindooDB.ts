@@ -241,6 +241,7 @@ import {
   usernameHashFromCreateChangeBytes,
   isPurgeRequestDocId,
   personalDatabaseOwner,
+  resolvePersonalDatabaseOwner,
   PURGE_REQUEST_FORM,
   PURGE_REQUEST_ID_PREFIX,
   type BuiltinWriteOp,
@@ -5150,9 +5151,38 @@ export class BaseMindooDB implements MindooDB {
     return outcome;
   }
 
+  /** Cached {@link personalDatabaseOwnerWithPolicy} answer (see there). */
+  private personalOwnerCache: { at: number; owner: { prefix: string; grantDocId: string } | null } | null = null;
+
+  /**
+   * The owner of this database when it is a personal one: a built-in prefix
+   * (`mmail_`, `mbusy_`, …) or one the tenant's default policy adds with
+   * `personalDatabasePrefixes` (docs/accesscontrol.md §6.11). Built-in prefixes
+   * need no directory; policy prefixes are read from the directory head and
+   * cached for a minute, since this runs on every pull.
+   */
+  private async personalDatabaseOwnerWithPolicy(): Promise<{ prefix: string; grantDocId: string } | null> {
+    const dbId = this.store.getId();
+    const builtin = personalDatabaseOwner(dbId);
+    if (builtin) return builtin;
+    const now = Date.now();
+    if (this.personalOwnerCache && now - this.personalOwnerCache.at < 60_000) return this.personalOwnerCache.owner;
+    let owner: { prefix: string; grantDocId: string } | null = null;
+    if (/^[a-z][a-z0-9]*_./.test(dbId)) {
+      try {
+        owner = await resolvePersonalDatabaseOwner(dbId, await this.tenant.openDirectory());
+      } catch {
+        owner = null;
+      }
+    }
+    this.personalOwnerCache = { at: now, owner };
+    return owner;
+  }
+
   /**
    * Request the hard delete of deleted documents in a personal database
-   * (`mmail_…`, `mmailout_…`; docs/accesscontrol.md §6.11, "Purge"). Writes a
+   * (`mmail_…`, `mbusy_…`, or a prefix the tenant policy adds with
+   * `personalDatabasePrefixes`; docs/accesscontrol.md §6.11, "Purge"). Writes a
    * purge request document (`purgereq_…`, `$publicinfos`) that names the
    * documents; push it like any change. The server accepts it only from the
    * owner's devices, a service with a matching `accessPrefixes` grant or the
@@ -5166,7 +5196,7 @@ export class BaseMindooDB implements MindooDB {
   public async requestPurgeOfDeletedDocuments(docIds: string[]): Promise<string> {
     this.assertWritable("requestPurgeOfDeletedDocuments");
     const dbId = this.store.getId();
-    if (!personalDatabaseOwner(dbId)) {
+    if (!(await this.personalDatabaseOwnerWithPolicy())) {
       throw new Error(`Purge requests are only for personal databases, not ${dbId}`);
     }
     const ids = Array.from(new Set(docIds.filter((id) => typeof id === "string" && id.length > 0)));
@@ -5193,7 +5223,7 @@ export class BaseMindooDB implements MindooDB {
    */
   public async getPurgeRequestedDocIds(options?: { onlyAccepted?: boolean }): Promise<Set<string>> {
     const result = new Set<string>();
-    if (!personalDatabaseOwner(this.store.getId())) return result;
+    if (!(await this.personalDatabaseOwnerWithPolicy())) return result;
     for (const requestId of await this.getAllDocumentIds({ idPrefix: PURGE_REQUEST_ID_PREFIX.slice(0, -1) })) {
       if (options?.onlyAccepted) {
         const metas = await this.store.findNewEntriesForDoc([], requestId);
@@ -21046,7 +21076,7 @@ export class BaseMindooDB implements MindooDB {
     // directory, which carries the purge requests themselves.
     const dbId = this.store.getId();
     // Personal databases carry their own purge requests (§6.11) on top.
-    const isPersonal = personalDatabaseOwner(dbId) !== null;
+    const isPersonal = (await this.personalDatabaseOwnerWithPolicy()) !== null;
     const localStore =
       dbId === "directory"
         ? this.getStoreForKind(storeKind)
@@ -21203,7 +21233,7 @@ export class BaseMindooDB implements MindooDB {
    */
   async dropReplicaIfAccessRevoked(): Promise<number> {
     const dbId = this.store.getId();
-    if (personalDatabaseOwner(dbId) === null || this.isTimeTravelMode()) return 0;
+    if (this.isTimeTravelMode() || (await this.personalDatabaseOwnerWithPolicy()) === null) return 0;
     const directory = await this.tenant.openDirectory();
     if (typeof directory.canReadDatabase !== "function" || (await directory.canReadDatabase(dbId))) return 0;
     const docIds = new Set((await this.scanAllMetadata(this.store)).map((meta) => meta.docId));
@@ -21242,7 +21272,7 @@ export class BaseMindooDB implements MindooDB {
       await this.tenant.reconcileKeyDistributionsForCurrentUserSafe();
     }
     // Personal databases: execute the purge requests the server accepted (§6.11).
-    if (personalDatabaseOwner(this.store.getId())) {
+    if (await this.personalDatabaseOwnerWithPolicy()) {
       try {
         const removed = await this.applyPurgeRequests();
         if (removed > 0) this.logger.info(`Purged ${removed} document(s) by purge request`);
