@@ -2360,7 +2360,21 @@ export class BaseMindooTenant implements MindooTenant {
         throw new Error("Directory database was cached without adminOnlyDb - this should never happen");
       }
       if (normalizedTimeTravelDate == null) {
-        await this.reconcileKeyBagChanges();
+        if (this.keyBagReconcile.isRunning()) {
+          // A KeyBag reconcile is executing, and this open may come from inside it
+          // (a database's visibility pass that ingests sealed documents opens
+          // userdirectory). Waiting would wait for the follow-up run, which starts
+          // only after the current one, which waits for this open: a deadlock that
+          // stopped every later key import of the session. Queue the follow-up and
+          // return; the running pass and the follow-up cover the change.
+          this.trackBackgroundTask(
+            this.reconcileKeyBagChanges().catch((error) => {
+              this.logger.warn(`reconcileKeyBagChanges: ${error}`);
+            }),
+          );
+        } else {
+          await this.reconcileKeyBagChanges();
+        }
       }
       return cached;
     }
