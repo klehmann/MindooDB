@@ -1007,6 +1007,7 @@ Things to know:
 - **A certificate needs a witness to predate a revocation.** An unwitnessed certificate takes the current time as its trusted time, so it counts as issued after any revocation that comes up.
 - **Rotation includes certified devices.** `rotateUserKey()` wraps the new generation to certified devices that held the previous one.
 - **Old servers and clients do not know certificates.** A server without this version rejects a certified device as unknown; it then waits like a device that has not been granted.
+- **How Haven gets the keys across.** Haven pairs the two devices over Iroh, with a QR code or a typed code and the same six-digit code confirmed on both devices, and hands over the setup package on that connection; see [recovery.md](recovery.md) §7.1.
 
 ### 9.7 Limits
 
