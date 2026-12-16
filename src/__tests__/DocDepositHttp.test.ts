@@ -554,6 +554,40 @@ describe("doc_deposit on a real server (HTTP)", () => {
       expect((await push(t.jane, janeNotes)).docs.rejectedEntries ?? []).toHaveLength(0);
     });
 
+    test("a policy prefix (personalDatabasePrefixes) is personal for purge requests too", async () => {
+      const t = await setup({ acl: false });
+      await t.directory.setDefaultAccessPolicy!({ disableAllAccessChecksAndPolicies: false, personalDatabasePrefixes: ["notes_"] }, t.adminKey, PASSWORD);
+      await t.pushDirectory();
+      for (const tenant of [t.karsten, t.jane]) await pull(tenant, "directory");
+
+      const janeNotes = t.janeMail.replace(/^mmail_/, "notes_");
+      const janeDb = await openDb(t.jane, janeNotes);
+      const doc = await janeDb.createDocument({ recipients: [], initialValues: { n: 1 } });
+      expect((await push(t.jane, janeNotes)).docs.rejectedEntries ?? []).toHaveLength(0);
+
+      // Only deleted documents, as in the built-in personal databases.
+      await expect(janeDb.requestPurgeOfDeletedDocuments([doc.getId()])).rejects.toThrow(/not deleted/);
+      await janeDb.deleteDocument(doc.getId());
+      await janeDb.requestPurgeOfDeletedDocuments([doc.getId()]);
+      expect((await push(t.jane, janeNotes)).docs.rejectedEntries ?? []).toHaveLength(0);
+
+      // The server executes it, and Jane's replica follows on the next pull.
+      const remote = await t.jane.connectToServer(baseUrl, janeNotes, StoreKind.docs);
+      const end = Date.now() + 15000;
+      while (Date.now() < end && (await remote.findNewEntriesForDoc([], doc.getId())).length > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      expect(await remote.findNewEntriesForDoc([], doc.getId())).toEqual([]);
+      await pull(t.jane, janeNotes);
+      expect(await janeDb.getStore().findNewEntriesForDoc([], doc.getId())).toEqual([]);
+
+      // A database without a personal prefix refuses purge requests.
+      const shared = await openDb(t.jane, "sharednotes");
+      const sharedDoc = await shared.createDocument({ initialValues: { n: 2 } });
+      await shared.deleteDocument(sharedDoc.getId());
+      await expect(shared.requestPurgeOfDeletedDocuments([sharedDoc.getId()])).rejects.toThrow(/only for personal databases/);
+    });
+
     test("an outbox (mmailout_): the owner writes, a service with accessPrefixes reads and answers, others are out", async () => {
       const t = await setup({ acl: false, gatewayDepositPrefixes: ["mmail_"], gatewayAccessPrefixes: ["mmailout_"] });
       const gatewayName = t.gatewayName;

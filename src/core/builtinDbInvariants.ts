@@ -213,6 +213,33 @@ export function personalDatabaseOwner(
   return null;
 }
 
+/** The part of the tenant directory {@link resolvePersonalDatabaseOwner} reads. */
+export interface PersonalDatabasePolicySource {
+  getDirectoryStateHead?(): Promise<{ defaultPolicy?: { personalDatabasePrefixes?: string[] } | null }>;
+}
+
+/**
+ * {@link personalDatabaseOwner} including the prefixes the tenant's default
+ * policy adds (`personalDatabasePrefixes`, docs/accesscontrol.md §6.11). The
+ * built-in prefixes are checked first without touching the directory; only an
+ * id that could carry a policy prefix (`<prefix>_<rest>`) reads the directory
+ * head. A directory that cannot be read leaves the built-in answer.
+ */
+export async function resolvePersonalDatabaseOwner(
+  dbId: string,
+  directory: PersonalDatabasePolicySource | null | undefined,
+): Promise<{ prefix: string; grantDocId: string } | null> {
+  const builtin = personalDatabaseOwner(dbId);
+  if (builtin) return builtin;
+  if (!/^[a-z][a-z0-9]*_./.test(dbId) || typeof directory?.getDirectoryStateHead !== "function") return null;
+  try {
+    const head = await directory.getDirectoryStateHead();
+    return personalDatabaseOwner(dbId, head.defaultPolicy?.personalDatabasePrefixes ?? []);
+  } catch {
+    return null;
+  }
+}
+
 export function hasBuiltinWriteInvariant(dbId: string): boolean {
   return dbId === DIRECTORY_DB_ID || dbId === USER_DIRECTORY_DB_ID || dbId === JOIN_REQUESTS_DB_ID;
 }

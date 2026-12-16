@@ -1753,8 +1753,9 @@ export class MindooDBServerCore {
         }),
       );
     }
-    // Purge requests live inside personal databases (docs/accesscontrol.md §6.11).
-    if (receiptCount > 0 && storeKind === StoreKind.docs && personalDatabaseOwner(dbId)) {
+    // Purge requests live inside personal databases (docs/accesscontrol.md §6.11),
+    // built-in ones or those the tenant policy adds (checked by the manager).
+    if (receiptCount > 0 && storeKind === StoreKind.docs && (personalDatabaseOwner(dbId) || /^[a-z][a-z0-9]*_./.test(dbId))) {
       this.runInBackground(
         this.tenantManager.executePersonalPurges(tenantId, dbId).catch((error) => {
           console.error(`[MindooDBServer] executePersonalPurges failed for ${tenantId}/${dbId}:`, error);
