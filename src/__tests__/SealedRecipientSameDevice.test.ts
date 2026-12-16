@@ -36,16 +36,16 @@ describe("recipient changes on one device at the same time", () => {
 
   it("two addRecipients on the same document, started together, both land", async () => {
     const db = await alice.tenant.openDB("same");
-    const doc = await db.createDocument({ id: "group_doc", assumeUniqueId: true, recipients: [alice.username], initialValues: { title: "team" } });
+    await db.createDocument({ id: "group_doc", assumeUniqueId: true, recipients: [alice.username], initialValues: { title: "team" } });
     // Two parts of an app add people at once (the owner adds a colleague while the app
     // adds its gateway), each with the document it read.
     const first = await db.getDocument("group_doc");
     const second = await db.getDocument("group_doc");
     await Promise.all([db.addRecipients!(first!, [bob.username]), db.addRecipients!(second!, [carol.username])]);
+    await db.syncStoreChanges();
     const after = await db.getDocument("group_doc");
     const labels = after!.getRecipients().map((r) => r.label);
     expect(labels).toEqual(expect.arrayContaining([formatCanonicalUsernameLabel(bob.username), formatCanonicalUsernameLabel(carol.username)]));
-    void doc;
   });
 
   it("a recipient change and a field change, started together, both land", async () => {
@@ -59,8 +59,33 @@ describe("recipient changes on one device at the same time", () => {
         (draft.getData() as Record<string, unknown>).title = "operations";
       }),
     ]);
+    await db.syncStoreChanges();
     const after = await db.getDocument("group_doc");
     expect((after!.getData() as Record<string, unknown>).title).toBe("operations");
     expect(after!.getRecipients().map((r) => r.label)).toContain(formatCanonicalUsernameLabel(bob.username));
+  });
+});
+
+describe("two field changes on one device at the same time", () => {
+  jest.setTimeout(120000);
+  it("both land", async () => {
+    const fixture = await makeTenant({ tenantId: "tenant-same-fields" });
+    const alice = await addPerson(fixture, "alice", "laptop");
+    await syncAll(fixture, "directory");
+    const db = await alice.tenant.openDB("fields");
+    await db.createDocument({ id: "doc", assumeUniqueId: true, initialValues: { a: "", b: "" } });
+    const first = await db.getDocument("doc");
+    const second = await db.getDocument("doc");
+    await Promise.all([
+      db.changeDoc(first!, (draft) => { (draft.getData() as Record<string, unknown>).a = "one"; }),
+      db.changeDoc(second!, (draft) => { (draft.getData() as Record<string, unknown>).b = "two"; }),
+    ]);
+    // What another device gets after syncing: are both changes stored?
+    const other = await addPerson(fixture, "bob", "desk");
+    await syncAll(fixture, "directory");
+    await syncAll(fixture, "fields");
+    const elsewhere = (await (await other.tenant.openDB("fields")).getDocument("doc"))!.getData() as Record<string, unknown>;
+    const after = (await db.getDocument("doc"))!.getData() as Record<string, unknown>;
+    expect({ here: [after.a, after.b], elsewhere: [elsewhere.a, elsewhere.b] }).toEqual({ here: ["one", "two"], elsewhere: ["one", "two"] });
   });
 });
