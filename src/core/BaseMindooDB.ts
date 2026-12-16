@@ -18181,8 +18181,11 @@ export class BaseMindooDB implements MindooDB {
     );
 
     const headsBeforeChange = Automerge.getHeads(internalDoc.doc);
-    const newDoc = Automerge.change(
-      internalDoc.doc,
+    // Another change of this document may have made the cached Automerge document
+    // outdated while this one awaited the recipients (two parts of an app adding people at
+    // once): recover the way every other mutator does instead of failing.
+    const newDoc = this.runChangeWithOutdatedDocRecovery(internalDoc, (current) => Automerge.change(
+      current,
       { message: changeMessage },
       (draft: MindooDocPayload) => {
         if (addedTargets.length > 0) {
@@ -18222,7 +18225,7 @@ export class BaseMindooDB implements MindooDB {
         }
         draft._lastModified = now;
       },
-    );
+    ));
     await this.persistDocumentChange({
       internalDoc,
       newDoc,
