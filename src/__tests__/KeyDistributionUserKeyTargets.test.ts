@@ -167,4 +167,45 @@ describe("key distribution targets user keys", () => {
     expect(wrap).not.toBeNull();
     expect(Object.keys(wrap!.devices)).toEqual([after!.fingerprint]);
   });
+
+  it("merging a person in keeps a recipient whose User-Key this replica cannot see", async () => {
+    // Erin got the key per device (no User-Key published yet, as the admin dialog
+    // does). Merging Alice in again re-wraps every recipient; a recipient without a
+    // visible User-Key used to drop out of the distribution silently and lost the key.
+    const erin = await addPerson(fixture, "erin", "tablet");
+    await syncAll(fixture, "directory");
+    const directory = await fixture.host.tenant.openDirectory();
+    expect(await directory.wrapKeyForUser!(DEFAULT_TENANT_KEY_ID, erin.username)).toBeNull();
+    const current = (await directory.listKeyDistributions!()).find((view) => view.keyId === DEFAULT_TENANT_KEY_ID)!;
+    const pushto = [];
+    for (const username of [...(current.pushtoUsernames ?? []), erin.username]) {
+      pushto.push((await directory.wrapKeyForUser!(DEFAULT_TENANT_KEY_ID, username)) ?? (await directory.wrapKeyForUserDevices!(DEFAULT_TENANT_KEY_ID, username)));
+    }
+    await directory.publishKeyDistribution!(
+      {
+        v: 1,
+        keyId: DEFAULT_TENANT_KEY_ID,
+        keyVersions: await directory.getKeyVersionManifest!(DEFAULT_TENANT_KEY_ID),
+        title: DEFAULT_TENANT_KEY_ID,
+        preparedByPublicKey: fixture.adminUser.userSigningKeyPair.publicKey,
+        pushto,
+        pullfrom: [],
+      },
+      fixture.adminUser.userSigningKeyPair.privateKey,
+      fixture.adminPassword,
+    );
+
+    await directory.autoDistributeKeysToUser!(
+      alice1.username,
+      [DEFAULT_TENANT_KEY_ID],
+      fixture.adminUser.userSigningKeyPair.privateKey,
+      fixture.adminPassword,
+    );
+
+    const after = (await directory.listKeyDistributions!()).find((view) => view.keyId === DEFAULT_TENANT_KEY_ID)!;
+    expect(after.pushtoUsernames).toEqual(expect.arrayContaining([alice1.username, erin.username]));
+    const erinHashes = await directory.getUsernameHashCandidates!(erin.username);
+    expect(Object.keys(after.pushto_users_keys).some((entry) => erinHashes.includes(entry.split("|")[0]!))).toBe(true);
+  });
 });
+
