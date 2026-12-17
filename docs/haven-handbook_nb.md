@@ -188,9 +188,9 @@ Knappen Hylle i topplinjen åpner den og viser hvor mange elementer den holder, 
 
 Å ta ting ned er den andre halvdelen. En app som vil ha en fil, spør Haven, Mindoo Mail for eksempel med Fra hyllen når du skriver en e-post, og Haven viser hyllen å velge fra, også hyllene du har i de andre tenantene dine. Lim inn fra hyllen … gjør det samme for tekster, og teksten blir liggende på hyllen. På selve hyllen kan du se et element, lagre det som fil, kopiere en tekst eller sende et element videre til en app.
 
-Elementer blir liggende i sju dager og forsvinner så av seg selv, med mindre du fester dem. Festede elementer blir liggende til du fjerner dem, og blir aldri skjøvet ut for å gi plass, og derfor egner festede tekster seg som tekstmaler: en signatur, en adresse, et standardsvar. Hyllen rommer opptil 100 elementer og 200 MB.
+Elementer blir liggende til du fjerner dem; ingenting forsvinner fra hyllen av seg selv, og derfor egner tekster seg som tekstmaler: en signatur, en adresse, et standardsvar. Hyllen rommer opptil 100 elementer og 200 MB, og når den er full, sier Haven fra i stedet for å skyve ut eldre elementer. Laster hyllen til en tenant vedlegg ved behov, en innstilling på siden Synkronisering, blir filer liggende på serveren til du åpner dem; fest en fil for å beholde den på denne enheten, for eksempel før en reise uten forbindelse.
 
-Bak kulissene er hyllen en personlig database i en av tenantene dine, den som står under Lagret i når du har flere. Hvert element er kryptert bare for deg, så verken kolleger, administratorer eller serveren kan lese det, og databasen synkroniseres til de andre enhetene dine som alle andre: Det du legger på hyllen på den bærbare, ligger på telefonen etter neste synkronisering. Når et element forlater hyllen, fordi du fjernet det eller de sju dagene er omme, merker ikke Haven det bare som slettet: Den ber serveren og de andre enhetene dine om å fjerne det for godt, så det heller ikke blir liggende i dokumenthistorikken. Siden Synkronisering viser hyllen som en egen kilde, fra hyllen.
+Bak kulissene er hyllen en personlig database i en av tenantene dine, den som står under Lagret i når du har flere. Hvert element er kryptert bare for deg, så verken kolleger, administratorer eller serveren kan lese det, og databasen synkroniseres til de andre enhetene dine som alle andre: Det du legger på hyllen på den bærbare, ligger på telefonen etter neste synkronisering. Når et element forlater hyllen, fordi du fjernet det, merker ikke Haven det bare som slettet: Den ber serveren og de andre enhetene dine om å fjerne det for godt, så det heller ikke blir liggende i dokumenthistorikken. Siden Synkronisering viser hyllen til hver tenant som en egen kilde, fra hyllen, hver med sin egen innstilling for vedlegg.
 
 ### Sende fra én app til en annen
 
@@ -660,7 +660,7 @@ Flytende vindu — en app som kjører, vist som et vindu som svever over arbeids
 
 Appskuff — panelet bak pilhåndtaket øverst i innholdsområdet. Lister opp Haven-skjermene du har åpne og applikasjonene som kjører nå, med en vei tilbake til Arbeidsområdet over begge. Cmd+Shift+Space åpner den og Cmd+Shift+Enter går tilbake til Arbeidsområdet; trykk Ctrl i stedet for Cmd på Windows og Linux.
 
-Hylle — Havens sted for filer og tekster du legger til side for å ta dem med til en annen app. Kryptert bare for deg i en personlig database og synkronisert til enhetene dine; elementer forsvinner etter sju dager med mindre de er festet.
+Hylle — Havens sted for filer og tekster du legger til side for å ta dem med til en annen app. Kryptert bare for deg i en personlig database og synkronisert til enhetene dine; elementer blir liggende til du fjerner dem.
 
 Send til en app — å gi innhold fra én app til en annen, valgt i dialogen Send til en app eller med dra og slipp. Haven starter målet om nødvendig og forteller det hvilken app som sendte innholdet.
 

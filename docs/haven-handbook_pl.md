@@ -188,9 +188,9 @@ Przycisk „Półka” na górnym pasku ją otwiera i pokazuje, ile elementów n
 
 Zdejmowanie rzeczy to druga połowa. Aplikacja, która chce pliku, prosi o niego Haven, Mindoo Mail na przykład przyciskiem „Z półki” podczas pisania wiadomości, a Haven pokazuje półkę do wyboru, także półki, które masz w innych tenantach. „Wklej z półki…” robi to samo z tekstami, a tekst zostaje na półce. Na samej półce możesz obejrzeć element, zapisać go jako plik, skopiować tekst albo wysłać element do aplikacji.
 
-Elementy zostają przez siedem dni, a potem znikają same, chyba że je przypniesz. Przypięte elementy zostają, dopóki ich nie usuniesz, i nigdy nie są wypychane, aby zrobić miejsce, dlatego przypięte teksty dobrze sprawdzają się jako szablony: podpis, adres, standardowa odpowiedź. Półka mieści do 100 elementów i 200 MB.
+Elementy zostają, dopóki ich nie usuniesz; nic nie znika z półki samo, dlatego teksty dobrze sprawdzają się jako szablony: podpis, adres, standardowa odpowiedź. Półka mieści do 100 elementów i 200 MB, a gdy jest pełna, Haven o tym informuje, zamiast wypychać starsze elementy. Jeśli półka tenanta wczytuje załączniki na żądanie, co ustawia się na stronie Synchronizacja, pliki zostają na serwerze, dopóki ich nie otworzysz; przypnij plik, aby zachować go na tym urządzeniu, na przykład przed podróżą bez połączenia.
 
-Za kulisami półka jest osobistą bazą danych w jednym z Twoich tenantów, w tym, który widnieje w „Zapisana w”, jeśli masz ich kilka. Każdy element jest zaszyfrowany tylko dla Ciebie, więc nie mogą go przeczytać ani współpracownicy, ani administratorzy, ani serwer, a baza synchronizuje się z Twoimi pozostałymi urządzeniami jak każda inna: to, co odłożysz na półkę na laptopie, po następnej synchronizacji jest na Twoim telefonie. Gdy element opuszcza półkę, bo go usunąłeś albo minęło jego siedem dni, Haven nie tylko oznacza go jako usunięty: prosi serwer i Twoje pozostałe urządzenia o jego trwałe usunięcie, aby nie został też w historii dokumentu. Strona Synchronizacja pokazuje półkę jako osobne źródło, „z półki”.
+Za kulisami półka jest osobistą bazą danych w jednym z Twoich tenantów, w tym, który widnieje w „Zapisana w”, jeśli masz ich kilka. Każdy element jest zaszyfrowany tylko dla Ciebie, więc nie mogą go przeczytać ani współpracownicy, ani administratorzy, ani serwer, a baza synchronizuje się z Twoimi pozostałymi urządzeniami jak każda inna: to, co odłożysz na półkę na laptopie, po następnej synchronizacji jest na Twoim telefonie. Gdy element opuszcza półkę, bo go usunąłeś, Haven nie tylko oznacza go jako usunięty: prosi serwer i Twoje pozostałe urządzenia o jego trwałe usunięcie, aby nie został też w historii dokumentu. Strona Synchronizacja pokazuje półkę każdego tenanta jako osobne źródło, „z półki”, każdą z własnym ustawieniem załączników.
 
 ### Wysyłanie z jednej aplikacji do drugiej
 
@@ -660,7 +660,7 @@ Okno pływające — działająca aplikacja pokazana jako okno unoszące się na
 
 Szuflada aplikacji — panel za uchwytem ze strzałką u góry obszaru treści. Wymienia otwarte ekrany Haven i aktualnie działające aplikacje, z drogą powrotną do obszaru roboczego nad jednym i drugim. `Cmd+Shift+Space` ją otwiera, a `Cmd+Shift+Enter` wraca do obszaru roboczego; w systemach Windows i Linux naciskaj `Ctrl` zamiast `Cmd`.
 
-Półka — miejsce w Haven na pliki i teksty, które odkładasz, aby zabrać je do innej aplikacji. Zaszyfrowana tylko dla Ciebie w osobistej bazie danych i synchronizowana z Twoimi urządzeniami; elementy znikają po siedmiu dniach, chyba że są przypięte.
+Półka — miejsce w Haven na pliki i teksty, które odkładasz, aby zabrać je do innej aplikacji. Zaszyfrowana tylko dla Ciebie w osobistej bazie danych i synchronizowana z Twoimi urządzeniami; elementy zostają, dopóki ich nie usuniesz.
 
 Wyślij do aplikacji — przekazanie treści z jednej aplikacji do drugiej, wybranej w oknie „Wyślij do aplikacji” albo przez przeciągnij i upuść. Haven w razie potrzeby uruchamia cel i mówi mu, która aplikacja wysłała treść.
 
