@@ -15,10 +15,10 @@ A way back is necessarily a second copy of access to the User-Key, kept somewher
 | Way back | Who must cooperate to use it | Prepared with |
 |---|---|---|
 | **Recovery contacts** | any 2 of the n colleagues the person picked | Preferences → User ids → Recovery contacts |
-| **Paper rescue device** | whoever holds the printed sheet and knows the answer to its secret question | Backup → Recovery printout |
+| **Paper rescue device** | whoever holds the printed sheet and knows the answer to its secret question | Backup & restore → Emergency printout (the full-restore pages) |
 | **Legacy printout** (before paper rescue devices) | as above, but the sheet is a clone of a device | older Haven versions; still restorable |
 | **Encrypted backup file** | whoever holds the file and its password | Backup → encrypted backup (a clone, like the legacy printout) |
-| Another own device | the person | device pairing (userkeys.md §9.6) |
+| Another own device | the person | device pairing (§7.1; userkeys.md §9.6) |
 
 Each of the first two exists in two variants, depending on whether the person has **device self-grant** (userkeys.md §9.4):
 
@@ -85,7 +85,7 @@ As 3.1, except:
 
 ### 3.4 Fallbacks and legacy
 
-- **Admin ids** are printed as copies of the identity, as before: an admin key cannot be "rescued" by the self-grant key or approved by itself.
+- **Admin ids** are printed as copies of the identity, as before: an admin key cannot be "rescued" by the self-grant key or approved by itself. An administrator that Haven keeps in parts (§7.2) has a random passphrase nobody knows, so its copy on paper gets an extra password wrap under the sheet's answer; after a paper restore Haven keeps it in parts again.
 - **Tenants without a server**, and devices on an older MindooDB, fall back to printing a copy of the device identity.
 - **Legacy printouts** (made before paper rescue devices) and **encrypted backups** restore a **clone of the device**: same keys, same identity. They keep working, but see §5.1 for why a clone is the weaker option.
 
@@ -173,7 +173,43 @@ Contacts must read the document to find their share; the recovering device never
 
 ---
 
-## 7) Checking how well a person is protected
+## 7) Haven: pairing a device, and the administrator key in parts
+
+The ways back above protect the User-Key. Haven adds two client-side mechanisms on top that decide how a person's *second* device comes into being and how the tenant's administrator survives the loss of one device. Neither needs anything from the server: MindooDB only ever sees an ordinary device certificate and an ordinary admin key.
+
+### 7.1 Pairing over Iroh
+
+A new device is admitted by one of the person's devices with `issueDeviceCertificate` (userkeys.md §9.6). Haven's job is to get the new device's public keys to that device, and the setup package back, without a server and without letting a third device slip in.
+
+- **One QR code, either direction.** One device shows an invitation, `mdb://device-pairing/invite/…`: its Iroh endpoint id, a one-time secret, its role (new or existing device), its name and a validity of ten minutes. The other device scans it and dials that endpoint. Which device shows and which scans does not matter, so the device with the camera scans. Two new devices, or two set-up devices, are refused.
+- **A code to type** when neither device has a camera: ten characters of Crockford base32, about 50 bits. HKDF over the code yields the secret key of a second, short-lived Iroh endpoint on the showing device plus the invitation secret, so the typing device can compute the endpoint id and dial it. The code is the address; no rendezvous server is involved.
+- **What each step proves.** Iroh's QUIC handshake proves that the answering device holds the endpoint key named in the QR code. The secret proves to the showing device that the caller saw the QR code or the code; the first caller binds the session and later callers are refused. While an invitation is open, a device that is on no allowlist may connect, but it can only call the pairing methods.
+- **Both people confirm.** Over the connection the ordinary pairing runs (request, approval with a device certificate, setup package). Both screens show the request's six-digit code, and nothing is approved or applied until the person has confirmed on *both* devices; a mismatch stops both sides. This is also what defeats an attacker who guessed a typed code within its ten minutes: their request carries a different code.
+- **Without a common network**, the earlier flow remains: the request and the setup package travel as text or as an animated QR code, and the person types the new device's six-digit code on the existing one.
+
+The setup package is encrypted to the new device. It carries the person's name, tenants with their servers and sync settings, tenant keys and apps; passwords, passkeys, mail sign-ins and API keys are left out.
+
+### 7.2 The administrator key in two parts
+
+MindooDB keeps the tenant admin apart from the everyday user (accesscontrol.md), and Haven used to protect the admin identity with a passphrase the person had to keep. The setup choice **Haven keeps it** replaces that passphrase:
+
+- **At setup** the administrator identity is created with a random password that is never shown. The identity's data-encryption key (the internal key behind its unlock wraps) is split with Shamir, threshold 2, over GF(256), and both parts are stored on the device, sealed under the everyday identity. Unlocking the everyday identity unlocks the administrator for the session.
+- **Parts can be added later.** The polynomial's coefficient is derived from the secret with HKDF instead of being random, so Haven can issue a part for any new x-coordinate — a device paired later, a new printout — without invalidating the parts that exist. One part alone reveals nothing about a random 256-bit key.
+- **Pairing hands one part over.** The device in use packages the administrator identity, its unlock envelope and key bag together with a new part for the new device, and gives up its own second part. From then on each device holds one part, and neither can act as administrator alone. A device that already holds only one part has to reassemble the key once (next point) before it can hand a part on.
+- **An admin action** asks for the second part: *Confirm on my other device* sends a request over Iroh to the person's other devices. A device answers only callers that belong to the same person (the owner of the caller's `dev_` record) and only after the person allows it in a dialog; the first allowed answer opens the administrator for five minutes.
+- **Page 1 of the emergency printout** holds two parts of its own (fixed x-coordinates) per administrator as `mdb://admin-key/…`. Scanned in an admin dialog, it stands in for the other device. It reconstructs only the key that opens the administrator's encrypted identity, and that identity lives on the person's devices, so the page on its own opens nothing.
+- **The full-restore pages** carry a copy of the administrator with an extra password wrap under the sheet's answer (§3.4). After a paper restore Haven keeps the restored administrator in parts again, so the next pairing hands a part on.
+
+### 7.3 Why this trade-off
+
+- **With one device, the administrator is as safe as the everyday unlock.** That is deliberate: a passphrase that people write on a sticky note, or lose, protects less than it promises, and a personal tenant has nobody to protect the directory from but its owner.
+- **From the second device on, losing a device does not lose the administrator, and stealing one does not give it away.** A thief needs a second device of the person, the person's consent on it, or page 1 of the printout.
+- **Page 1 plus one device is the administrator.** Keep the printout where you keep other emergency credentials.
+- **It is not content recovery.** The administrator still decides who belongs, never what anyone can read (§5.3); holding its key opens no person's User-Key.
+
+---
+
+## 8) Checking how well a person is protected
 
 Every way back above is opt-in, so a person can work for months with one device and nothing prepared. `tenant.getRecoveryProtectionState()` lets an app notice that and remind them:
 
@@ -194,7 +230,7 @@ Waiting states (`waiting-for-admin`, `waiting-for-key`) do not count as protecti
 
 ---
 
-## 8) Related documents
+## 9) Related documents
 
 - [userkeys.md](userkeys.md) §12 — recovery contacts, paper rescue devices and admin approval: schemas, API, tests; §9 — device self-grant, signed generations, device certificates, cloned identities.
 - [accesscontrol.md](accesscontrol.md) — grants, administrators and revocation.

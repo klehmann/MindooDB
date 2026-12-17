@@ -54,7 +54,7 @@ Happy path:
 3. Point Haven at the same origin you would use externally, switch the registration to hosted, and load from URL.
 4. If the app needs a public API, add a glob such as `https://api.open-meteo.com/*`.
 
-The plugin runs only on `vite build`. `vite dev` does not emit those files. Day-to-day work stays **external** against `http://127.0.0.1:4200` (or Vega’s 4201) — which is also the only kind of URL external mode accepts. Hosted plus allowlist is for checking the published shape: install, update, and which URLs the sandbox permits. The Network tab in the example app is that probe, not the daily loop.
+The plugin runs only on `vite build`. `vite dev` does not emit those files. Day-to-day work stays **external** against `http://127.0.0.1:4200` — which is also the only kind of URL external mode accepts. Hosted plus allowlist is for checking the published shape: install, update, and which URLs the sandbox permits. The Network tab in the example app is that probe, not the daily loop.
 
 Common failures:
 

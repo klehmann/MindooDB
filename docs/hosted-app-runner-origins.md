@@ -79,7 +79,7 @@ The third matters most and is the reason a shared repository would not have been
 
 Haven's own Cache Storage stays the canonical store for downloaded bundles. It keeps doing the manifest polling, the download, the hash verification, the backup and restore, and the inventory — unchanged. App origins are **derived caches**, populated by pushing bytes Haven already holds.
 
-This is the single most useful simplification in the design. `hostedBundles.ts` keeps its current responsibilities and gains a push step, instead of every path through install, restore and inventory having to reach across an origin boundary. It also means the publisher's CORS headers stay pointed at Haven alone: Vega and the example app need no `_headers` change, because an app origin never fetches the publisher.
+This is the single most useful simplification in the design. `hostedBundles.ts` keeps its current responsibilities and gains a push step, instead of every path through install, restore and inventory having to reach across an origin boundary. It also means the publisher's CORS headers stay pointed at Haven alone: apps need no `_headers` change, because an app origin never fetches the publisher.
 
 Two places have to reach across the boundary, and **both are only partly done**.
 
