@@ -188,9 +188,9 @@ De knop Plank in de bovenbalk opent hem en laat zien hoeveel items erop liggen, 
 
 Dingen eraf halen is de andere helft. Een app die een bestand wil, vraagt het Haven, Mindoo Mail bijvoorbeeld met Van de plank als je een mail schrijft, en Haven toont de plank om uit te kiezen, ook de planken die je in je andere tenants hebt. Plakken van de plank… doet hetzelfde voor teksten, en de tekst blijft op de plank. Op de plank zelf kun je een item bekijken, opslaan als bestand, een tekst kopiëren of een item naar een app doorsturen.
 
-Items blijven zeven dagen en verdwijnen dan vanzelf, tenzij je ze vastzet. Vastgezette items blijven tot je ze weghaalt en worden nooit verdrongen om ruimte te maken, daarom zijn vastgezette teksten handig als tekstblokken: een handtekening, een adres, een standaardantwoord. De plank houdt tot 100 items en 200 MB.
+Items blijven tot je ze weghaalt; niets verdwijnt vanzelf van de plank, daarom zijn teksten handig als tekstblokken: een handtekening, een adres, een standaardantwoord. De plank houdt tot 100 items en 200 MB, en als hij vol is, zegt Haven dat in plaats van oudere items te verdringen. Laadt de plank van een tenant bijlagen alleen wanneer nodig, een instelling op de pagina Synchronisatie, dan blijven bestanden op de server tot je ze opent; zet een bestand vast om het op dit apparaat te houden, bijvoorbeeld voor een reis zonder verbinding.
 
-Achter de schermen is de plank een persoonlijke database in een van je tenants, de tenant die onder Bewaard in staat als je er meerdere hebt. Elk item is alleen voor jou versleuteld, dus collega's, beheerders noch de server kunnen het lezen, en de database synchroniseert zoals elke andere naar je andere apparaten: wat je op je laptop op de plank legt, ligt na de volgende synchronisatie op je telefoon. Verlaat een item de plank, omdat je het weghaalde of omdat zijn zeven dagen voorbij zijn, dan markeert Haven het niet alleen als verwijderd: het vraagt de server en je andere apparaten het definitief te wissen, zodat het ook niet in de documentgeschiedenis achterblijft. De pagina Synchronisatie toont de plank als een eigen bron, van de plank.
+Achter de schermen is de plank een persoonlijke database in een van je tenants, de tenant die onder Bewaard in staat als je er meerdere hebt. Elk item is alleen voor jou versleuteld, dus collega's, beheerders noch de server kunnen het lezen, en de database synchroniseert zoals elke andere naar je andere apparaten: wat je op je laptop op de plank legt, ligt na de volgende synchronisatie op je telefoon. Verlaat een item de plank, omdat je het weghaalde, dan markeert Haven het niet alleen als verwijderd: het vraagt de server en je andere apparaten het definitief te wissen, zodat het ook niet in de documentgeschiedenis achterblijft. De pagina Synchronisatie toont de plank van elke tenant als een eigen bron, van de plank, elk met een eigen instelling voor bijlagen.
 
 ### Van de ene app naar de andere sturen
 
@@ -660,7 +660,7 @@ Zwevend venster — een draaiende app getoond als venster dat boven de werkruimt
 
 App-lade — het paneel achter het pijlgreepje bovenaan het inhoudsgebied. Toont de Haven-schermen die je open hebt en de applicaties die op dat moment draaien, met boven beide een weg terug naar de werkruimte. Cmd+Shift+Space opent hem en Cmd+Shift+Enter brengt je terug naar de werkruimte; druk op Windows en Linux op Ctrl in plaats van Cmd.
 
-Plank — de plek in Haven voor bestanden en teksten die je even weglegt om ze in een andere app te gebruiken. Alleen voor jou versleuteld in een persoonlijke database en gesynchroniseerd naar je apparaten; items verdwijnen na zeven dagen, tenzij ze zijn vastgezet.
+Plank — de plek in Haven voor bestanden en teksten die je even weglegt om ze in een andere app te gebruiken. Alleen voor jou versleuteld in een persoonlijke database en gesynchroniseerd naar je apparaten; items blijven tot je ze weghaalt.
 
 Naar een app sturen — inhoud van de ene app aan de andere doorgeven, gekozen in de dialoog Naar een app sturen of door slepen en neerzetten. Haven start het doel als dat nodig is en vertelt het welke app de inhoud stuurde.
 

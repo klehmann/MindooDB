@@ -188,9 +188,9 @@ El botón Bandeja de la barra superior la abre y muestra cuántos elementos cont
 
 Sacar cosas es la otra mitad. Una app que quiere un archivo se lo pide a Haven, Mindoo Mail por ejemplo con De la bandeja al escribir un correo, y Haven muestra la bandeja para elegir, también las bandejas que tienes en tus otros tenants. Pegar desde la bandeja… hace lo mismo con los textos, y el texto se queda en la bandeja. En la propia bandeja puedes ver un elemento, guardarlo como archivo, copiar un texto o enviar un elemento a una app.
 
-Los elementos se quedan siete días y luego se van solos, salvo que los fijes. Los elementos fijados se quedan hasta que los quitas y nunca se desplazan para hacer sitio, por eso los textos fijados sirven como plantillas de texto: una firma, una dirección, una respuesta habitual. La bandeja admite hasta 100 elementos y 200 MB.
+Los elementos se quedan hasta que los quitas; nada sale de la bandeja por sí solo, por eso los textos sirven como plantillas de texto: una firma, una dirección, una respuesta habitual. La bandeja admite hasta 100 elementos y 200 MB, y cuando está llena Haven lo avisa en lugar de desplazar los elementos más antiguos. Si la bandeja de un tenant carga los adjuntos bajo demanda, un ajuste de la página Sincronización, los archivos se quedan en el servidor hasta que los abres; fija un archivo para conservarlo en este dispositivo, por ejemplo antes de un viaje sin conexión.
 
-Por dentro, la bandeja es una base de datos personal en uno de tus tenants, el que aparece en Guardada en si tienes varios. Cada elemento está cifrado solo para ti, así que ni los compañeros ni los administradores ni el servidor pueden leerlo, y la base de datos se sincroniza con tus otros dispositivos como cualquier otra: lo que dejas en la bandeja en el portátil está en tu teléfono tras la siguiente sincronización. Cuando un elemento sale de la bandeja, porque lo has quitado o porque han pasado sus siete días, Haven no se limita a marcarlo como borrado: pide al servidor y a tus otros dispositivos que lo purguen, para que tampoco quede en el historial del documento. La página Sincronización muestra la bandeja como origen propio, de la bandeja.
+Por dentro, la bandeja es una base de datos personal en uno de tus tenants, el que aparece en Guardada en si tienes varios. Cada elemento está cifrado solo para ti, así que ni los compañeros ni los administradores ni el servidor pueden leerlo, y la base de datos se sincroniza con tus otros dispositivos como cualquier otra: lo que dejas en la bandeja en el portátil está en tu teléfono tras la siguiente sincronización. Cuando un elemento sale de la bandeja, porque lo has quitado, Haven no se limita a marcarlo como borrado: pide al servidor y a tus otros dispositivos que lo purguen, para que tampoco quede en el historial del documento. La página Sincronización muestra la bandeja de cada tenant como origen propio, de la bandeja, cada una con su propio ajuste de adjuntos.
 
 ### Enviar de una app a otra
 
@@ -660,7 +660,7 @@ Ventana flotante — una app en ejecución mostrada como ventana que flota sobre
 
 Cajón de aplicaciones — el panel que hay detrás del tirador con la flecha en la parte de arriba del área de contenido. Lista las pantallas de Haven que tienes abiertas y las aplicaciones que se están ejecutando, con una vía de vuelta al espacio de trabajo sobre ambas. Cmd+Shift+Space lo abre y Cmd+Shift+Enter vuelve al espacio de trabajo; en Windows y Linux pulsa Ctrl en lugar de Cmd.
 
-Bandeja — el sitio de Haven para archivos y textos que dejas a un lado para llevarlos a otra app. Cifrada solo para ti en una base de datos personal y sincronizada con tus dispositivos; los elementos se van a los siete días salvo que los fijes.
+Bandeja — el sitio de Haven para archivos y textos que dejas a un lado para llevarlos a otra app. Cifrada solo para ti en una base de datos personal y sincronizada con tus dispositivos; los elementos se quedan hasta que los quitas.
 
 Enviar a una app — pasar contenido de una app a otra, eligiéndola en el diálogo Enviar a una app o arrastrando y soltando. Haven inicia el destino si hace falta y le dice qué app envió el contenido.
 

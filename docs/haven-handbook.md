@@ -188,9 +188,9 @@ The Shelf button in the top bar opens it and shows how many items it holds, and 
 
 Taking things off is the other half. An app that wants a file asks Haven, Mindoo Mail for example with From shelf when you write a mail, and Haven shows the shelf to pick from, including the shelves you keep in your other tenants. Paste from shelf… does the same for texts, and the text stays on the shelf. In the shelf itself you can view an item, save it as a file, copy a text, or send an item on to an app.
 
-Items stay for seven days and then leave on their own, unless you pin them. Pinned items stay until you remove them and are never pushed out to make room, which makes pinned texts handy as text modules: a signature, an address, a standard answer. The shelf holds up to 100 items and 200 MB.
+Items stay until you remove them; nothing leaves the shelf on its own, which makes texts handy as text modules: a signature, an address, a standard answer. The shelf holds up to 100 items and 200 MB, and when it is full Haven says so instead of pushing older items out. If a tenant's shelf loads attachments on demand, a setting on the Sync page, files stay on the server until you open them; pin a file to keep it on this device, for example before a trip without a connection.
 
-Behind the scenes, the shelf is a personal database in one of your tenants, the one shown under Kept in when you have several. Every item is encrypted for you alone, so neither teammates nor admins nor the server can read it, and the database syncs to your other devices like any other: what you put on the shelf on your laptop is on your phone after the next sync. When an item leaves the shelf, because you removed it or its seven days are up, Haven does not just mark it deleted: it asks the server and your other devices to purge it, so it does not linger in the document history either. The Sync page lists the shelf as a source of its own, from shelf.
+Behind the scenes, the shelf is a personal database in one of your tenants, the one shown under Kept in when you have several. Every item is encrypted for you alone, so neither teammates nor admins nor the server can read it, and the database syncs to your other devices like any other: what you put on the shelf on your laptop is on your phone after the next sync. When an item leaves the shelf, because you removed it, Haven does not just mark it deleted: it asks the server and your other devices to purge it, so it does not linger in the document history either. The Sync page lists each tenant's shelf as a source of its own, from shelf, each with its own attachment setting.
 
 ### Sending from one app to another
 
@@ -660,7 +660,7 @@ Overlay — a running app shown as a floating window over the Workspace and othe
 
 App Drawer — the panel behind the arrow handle at the top of the content area. Lists the Haven screens you have open and the applications currently running, with a way back to the Workspace above both. Cmd+Shift+Space opens it and Cmd+Shift+Enter returns to the Workspace; press Ctrl instead of Cmd on Windows and Linux.
 
-Shelf — Haven's place for files and texts you put aside to take into another app. Encrypted for you alone in a personal database and synced to your devices; items leave after seven days unless pinned.
+Shelf — Haven's place for files and texts you put aside to take into another app. Encrypted for you alone in a personal database and synced to your devices; items stay until you remove them.
 
 Send to an app — handing content from one app to another, chosen in the Send to an app dialog or by drag and drop. Haven starts the target if needed and tells it which app sent the content.
 
