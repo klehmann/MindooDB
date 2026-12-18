@@ -1115,6 +1115,89 @@ tools, its context and its embedded components. Tool results are opaque to
 Haven, so an app that maps several tenants is hidden as a whole as soon as one
 of them forbids agents — another reason to keep mappings narrow.
 
+### 8.6 Approve an exact state of a document
+
+Approvals, sign-offs and editorial releases need to say *which* state someone
+approved. A timestamp cannot: an edit made offline before the approval can sync
+in afterwards, and Automerge merges it into the live document as if it had
+always been there. Pin the state with its **version** instead. Every document
+the App SDK returns carries `version`, an opaque string that names exactly that
+state, including which edits from other devices it contains.
+
+**1. Store the approval in a document of its own.** Writing the approval into
+the approved document creates a new state, so the approval never matches the
+current one again. A separate document leaves the approved content untouched,
+can carry its own access rules (reviewers write approvals, authors write text)
+and is easy to query ("all open approvals"). Its shape is the app's: the SDK
+prescribes no field names.
+
+**2. Pin the version the reviewer saw.** Take `version` from the document object
+the UI rendered (the `get`, `update` or live result), not from a fresh read when
+the button is pressed — that could be a state the reviewer never saw.
+
+```typescript
+import { captureDocumentVersion } from "mindoodb-app-sdk";
+
+const captured = await captureDocumentVersion(shownArticle); // the object on screen
+await db.documents.create({
+  set: {
+    form: MindooDBAppValue.atomic("approval"),
+    articleId: MindooDBAppValue.atomic(captured.docId),
+    approvedVersion: MindooDBAppValue.atomic(captured.version),
+    decision: MindooDBAppValue.atomic("approved"),
+  },
+  // Same readers as the article: the approval says what the article contains.
+  decryptionKeyId: captured.decryptionKeyId,
+});
+```
+
+**3. Check an approval against the document.**
+
+```typescript
+const relation = await db.documents.compareVersions(articleId, approval.approvedVersion);
+// "equal":   nothing changed since the approval
+// "before":  changed since; changesSince tells who, when and what
+// "unknown": this device cannot resolve the version yet (not synced) — show
+//            "checking", do not treat the approval as invalid
+const since = await db.documents.changesSince(articleId, approval.approvedVersion, {
+  details: true, // touched fields + AI-agent mark; decrypts every change, so only for display
+});
+for (const change of since.changes) {
+  // change.concurrent: written without the approved state — an edit made in
+  // parallel and merged in later, typically one the reviewer never saw
+}
+```
+
+**4. Publish the approved state, not the live document.**
+`documents.getAtVersion(articleId, version)` replays only the changes the
+version contains. A late parallel edit stays visible in the live document and
+in `changesSince`, but never enters what you publish.
+
+**5. Judge deadlines by witness time.** Each change in `changesSince` has
+`timestamp` (the author's clock, which an offline device controls) and
+`receivedAt` (signed by the witnessing server when the change first reached
+it, absent until then). Changes received after the deadline are listed and
+ignored, not hidden ([§7.4](#74-design-for-the-offline-clock)).
+
+**6. Take the approver from the signed revision.** The author of the approval
+document's revision is cryptographically attributed (`listHistory`,
+`identityLabel`); a typed `user` field is a claim anyone with write access can
+make. When an approval must hold up outside the app, let the user sign it with
+`db.identity.signStatement`.
+
+**7. Optionally keep a copy for quick access.** `captured.data` and
+`captured.contentHash` can go into the approval document (encrypted with the
+article's key, see step 2), so the approved text opens without replaying
+history. `verifyCapturedVersion(db.documents, captured)` proves later that the
+copy still is the state its version names.
+
+Do not store `heads` or revision ids for this: `heads` are internal merge
+handles that `getAtVersion` does not accept, and a revision id names one change,
+not a state with parallel branches. Never parse a version; compare versions
+only with `compareVersions` (equal strings do mean equal states). The history
+calls need the `history` capability; on hosts predating document versions
+`version` is absent, so disable the approve action instead of failing.
+
 ---
 
 ## 9. Semantics and Invariants
@@ -1252,6 +1335,10 @@ Protocol](network-sync-protocol.md).
 - [ ] Typed fields use `MindooDBAppValue` on every write, and timestamps are
       read as ISO 8601 strings.
 - [ ] The registration grants the narrowest capability set that works.
+- [ ] Approvals and releases store the `version` the user had on screen, in a
+      separate document encrypted like the approved one, and publish
+      `getAtVersion` rather than the live document
+      ([§8.6](#86-approve-an-exact-state-of-a-document)).
 - [ ] Views that must not expose documents use view-only mappings (created
       automatically on view import). `documents.get` on those logical ids must
       fail — see
