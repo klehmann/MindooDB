@@ -1401,9 +1401,12 @@ any configured policy and even while the master switch is on.
   calendar; depositors deliver invitation requests, `cinv_` ids) and `mcon_`
   (contacts; nobody deposits), `mshare_` (things the person shares with
   guests outside the tenant; a read guest ticket opens one document there,
-  §6.14) and `mshelf_` (Haven's shelf: files and texts the person puts aside
+  §6.14), `mshelf_` (Haven's shelf: files and texts the person puts aside
   to take into another app on any of their devices; taken-off and expired
-  items are removed with a purge request; nobody deposits)
+  items are removed with a purge request; nobody deposits) and `majob_`
+  (background jobs of Haven's built-in assistant with the worker's
+  transcript, so a job can be followed and resumed on another device;
+  deleted jobs are removed with a purge request; nobody deposits)
   (`BUILTIN_PERSONAL_DATABASE_PREFIXES`). The
   tenant default policy can add more with `personalDatabasePrefixes`
   (`["notes_"]`); adding one only ever makes databases more private. A prefix
