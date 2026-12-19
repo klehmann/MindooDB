@@ -143,6 +143,9 @@ export interface BuiltinWriteDecision {
  * `mshelf_` — Haven's shelf ("Ablage"): files and texts the person puts aside
  *   to take into another app, on all their devices. Items expire after a few
  *   days and are purged (purge request) when taken off; nobody deposits.
+ * `majob_` — background jobs of Haven's built-in assistant: each job's state,
+ *   steps and the worker's transcript, so a job can be followed and resumed on
+ *   the person's other devices. Deleted jobs are purged; nobody deposits.
  *
  * Mailbox, calendar, contacts and outbox can be delegated to colleagues by the
  * owner's `pbox_` record in `userdirectory` (personalShares.ts).
@@ -155,6 +158,7 @@ export const BUILTIN_PERSONAL_DATABASE_PREFIXES = [
   "mcon_",
   "mshare_",
   "mshelf_",
+  "majob_",
 ] as const;
 
 /**
