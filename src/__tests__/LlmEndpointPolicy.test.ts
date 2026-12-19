@@ -13,7 +13,12 @@ import {
 import { KeyBag } from "../core/keys/KeyBag";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 import { parseLlmEndpointPolicy, parsePolicyDoc } from "../core/accesscontrol/directoryProjection";
-import { validateAccessPolicy, validateAclRule, validateLlmEndpointPolicy } from "../core/accesscontrol/types";
+import {
+  validateAccessPolicy,
+  validateAclRule,
+  validateLlmEndpointPolicy,
+  validateLlmVoicePolicy,
+} from "../core/accesscontrol/types";
 
 /**
  * Language-model endpoint policy: the `llm` block of the tenant default policy
@@ -85,6 +90,57 @@ describe("parseLlmEndpointPolicy / validateLlmEndpointPolicy", () => {
     expect(() => validateLlmEndpointPolicy({ denyUse: 1 })).toThrow(/denyUse must be a boolean/);
   });
 
+  it("parses the voice part leniently and keeps it in the llm block", () => {
+    expect(
+      parseLlmEndpointPolicy({
+        voice: {
+          allowedProviders: [" openai-live ", "Gemini Live", 3, "gemini-live"],
+          allowedEndpoints: ["https://eu.api.openai.com/*", ""],
+          allowedRegions: ["eu", "EU", "x"],
+          localOnly: true,
+          denyUse: "no",
+        },
+      }),
+    ).toEqual({
+      voice: {
+        allowedProviders: ["openai-live", "gemini-live"],
+        allowedEndpoints: ["https://eu.api.openai.com/*"],
+        allowedRegions: ["eu"],
+        localOnly: true,
+      },
+    });
+    expect(parseLlmEndpointPolicy({ voice: [] })).toEqual({});
+    expect(parseLlmEndpointPolicy({ voice: {} })).toEqual({ voice: {} });
+  });
+
+  it("validates the voice part before it is written", () => {
+    expect(() =>
+      validateLlmEndpointPolicy({
+        voice: {
+          allowedProviders: ["openai-live", "local"],
+          allowedEndpoints: ["https://eu.api.openai.com/*"],
+          allowedRegions: ["eu", "local"],
+          localOnly: false,
+          denyUse: true,
+        },
+      }),
+    ).not.toThrow();
+    expect(() => validateLlmEndpointPolicy({ voice: { allowedProviders: [] } })).not.toThrow();
+    expect(() => validateLlmVoicePolicy("x")).toThrow(/must be an object/);
+    expect(() => validateLlmVoicePolicy({ languages: [] })).toThrow(/not a known field/);
+    expect(() => validateLlmVoicePolicy({ allowedProviders: ["Open AI"] })).toThrow(/provider kind/);
+    expect(() => validateLlmVoicePolicy({ allowedRegions: ["europe-west4"] })).toThrow(/region token/);
+    expect(() => validateLlmVoicePolicy({ allowedEndpoints: ["wss://x"] })).toThrow(/http\(s\)/);
+    expect(() => validateLlmVoicePolicy({ localOnly: "yes" })).toThrow(/localOnly must be a boolean/);
+    expect(() => validateLlmVoicePolicy({ denyUse: 1 })).toThrow(/denyUse must be a boolean/);
+  });
+
+  it("requires llm_voice rules to be tenant-wide and content-free", () => {
+    const base = { type: "llm_voice" as const, action: "allow" as const, users_hashes: ["$everyone"] };
+    expect(() => validateAclRule({ ...base, dbid: "*" })).not.toThrow();
+    expect(() => validateAclRule({ ...base, dbid: "main" })).toThrow(/llm_voice rules are tenant-wide/);
+  });
+
   it("requires llm_use rules to be tenant-wide and content-free", () => {
     const base = { type: "llm_use" as const, action: "allow" as const, users_hashes: ["$everyone"] };
     expect(() => validateAclRule({ ...base, dbid: "*" })).not.toThrow();
@@ -108,8 +164,14 @@ describe("tenant LLM endpoint policy (directory round trip)", () => {
   type AclDirectory = Awaited<ReturnType<MindooTenant["openDirectory"]>> & {
     setDefaultAccessPolicy(policy: Record<string, unknown>, key: string, password: string): Promise<unknown>;
     setDatabaseAccessPolicy(dbid: string, policy: Record<string, unknown>, key: string, password: string): Promise<unknown>;
-    getLlmEndpointPolicy(): Promise<{ allowedEndpoints?: string[]; defaultEndpoint?: string; denyUse?: boolean } | null>;
+    getLlmEndpointPolicy(): Promise<{
+      allowedEndpoints?: string[];
+      defaultEndpoint?: string;
+      denyUse?: boolean;
+      voice?: Record<string, unknown>;
+    } | null>;
     canUseLlm(): Promise<{ allowed: boolean; matchedRuleId?: string }>;
+    canUseVoice(): Promise<{ allowed: boolean; matchedRuleId?: string; reason?: string }>;
     createAccessRule(
       rule: { ruleId: string; type: string; dbid?: string; action?: "allow" | "deny"; usernames?: string[]; groups?: string[] },
       key: string,
@@ -276,6 +338,49 @@ describe("tenant LLM endpoint policy (directory round trip)", () => {
           adminPassword,
         ),
       ).rejects.toThrow(/tenant-wide/);
+    }, 90000);
+  });
+
+  describe("llm.voice (the assistant's voice mode)", () => {
+    const memberName = "CN=member/O=llm";
+
+    it("round-trips the voice part", async () => {
+      const d = await dir();
+      const voice = { allowedProviders: ["openai-live"], allowedRegions: ["eu"], localOnly: false };
+      await d.setDefaultAccessPolicy({ llm: { voice } }, admin.userSigningKeyPair.privateKey, adminPassword);
+      expect(await d.getLlmEndpointPolicy()).toEqual({ voice });
+      await expect(
+        d.setDefaultAccessPolicy(
+          { llm: { voice: { allowedRegions: ["Europe"] } } },
+          admin.userSigningKeyPair.privateKey,
+          adminPassword,
+        ),
+      ).rejects.toThrow(/region token/);
+    }, 90000);
+
+    it("needs the assistant itself, and voice.denyUse plus llm_voice rules decide on top", async () => {
+      const d = await dir();
+      expect((await d.canUseVoice()).allowed).toBe(true);
+      await d.setDefaultAccessPolicy(
+        { llm: { voice: { denyUse: true } } },
+        admin.userSigningKeyPair.privateKey,
+        adminPassword,
+      );
+      expect(await d.canUseVoice()).toMatchObject({ allowed: false, reason: "denied by baseline policy for llm_voice" });
+      expect((await d.canUseLlm()).allowed).toBe(true);
+      await d.createAccessRule(
+        { ruleId: "voice-member", type: "llm_voice", action: "allow", usernames: [memberName] },
+        admin.userSigningKeyPair.privateKey,
+        adminPassword,
+      );
+      expect(await d.canUseVoice()).toMatchObject({ allowed: true, matchedRuleId: "voice-member" });
+      // Denied the assistant: denied its voice too, whatever llm_voice says.
+      await d.createAccessRule(
+        { ruleId: "llm-deny", type: "llm_use", action: "deny", usernames: [memberName] },
+        admin.userSigningKeyPair.privateKey,
+        adminPassword,
+      );
+      expect(await d.canUseVoice()).toMatchObject({ allowed: false, matchedRuleId: "llm-deny" });
     }, 90000);
   });
 });

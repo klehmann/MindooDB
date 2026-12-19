@@ -36,6 +36,11 @@ export const ACCESS_CONTROL_FORM = "accesscontrol" as const;
  * rules are tenant-wide (`dbid` must be `"*"`), carry no `withfields`, and are
  * evaluated by {@link evaluateLlmUse}, independent of the master switch. Like
  * the rest of the `llm` block it is client-enforced.
+ *
+ * `llm_voice` works the same way for the assistant's **voice mode** (talking
+ * to a realtime voice model): tenant-wide, no `withfields`, baseline
+ * `llm.voice.denyUse`, evaluated by {@link evaluateLlmVoice}. It comes on top
+ * of `llm_use`: a user who may not use the assistant may not talk to it either.
  */
 export type RuleType =
   | "doc_create"
@@ -46,7 +51,8 @@ export type RuleType =
   | "doc_read"
   | "doc_read_all"
   | "doc_deposit"
-  | "llm_use";
+  | "llm_use"
+  | "llm_voice";
 
 /** All valid {@link RuleType} values, for validation and iteration. */
 export const RULE_TYPES: readonly RuleType[] = [
@@ -59,6 +65,7 @@ export const RULE_TYPES: readonly RuleType[] = [
   "doc_read_all",
   "doc_deposit",
   "llm_use",
+  "llm_voice",
 ];
 
 /**
@@ -529,6 +536,43 @@ export interface LlmEndpointPolicy {
    * is exempt.
    */
   denyUse?: boolean;
+  /** The assistant's voice mode (realtime voice models), see {@link LlmVoicePolicy}. */
+  voice?: LlmVoicePolicy;
+}
+
+/**
+ * The `voice` part of the `llm` block: where and how members may talk to a
+ * realtime voice model with this tenant's data (§6.9). Everything is
+ * client-enforced, like the rest of the block. Absent fields restrict nothing.
+ */
+export interface LlmVoicePolicy {
+  /**
+   * Voice providers clients may use, by kind (lowercase letters, digits and
+   * `-`, e.g. `"openai-live"`, `"gemini-live"`, `"gemini-duplex"`, `"local"`).
+   * An empty array switches the voice mode off; absent allows any.
+   */
+  allowedProviders?: string[];
+  /**
+   * Endpoint patterns for voice models, same syntax as `allowedEndpoints`.
+   * Absent means `llm.allowedEndpoints` applies to voice endpoints too.
+   */
+  allowedEndpoints?: string[];
+  /**
+   * Where speech may be processed: region tokens such as `"eu"` or `"us"`
+   * (lowercase letters, 2–12 characters). A client sends speech only to an
+   * endpoint it can attribute to one of these regions (e.g. OpenAI's EU
+   * data-residency host); `"local"` is a region of its own (this device or
+   * the local network). Absent allows any.
+   */
+  allowedRegions?: string[];
+  /** Only local speech processing (local recognition and synthesis); no cloud voice model. */
+  localOnly?: boolean;
+  /**
+   * Baseline for `llm_voice` rules: when true, members may not use the voice
+   * mode with this tenant's data unless an `llm_voice` allow rule matches
+   * them. The tenant admin is exempt.
+   */
+  denyUse?: boolean;
 }
 
 /**
@@ -632,12 +676,13 @@ export const DEFAULT_POLICY_DEFAULTS: Required<
 
 /**
  * Map a database-scoped {@link RuleType} to the policy `deny<Op>` field that
- * gates it. `llm_use` is not listed: its baseline is `llm.denyUse` (§6.9).
+ * gates it. `llm_use` and `llm_voice` are not listed: their baselines are
+ * `llm.denyUse` and `llm.voice.denyUse` (§6.9).
  * Neither is `doc_deposit`: it has no baseline flag and is always denied
  * unless an allow rule grants it (§6.10).
  */
 export const RULE_TYPE_TO_DENY_FIELD: Record<
-  Exclude<RuleType, "llm_use" | "doc_read_all" | "doc_deposit">,
+  Exclude<RuleType, "llm_use" | "llm_voice" | "doc_read_all" | "doc_deposit">,
   keyof typeof DEFAULT_POLICY_DEFAULTS
 > = {
   doc_create: "denyDocCreate",
@@ -932,12 +977,12 @@ export function validateAclRule(rule: {
   }
   // `llm_use` is a tenant-wide decision about the assistant (§6.9), not about
   // a database or its documents.
-  if (rule.type === "llm_use") {
+  if (rule.type === "llm_use" || rule.type === "llm_voice") {
     if (rule.dbid !== "*") {
-      throw new Error('llm_use rules are tenant-wide and require dbid "*"');
+      throw new Error(`${rule.type} rules are tenant-wide and require dbid "*"`);
     }
     if ((rule.withfields?.length ?? 0) > 0) {
-      throw new Error("llm_use rules cannot use `withfields`");
+      throw new Error(`${rule.type} rules cannot use \`withfields\``);
     }
   }
   for (const clause of rule.withfields ?? []) {
@@ -1263,37 +1308,82 @@ export function isValidLlmEndpointUrl(value: string): boolean {
   );
 }
 
+/** A voice provider kind or region token as `llm.voice` takes them. */
+export const LLM_VOICE_PROVIDER_PATTERN = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export const LLM_VOICE_REGION_PATTERN = /^[a-z]{2,12}$/;
+const LLM_VOICE_LIST_MAX = 50;
+
+function validateLlmEndpointPatterns(field: string, patterns: unknown): void {
+  if (!Array.isArray(patterns)) {
+    throw new Error(`${field} must be an array of URL patterns`);
+  }
+  if (patterns.length > LLM_ALLOWED_ENDPOINTS_MAX) {
+    throw new Error(`${field} may list at most ${LLM_ALLOWED_ENDPOINTS_MAX} patterns`);
+  }
+  for (const pattern of patterns) {
+    if (
+      typeof pattern !== "string" ||
+      pattern.length > LLM_ENDPOINT_PATTERN_MAX_LENGTH ||
+      // `*` alone allows every endpoint (an explicit "no restriction").
+      (pattern !== "*" && !/^https?:\/\/[^\s]+$/i.test(pattern))
+    ) {
+      throw new Error(`${field} entry "${String(pattern)}" must be * or an http(s) URL pattern without spaces`);
+    }
+  }
+}
+
+function validateTokenList(field: string, value: unknown, pattern: RegExp, what: string): void {
+  if (!Array.isArray(value)) {
+    throw new Error(`${field} must be an array of ${what}`);
+  }
+  if (value.length > LLM_VOICE_LIST_MAX) {
+    throw new Error(`${field} may list at most ${LLM_VOICE_LIST_MAX} entries`);
+  }
+  for (const entry of value) {
+    if (typeof entry !== "string" || !pattern.test(entry)) {
+      throw new Error(`${field} entry "${String(entry)}" is not a valid ${what.replace(/s$/, "")}`);
+    }
+  }
+}
+
+/** Validate the `voice` part of the `llm` block. Throws on violation. */
+export function validateLlmVoicePolicy(voice: unknown): void {
+  if (typeof voice !== "object" || voice === null || Array.isArray(voice)) {
+    throw new Error("llm.voice must be an object");
+  }
+  const known = ["allowedProviders", "allowedEndpoints", "allowedRegions", "localOnly", "denyUse"];
+  for (const key of Object.keys(voice)) {
+    if (!known.includes(key)) throw new Error(`llm.voice.${key} is not a known field`);
+  }
+  const { allowedProviders, allowedEndpoints, allowedRegions, localOnly, denyUse } = voice as LlmVoicePolicy;
+  if (allowedProviders !== undefined) {
+    validateTokenList("llm.voice.allowedProviders", allowedProviders, LLM_VOICE_PROVIDER_PATTERN, "provider kinds");
+  }
+  if (allowedEndpoints !== undefined) validateLlmEndpointPatterns("llm.voice.allowedEndpoints", allowedEndpoints);
+  if (allowedRegions !== undefined) {
+    validateTokenList("llm.voice.allowedRegions", allowedRegions, LLM_VOICE_REGION_PATTERN, "region tokens");
+  }
+  if (localOnly !== undefined && typeof localOnly !== "boolean") {
+    throw new Error("llm.voice.localOnly must be a boolean");
+  }
+  if (denyUse !== undefined && typeof denyUse !== "boolean") {
+    throw new Error("llm.voice.denyUse must be a boolean");
+  }
+}
+
 /** Validate the `llm` block of a policy before it is written. Throws on violation. */
 export function validateLlmEndpointPolicy(llm: unknown): void {
   if (typeof llm !== "object" || llm === null || Array.isArray(llm)) {
     throw new Error("llm must be an object");
   }
-  const { allowedEndpoints, defaultEndpoint, denyUse } = llm as LlmEndpointPolicy;
+  const { allowedEndpoints, defaultEndpoint, denyUse, voice } = llm as LlmEndpointPolicy;
   for (const key of Object.keys(llm)) {
-    if (key !== "allowedEndpoints" && key !== "defaultEndpoint" && key !== "denyUse") {
+    if (key !== "allowedEndpoints" && key !== "defaultEndpoint" && key !== "denyUse" && key !== "voice") {
       throw new Error(`llm.${key} is not a known field`);
     }
   }
-  if (allowedEndpoints !== undefined) {
-    if (!Array.isArray(allowedEndpoints)) {
-      throw new Error("llm.allowedEndpoints must be an array of URL patterns");
-    }
-    if (allowedEndpoints.length > LLM_ALLOWED_ENDPOINTS_MAX) {
-      throw new Error(`llm.allowedEndpoints may list at most ${LLM_ALLOWED_ENDPOINTS_MAX} patterns`);
-    }
-    for (const pattern of allowedEndpoints) {
-      if (
-        typeof pattern !== "string" ||
-        pattern.length > LLM_ENDPOINT_PATTERN_MAX_LENGTH ||
-        // `*` alone allows every endpoint (an explicit "no restriction").
-        (pattern !== "*" && !/^https?:\/\/[^\s]+$/i.test(pattern))
-      ) {
-        throw new Error(
-          `llm.allowedEndpoints entry "${String(pattern)}" must be * or an http(s) URL pattern without spaces`,
-        );
-      }
-    }
-  }
+  if (allowedEndpoints !== undefined) validateLlmEndpointPatterns("llm.allowedEndpoints", allowedEndpoints);
+  if (voice !== undefined) validateLlmVoicePolicy(voice);
   if (defaultEndpoint !== undefined) {
     if (typeof defaultEndpoint !== "string" || !isValidLlmEndpointUrl(defaultEndpoint)) {
       throw new Error(
