@@ -145,6 +145,7 @@ import {
   RuleType,
   WithFieldClause,
   LlmEndpointPolicy,
+  LlmVoicePolicy,
   MediaGatewayPolicy,
   EventGatewayPolicy,
   aclRuleDocId,
@@ -180,7 +181,7 @@ import {
   aclDocHistoryPurgeDocId,
   validateDocHistoryPurge,
 } from "./accesscontrol/types";
-import { IdentitySet, evaluateAccess, evaluateLlmUse } from "./accesscontrol/evaluate";
+import { IdentitySet, evaluateAccess, evaluateLlmUse, evaluateLlmVoice } from "./accesscontrol/evaluate";
 import { AccessDecision, normalizeAclGroupName } from "./accesscontrol/types";
 import { RSAEncryption } from "./crypto/RSAEncryption";
 import { decryptEncryptedField, encryptEncryptedField } from "./crypto/encryptedFields";
@@ -3390,7 +3391,26 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       ...(policy.llm.allowedEndpoints ? { allowedEndpoints: [...policy.llm.allowedEndpoints] } : {}),
       ...(policy.llm.defaultEndpoint ? { defaultEndpoint: policy.llm.defaultEndpoint } : {}),
       ...(policy.llm.denyUse !== undefined ? { denyUse: policy.llm.denyUse } : {}),
+      ...(policy.llm.voice ? { voice: copyVoicePolicy(policy.llm.voice) } : {}),
     };
+  }
+
+  /**
+   * Whether the current user may use the assistant's voice mode with this
+   * tenant's data (`llm_voice` rules over the `llm.voice.denyUse` baseline, on
+   * top of {@link canUseLlm}), at the directory head. The tenant admin is
+   * always allowed. Independent of the master switch. Client-enforced.
+   */
+  async canUseVoice(): Promise<AccessDecision> {
+    const currentUser = await this.tenant.getCurrentUserId();
+    if (await this.isAdminKeyNow(currentUser.userSigningPublicKey)) {
+      return { allowed: true, reason: "tenant admin", tier: "tier1" };
+    }
+    const node = await this.getDirectoryStateAt(Number.MAX_SAFE_INTEGER);
+    const identity = await this.identitySetForSigningKey(currentUser.userSigningPublicKey, node, {
+      isAuthor: false,
+    });
+    return evaluateLlmVoice({ identity, node });
   }
 
   /**
@@ -7593,4 +7613,15 @@ function base64UrlNoPad(bytes: Uint8Array): string {
   let binary = "";
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** A copy of the `voice` part, so callers cannot change the cached head. */
+function copyVoicePolicy(voice: LlmVoicePolicy): LlmVoicePolicy {
+  return {
+    ...(voice.allowedProviders ? { allowedProviders: [...voice.allowedProviders] } : {}),
+    ...(voice.allowedEndpoints ? { allowedEndpoints: [...voice.allowedEndpoints] } : {}),
+    ...(voice.allowedRegions ? { allowedRegions: [...voice.allowedRegions] } : {}),
+    ...(voice.localOnly !== undefined ? { localOnly: voice.localOnly } : {}),
+    ...(voice.denyUse !== undefined ? { denyUse: voice.denyUse } : {}),
+  };
 }

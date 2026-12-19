@@ -4770,6 +4770,15 @@ export interface MindooTenantDirectory {
   canUseLlm?(): Promise<AccessDecision>;
 
   /**
+   * Whether the current user may use the assistant's voice mode with this
+   * tenant's data (`llm_voice` rules over the `llm.voice.denyUse` baseline, on
+   * top of `canUseLlm`). The tenant admin is always allowed. Client-enforced.
+   *
+   * Optional capability: implementations that predate this policy may omit it.
+   */
+  canUseVoice?(): Promise<AccessDecision>;
+
+  /**
    * The tenant-wide storage-format floor: the trusted-time cutoff (ms since
    * epoch) at/after which a store entry MUST carry the v2 metadata-binding
    * author signature, or `undefined` when no floor is configured. Read from the

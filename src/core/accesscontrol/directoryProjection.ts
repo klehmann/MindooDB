@@ -10,6 +10,9 @@ import {
   AclRuleDoc,
   DefaultAccessPolicyDoc,
   LlmEndpointPolicy,
+  LlmVoicePolicy,
+  LLM_VOICE_PROVIDER_PATTERN,
+  LLM_VOICE_REGION_PATTERN,
   MediaGatewayPolicy,
   EventGatewayPolicy,
   EVENT_GATEWAY_POLICY_FIELDS,
@@ -143,6 +146,39 @@ export function parseLlmEndpointPolicy(value: unknown): LlmEndpointPolicy | unde
   if (typeof raw.denyUse === "boolean") {
     result.denyUse = raw.denyUse;
   }
+  const voice = parseLlmVoicePolicy(raw.voice);
+  if (voice) {
+    result.voice = voice;
+  }
+  return result;
+}
+
+function stringList(value: unknown, keep: (entry: string) => boolean): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value
+    .filter((entry): entry is string => typeof entry === "string")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0 && keep(entry));
+}
+
+/**
+ * Parse the `voice` part of the `llm` block. Malformed members are dropped; an
+ * object without usable members still counts as present (and restricts nothing).
+ */
+export function parseLlmVoicePolicy(value: unknown): LlmVoicePolicy | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  const raw = value as Record<string, unknown>;
+  const result: LlmVoicePolicy = {};
+  const providers = stringList(raw.allowedProviders, (entry) => LLM_VOICE_PROVIDER_PATTERN.test(entry));
+  if (providers) result.allowedProviders = providers;
+  const endpoints = stringList(raw.allowedEndpoints, () => true);
+  if (endpoints) result.allowedEndpoints = endpoints;
+  const regions = stringList(raw.allowedRegions, (entry) => LLM_VOICE_REGION_PATTERN.test(entry));
+  if (regions) result.allowedRegions = regions;
+  if (typeof raw.localOnly === "boolean") result.localOnly = raw.localOnly;
+  if (typeof raw.denyUse === "boolean") result.denyUse = raw.denyUse;
   return result;
 }
 

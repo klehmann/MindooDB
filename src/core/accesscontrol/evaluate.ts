@@ -104,6 +104,9 @@ export function evaluateAccess(input: EvaluateAccessInput): AccessDecision {
   if (op === "llm_use") {
     return evaluateLlmUse({ identity, node });
   }
+  if (op === "llm_voice") {
+    return evaluateLlmVoice({ identity, node });
+  }
   // `doc_read_all` only matters in a `docReadScope: "own"` database (§6.12).
   if (op === "doc_read_all") {
     return evaluateDocReadAll({ dbid, identity, node });
@@ -209,8 +212,28 @@ export function evaluateAccess(input: EvaluateAccessInput): AccessDecision {
  * default policy exists, so a deny rule alone is enough.
  */
 export function evaluateLlmUse(input: { identity: IdentitySet; node: DirectoryStateNode }): AccessDecision {
+  return evaluateTenantWideRule("llm_use", input.node.defaultPolicy?.llm?.denyUse === true, input);
+}
+
+/**
+ * Whether the acting user may use the assistant's voice mode with this
+ * tenant's data (`llm_voice`, docs/accesscontrol.md §6.9). Same shape as
+ * {@link evaluateLlmUse} with the baseline `llm.voice.denyUse`; it comes on
+ * top of `llm_use`: a user denied the assistant is denied its voice mode too.
+ */
+export function evaluateLlmVoice(input: { identity: IdentitySet; node: DirectoryStateNode }): AccessDecision {
+  const use = evaluateLlmUse(input);
+  if (!use.allowed) return use;
+  return evaluateTenantWideRule("llm_voice", input.node.defaultPolicy?.llm?.voice?.denyUse === true, input);
+}
+
+function evaluateTenantWideRule(
+  type: "llm_use" | "llm_voice",
+  baselineDenied: boolean,
+  input: { identity: IdentitySet; node: DirectoryStateNode },
+): AccessDecision {
   const { identity, node } = input;
-  const rules = (node.rulesByType.get("llm_use") ?? []).filter(
+  const rules = (node.rulesByType.get(type) ?? []).filter(
     (r) => r.dbid === "*" && (r.withfields?.length ?? 0) === 0 && intersects(r.users_hashes, identity.hashes)
   );
   const denyRule = rules.find((r) => r.action === "deny");
@@ -221,9 +244,9 @@ export function evaluateLlmUse(input: { identity: IdentitySet; node: DirectorySt
   if (allowRule) {
     return allow(`allowed by rule ${allowRule.ruleId}`, "tier1", allowRule.ruleId);
   }
-  return node.defaultPolicy?.llm?.denyUse === true
-    ? deny("denied by baseline policy for llm_use", "tier1")
-    : allow("allowed by baseline policy for llm_use", "tier1");
+  return baselineDenied
+    ? deny(`denied by baseline policy for ${type}`, "tier1")
+    : allow(`allowed by baseline policy for ${type}`, "tier1");
 }
 
 /**

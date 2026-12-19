@@ -560,7 +560,8 @@ type RuleType =
   | "doc_undelete" | "doc_snapshot"
   | "doc_read"   // database-level read/sync gate (section 6.8); dbid-scoped, no withfields
   | "doc_read_all" // reads every document of a docReadScope "own" database (section 6.12); no withfields
-  | "llm_use";   // may use an AI assistant with this tenant's data (section 6.9); dbid "*", no withfields
+  | "llm_use"    // may use an AI assistant with this tenant's data (section 6.9); dbid "*", no withfields
+  | "llm_voice"; // may use the assistant's voice mode with this tenant's data (section 6.9); dbid "*", no withfields
 
 type Operator =
   | "equals" | "notEquals"
@@ -1143,6 +1144,22 @@ llm?: {
   /** Baseline for llm_use rules: true = members may not use the assistant with
    *  this tenant's data unless an llm_use allow rule matches them. */
   denyUse?: boolean;
+  /** The assistant's voice mode (realtime voice models), see below. */
+  voice?: {
+    /** Provider kinds, e.g. "openai-live", "gemini-live", "gemini-duplex",
+     *  "local". [] switches voice off; absent allows any. */
+    allowedProviders?: string[];
+    /** Endpoint patterns for voice models (same syntax as allowedEndpoints);
+     *  absent = llm.allowedEndpoints applies to them too. */
+    allowedEndpoints?: string[];
+    /** Where speech may be processed: region tokens ("eu", "us", "local").
+     *  Absent allows any. */
+    allowedRegions?: string[];
+    /** Only local speech processing; no cloud voice model. */
+    localOnly?: boolean;
+    /** Baseline for llm_voice rules (like denyUse for llm_use). */
+    denyUse?: boolean;
+  };
 }
 ```
 
@@ -1194,6 +1211,31 @@ a language model at all. It follows the same pattern as the database read gate
   are listed as `hidden`. A tenant counts as allowed only once its policy has
   been read. The built-in assistant starts a conversation over when a tenant
   whose data it may already hold forbids agents.
+
+**Voice mode (`llm.voice`, `llm_voice`).** Talking to the assistant sends the
+user's voice, not only text, to a realtime voice model (OpenAI GPT-Live, Gemini
+Live …), often of another provider than the chat model. The `voice` part lets an
+admin decide that separately:
+
+- `allowedProviders`: the provider kinds a client may use (lowercase letters,
+  digits and `-`). `[]` switches the voice mode off for this tenant's data.
+- `allowedEndpoints`: endpoint patterns for voice models; without it, the
+  general `allowedEndpoints` apply to voice endpoints too.
+- `allowedRegions`: region tokens (2–12 lowercase letters) such as `"eu"`. A
+  client sends speech only to an endpoint it can attribute to one of them, for
+  example OpenAI's EU data-residency host for `"eu"`; one it cannot attribute
+  counts as not allowed. `"local"` stands for this device and the local network.
+- `localOnly`: only local speech processing (local recognition and synthesis),
+  no cloud voice model.
+- **Who** may use the voice mode: `llm_voice` rules over the baseline
+  `voice.denyUse`, exactly like `llm_use` (tenant-wide, no `withfields`, deny
+  overrides allow, admin exempt). It comes on top of `llm_use`: a user who may
+  not use the assistant may not talk to it either. Read with
+  `MindooTenantDirectory.canUseVoice()` (`evaluateLlmVoice`).
+- Validated with `validateLlmVoicePolicy` as part of `validateLlmEndpointPolicy`;
+  read leniently (malformed entries dropped). Client-enforced like the rest of
+  the block; older clients ignore it, older MindooDB versions refuse to write it
+  (unknown field `llm.voice`).
 
 ### 6.9a Media gateway for calls (`media`)
 
