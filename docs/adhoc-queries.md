@@ -696,6 +696,32 @@ Hosted apps reach it as `db.documents.aggregate()` (SDK) → `documents.aggregat
 RPC → `db.aggregate()`; the host caps `limit` at 1000 groups, `groupBy` at 4
 fields and `totals` at 16.
 
+### Past states: `asOf` and `compareAt()`
+
+`db.query()`, `db.aggregate()` and `db.queryView()` answer for a point in
+time with `asOf` (epoch ms, `Date` or ISO string) and an optional
+`timeBasis` (`"author"`, the default, or `"trusted"`, the witness time):
+
+```typescript
+const marchPipeline = await db.aggregate({
+  groupBy: ["stage"],
+  totals: { amount: { op: "sum", field: "amount" } },
+  asOf: "2026-03-01",
+  timeBasis: "trusted",
+});
+```
+
+The query runs on the time-travel instance of that cutoff (the last three
+stay open per database), so the same summary rules apply. `queryLive()`
+rejects `asOf`. To compare two points in time in one call:
+
+```typescript
+const diff = await db.compareAt({ from: "2026-11-01", filter: v.eq(v.field("type"), "deal"), fields: ["stage", "amount"] });
+// diff.added, diff.removed, diff.changed[{ docId, before, after, changedFields }], diff.unchanged
+```
+
+Details, including the two clocks: [timetravel.md](timetravel.md#which-clock-timebasis).
+
 ### Questions about relations: the `related` clause
 
 `include` loads related rows onto the rows of a page; it cannot ask *about*

@@ -1,5 +1,6 @@
 import type { SelfGrantKeyRecord } from "./userkeys/selfGrantKeyRecord";
 import type { MaterializationPool } from "./materialize/pool";
+import type { TimeBasis } from "./query/types";
 import { fingerprintPublicKeyPem } from "./userkeys/fingerprint";
 import { INVITATION_DOC_ID_PREFIX, JOIN_REQUESTS_DB_ID } from "./joinrequests/types";
 import {
@@ -2340,6 +2341,10 @@ export class BaseMindooTenant implements MindooTenant {
       ? { ...options, adminOnlyDb: true }
       : options ?? {};
     const normalizedTimeTravelDate = this.normalizeTimeTravelDate(effectiveOptions.timeTravelDate);
+    const timeBasis = BaseMindooTenant.normalizeTimeBasis(effectiveOptions.timeBasis);
+    if (timeBasis === "trusted" && normalizedTimeTravelDate != null && effectiveOptions.persistTimeTravelCache === true) {
+      throw new Error('persistTimeTravelCache is only available with timeBasis "author"');
+    }
     const ephemeral = effectiveOptions.ephemeral === true;
     if (ephemeral && (normalizedTimeTravelDate != null || validDbId === DIRECTORY_DB_ID)) {
       throw new Error("ephemeral opens are not available for time travel or the directory");
@@ -2350,7 +2355,7 @@ export class BaseMindooTenant implements MindooTenant {
       ? BaseMindooTenant.ephemeralCacheKey(validDbId)
       : normalizedTimeTravelDate == null
         ? validDbId
-        : `${validDbId}::tt:${normalizedTimeTravelDate}`;
+        : BaseMindooTenant.timeTravelCacheKey(validDbId, normalizedTimeTravelDate, timeBasis);
 
     await this.assertCurrentUserCanOpenDB(validDbId);
 
@@ -2397,6 +2402,7 @@ export class BaseMindooTenant implements MindooTenant {
         databaseCacheKey,
         effectiveOptions,
         normalizedTimeTravelDate,
+        timeBasis,
       );
       resolveOpen!(db);
       return db;
@@ -2413,12 +2419,14 @@ export class BaseMindooTenant implements MindooTenant {
     databaseCacheKey: string,
     effectiveOptions: OpenDBOptions,
     normalizedTimeTravelDate: number | null,
+    timeBasis: TimeBasis = "author",
   ): Promise<MindooDB> {
 
     // Extract store options and DB-specific options
     const {
       adminOnlyDb,
       timeTravelDate: _timeTravelDate,
+      timeBasis: _timeBasis,
       persistTimeTravelCache,
       autoIndexing,
       attachmentConfig,
@@ -2452,6 +2460,7 @@ export class BaseMindooTenant implements MindooTenant {
       dbLogger,
       performanceCallback,
       normalizedTimeTravelDate,
+      normalizedTimeTravelDate == null ? "author" : timeBasis,
     );
     // Live databases always persist through the tenant CacheManager. A
     // time-travel snapshot only does so when the caller opted in via
@@ -2479,17 +2488,45 @@ export class BaseMindooTenant implements MindooTenant {
     return db;
   }
 
+  /**
+   * Whether the time-travel instance of `dbId` at `cutoff` is open already.
+   * @internal Used by `asOf` queries to close only the instances they opened.
+   */
+  hasOpenTimeTravelInstance(dbId: string, cutoff: number, timeBasis: TimeBasis): boolean {
+    return this.databaseCache.has(BaseMindooTenant.timeTravelCacheKey(dbId, cutoff, timeBasis));
+  }
+
   private static ephemeralCacheKey(dbId: string): string {
     return `${dbId}::ephemeral`;
+  }
+
+  /**
+   * Database-cache key of a time-travel instance. The author clock keeps the
+   * historical `<db>::tt:<ms>` form; other clocks append their name, so every
+   * key still starts with `<db>::tt:` (see forgetPurgedDocumentInSnapshots).
+   */
+  private static timeTravelCacheKey(dbId: string, cutoff: number, timeBasis: TimeBasis): string {
+    return timeBasis === "author" ? `${dbId}::tt:${cutoff}` : `${dbId}::tt:${cutoff}:${timeBasis}`;
+  }
+
+  private static normalizeTimeBasis(value: unknown): TimeBasis {
+    if (value === undefined || value === null) return "author";
+    if (value === "author" || value === "trusted") return value;
+    throw new Error(`Invalid timeBasis "${String(value)}": use "author" or "trusted"`);
   }
 
   async closeDB(id: string, options?: CloseDBOptions): Promise<boolean> {
     const validDbId = validateDatabaseId(id, "dbId");
     const ephemeral = options?.ephemeral === true;
-    if (!ephemeral && validDbId === DIRECTORY_DB_ID) {
+    const timeTravelDate = this.normalizeTimeTravelDate(options?.timeTravelDate);
+    if (!ephemeral && timeTravelDate == null && validDbId === DIRECTORY_DB_ID) {
       throw new Error("The directory database cannot be closed");
     }
-    const key = ephemeral ? BaseMindooTenant.ephemeralCacheKey(validDbId) : validDbId;
+    const key = ephemeral
+      ? BaseMindooTenant.ephemeralCacheKey(validDbId)
+      : timeTravelDate != null
+        ? BaseMindooTenant.timeTravelCacheKey(validDbId, timeTravelDate, BaseMindooTenant.normalizeTimeBasis(options?.timeBasis))
+        : validDbId;
     const inFlight = this.databaseOpenInFlight.get(key);
     if (inFlight) {
       await inFlight.catch(() => undefined);

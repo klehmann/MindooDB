@@ -4,6 +4,26 @@ import type { VirtualViewUpdateOptions } from "../indexing/virtualviews/IVirtual
 import type { MindooDB } from "../types";
 
 /**
+ * Which clock decides whether a store entry lies before a time-travel
+ * cutoff (see docs/timetravel.md):
+ *
+ * - `"author"`: the entry's `createdAt`, the clock of the device that wrote
+ *   it. Right for "when did Anna write this", also offline; but an entry an
+ *   offline device delivers late can still change the past.
+ * - `"trusted"`: the witness time (`receivedAt`), or `createdAt` for legacy
+ *   entries written before witnessing. Entries that are not yet witnessed
+ *   count as "now", so they never fall into the past: a cutoff in the past
+ *   shows what the organization knew then and stays stable.
+ */
+export type TimeBasis = "author" | "trusted";
+
+/**
+ * A point in time for {@link MindooQuery.asOf} and friends: epoch
+ * milliseconds, a `Date`, or a string `Date.parse` accepts.
+ */
+export type MindooTimePoint = number | Date | string;
+
+/**
  * One sort key of a {@link MindooQuery}. Either a plain summary field
  * path, a computed expression (evaluated per row before comparison), or a
  * special pseudo-key (`{ special: "textScore" }` sorts by the full-text
@@ -252,6 +272,18 @@ export interface MindooQuery {
    * documents this user cannot decrypt, `"none"` means "none visible".
    */
   related?: Record<string, MindooQueryRelated>;
+  /**
+   * Answer the query as of this point in time instead of the live state:
+   * shorthand for `tenant.openDB(id, { timeTravelDate: asOf, timeBasis })`
+   * followed by the same query on that read-only instance. The engine keeps
+   * the last few time-travel instances open, so repeated queries at the same
+   * cutoff do not materialize the database again. `include`/`related`
+   * entries without their own `db` read the same point in time; entries
+   * with a `db` handle read that handle as it is.
+   */
+  asOf?: MindooTimePoint;
+  /** Clock for {@link asOf} (default `"author"`); see {@link TimeBasis}. */
+  timeBasis?: TimeBasis;
 }
 
 /** A {@link MindooQueryRelated} whose formula-source expressions have been parsed. */
@@ -308,6 +340,10 @@ export interface MindooAggregateRequest {
   direction?: "ascending" | "descending";
   /** At most this many groups (after ordering). */
   limit?: number;
+  /** Aggregate as of this point in time, as in {@link MindooQuery.asOf}. */
+  asOf?: MindooTimePoint;
+  /** Clock for {@link asOf} (default `"author"`); see {@link TimeBasis}. */
+  timeBasis?: TimeBasis;
 }
 
 export interface MindooAggregateGroup {

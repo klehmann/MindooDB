@@ -60,7 +60,8 @@ import type {
 } from "./indexing/fulltext/types";
 import type { DocumentFullTextIndex } from "./indexing/fulltext/DocumentFullTextIndex";
 import type { ExtractionConfig } from "./extraction/types";
-import type { MindooAggregateRequest, MindooAggregateResult, MindooQuery, MindooQueryOptions, MindooQueryResult } from "./query/types";
+import type { MindooAggregateRequest, MindooAggregateResult, MindooQuery, MindooQueryOptions, MindooQueryResult, TimeBasis } from "./query/types";
+import type { MindooCompareAtRequest, MindooCompareAtResult } from "./query/compareAt";
 import type { EphemeralSummaryView, MindooQueryViewDefinition } from "./query/queryView";
 import type { MindooQuerySubscription } from "./query/queryLive";
 import type { VirtualViewUpdateOptions } from "./indexing/virtualviews/IVirtualViewDataProvider";
@@ -5174,6 +5175,14 @@ export interface ChangeRevisionResult {
 export interface CloseDBOptions {
   /** Close the ephemeral instance of the database, not the live one. */
   ephemeral?: boolean;
+  /**
+   * Close the time-travel instance opened with this cutoff (and
+   * {@link timeBasis}), not the live one. Its persisted cache, if any,
+   * stays; drop it with {@link MindooTenant.purgeTimeTravelCache}.
+   */
+  timeTravelDate?: number | Date | string;
+  /** With {@link timeTravelDate}: the instance's clock (default `"author"`). */
+  timeBasis?: TimeBasis;
 }
 
 export interface OpenDBOptions extends OpenStoreOptions {
@@ -5191,6 +5200,17 @@ export interface OpenDBOptions extends OpenStoreOptions {
    * normalized value maps to store-level creationDateUntil semantics.
    */
   timeTravelDate?: number | Date | string;
+
+  /**
+   * Which clock decides whether an entry lies before {@link timeTravelDate}
+   * (see {@link TimeBasis}). Default `"author"` (`createdAt`, unchanged
+   * behavior). `"trusted"` uses the witness time (`receivedAt`, legacy
+   * entries `createdAt`) and counts entries that are not yet witnessed as
+   * "now", so a cutoff in the past stays stable when offline devices
+   * deliver old entries late. Each clock gets its own instance.
+   * `persistTimeTravelCache` is only available with `"author"`.
+   */
+  timeBasis?: TimeBasis;
 
   /**
    * Opt-in persistence for time-travel opens (requires `timeTravelDate`).
@@ -5869,6 +5889,12 @@ export interface MindooDB {
    * Normalized time travel cutoff in epoch milliseconds, or null for live mode.
    */
   getTimeTravelDate(): number | null;
+
+  /**
+   * Clock of the time-travel cutoff (see {@link OpenDBOptions.timeBasis});
+   * `"author"` for live instances.
+   */
+  getTimeBasis?(): TimeBasis;
 
   /**
    * Get the content-addressed store that is used to store document changes for this database.
@@ -6950,6 +6976,14 @@ export interface MindooDB {
     definition: MindooQueryViewDefinition,
     options?: VirtualViewUpdateOptions
   ): Promise<EphemeralSummaryView>;
+
+  /**
+   * Compare the matching documents at two points in time: added, removed
+   * and changed documents (in the compared fields) plus optional totals at
+   * both points (see docs/timetravel.md). Answered from two summary
+   * queries over time-travel instances (`to` omitted: the live state).
+   */
+  compareAt?(request: MindooCompareAtRequest, options?: MindooQueryOptions): Promise<MindooCompareAtResult>;
 
   /**
    * Register a listener notified after documents change (local writes,

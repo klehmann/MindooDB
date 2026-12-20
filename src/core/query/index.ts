@@ -20,7 +20,15 @@ export {
   type MindooAggregateTotal,
   type MindooAggregateGroup,
   type MindooAggregateResult,
+  type TimeBasis,
+  type MindooTimePoint,
 } from "./types";
+export {
+  diffQueryResults,
+  type MindooCompareAtRequest,
+  type MindooCompareAtChange,
+  type MindooCompareAtResult,
+} from "./compareAt";
 export { executeAggregate } from "./executeAggregate";
 export { executeQuery } from "./executeQuery";
 export {
