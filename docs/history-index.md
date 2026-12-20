@@ -22,7 +22,7 @@ summary and the full-text index:
   `openDB(id, { timeTravelDate: t, timeBasis })` shows (verified by a
   property test with concurrent edits on two replicas and entries an
   offline replica delivers late).
-- **Compact**: about 50 bytes per field change in SQLite.
+- **Compact**: about 55 bytes per field change in SQLite.
 
 Queries over the index (`queryHistory`, `trend`, `durations`,
 `transitions`, `changeStats`) are described in [Queries](#queries).
@@ -148,7 +148,7 @@ variant of the prototype:
 | `hist_key` | one per database (its number, fields, cursor and status) |
 | `hist_doc` | document ids (and decryption key ids) as numbers |
 | `hist_dict` | JSON values and author keys as numbers |
-| `hist_field` | one per field and value span: `(f, valid_from, d)` primary key, `WITHOUT ROWID`; numbers in `num`, other values as dictionary numbers |
+| `hist_field` | one per field and value span: `(f, valid_from, d)` primary key, `WITHOUT ROWID`; numbers in `num`, other values as dictionary numbers; the span it directly follows as `pv`/`pnum` (value) and `pdur` (its length, `NULL` for a first value), so transitions and change counts need no self-join |
 | `hist_ver_<n>` | one per version, a number/value column pair per field, for trends in one pass |
 
 Values are stored as the summary stores them (timestamps as ISO strings,
@@ -156,6 +156,116 @@ Values are stored as the summary stores them (timestamps as ISO strings,
 plaintext, so the tables belong in the device's encrypted SQLite database
 (SQLCipher), like the summary rows. Hosts without SQLite get a
 `MemoryHistoryTable`, which is rebuilt in every session.
+
+## Queries
+
+All queries are declarative (no SQL leaves the engine), bring the index up
+to date first, and report `coverage`: `full`, `partial` (the range reaches
+outside `coveredFrom`…`coveredUntil`) or `building` (the first build is not
+done). Filters use the expression language (`v.*` or formula text) and may
+only reference tracked fields. Without the history index enabled they throw.
+
+**Time semantics.** A value set at t is valid for points in time *after* t,
+up to and including the time it was replaced: the state at t is the version
+with `validFrom < t <= validTo`. That is exactly what a time-travel cutoff t
+shows (entries before t).
+
+### Field history: `db.queryHistory()`
+
+```typescript
+const rows = await db.queryHistory({
+  time: { between: [Date.parse("2026-01-01"), Date.now()] },
+  fields: ["stage", "amount"],
+  filter: v.eq(v.field("type"), "deal"),   // on the state where each span starts
+  direction: "ascending",                   // by validFrom
+  limit: 500,
+});
+// rows.rows: [{ docId, field, value, validFrom, validTo, author }], rows.total
+```
+
+`time` follows `FOR SYSTEM_TIME` of SQL:2011: `{ asOf }`, `{ fromTo: [a, b] }`
+(`validFrom < b AND validTo > a`), `{ between: [a, b] }` (`validFrom <= b AND
+validTo > a`), `{ containedIn: [a, b] }` (`validFrom >= a AND validTo <= b`)
+and `{ all: true }`. `docId` returns one document's history.
+
+### Trends: `db.trend()`
+
+```typescript
+const series = await db.trend({
+  range: [Date.parse("2026-01-01"), Date.now()],
+  bucket: "week",                 // day | week (ISO, Monday) | month | quarter | year | width in ms
+  utcOffsetMinutes: 60,           // calendar of the buckets, default 0 (UTC)
+  filter: v.eq(v.field("type"), "deal"),
+  groupBy: "stage",
+  totals: { amount: { op: "sum", field: "amount" }, n: { op: "count", field: "amount" } },
+});
+// series.points: [{ start, end, label: "2026-W01", key: "open", count: 41, totals: { amount: 812000, n: 41 } }, …]
+```
+
+Each point is the state at the **end** of its bucket (the last bucket ends at
+`range[1]`), grouped like `db.aggregate()` (a list value is one group; use
+scalar fields for grouping). Totals: `sum`, `avg`, `min`, `max`, `count`.
+
+On SQLite, without a filter and with `sum`/`avg`/`count`, the trend is one
+SQL statement over the version table: +1 (and the numbers) at the bucket
+where a version starts, −1 where it ends, then a running sum per group
+(window function), so it reads every version once instead of once per
+bucket. Calendar buckets use a lookup table of bucket starts. Everything
+else runs in JavaScript over the versions, with the same result.
+
+### Durations: `db.durations()`
+
+```typescript
+const dwell = await db.durations({
+  field: "status",
+  range: [jan1, now],
+  filter: v.eq(v.field("type"), "ticket"),
+  stats: ["median", "p90", "docs"],   // optional extras
+});
+// dwell.values: [{ value: "waiting", count, totalMs, avgMs, minMs, maxMs, medianMs, p90Ms, docs }, …]
+```
+
+Spans are clipped to the range; a value that is still valid counts up to
+`range[1]`. Count, total, average, minimum and maximum are always computed
+(one SQL `GROUP BY`). Median, p90 and the number of distinct documents need
+every span length, so they come only when `stats` asks for them.
+
+### Transitions: `db.transitions()`
+
+```typescript
+const flows = await db.transitions({ field: "stage", range: [jan1, now] });
+// flows.transitions: [{ from: "lead", to: "open", count: 88, avgAfterMs }, { from: null, to: "lead", … }, …]
+```
+
+A transition is a span that directly follows another span of the same
+field; `from: null` means the field got its first value (document created,
+field set, or document undeleted). `avgAfterMs` is how long the `from` value
+had lasted: the basis for funnels and Sankey diagrams.
+
+### Change activity: `db.changeStats()`
+
+```typescript
+const busy = await db.changeStats({ fields: ["price"], range: [jan1, now], groupBy: "docId", limit: 10 });
+// busy.stats: [{ key, changes, sets }]   // groupBy: "_author" | "docId" | "field"
+```
+
+### `asOf` and `compareAt` from the index
+
+`db.aggregate({ asOf })` and `db.compareAt({ fields })` are answered from
+the history index, without opening time-travel instances, when the index
+gives the exact answer: `historySetup` enabled with the same `timeBasis` as
+the request and `coalesceSeconds: 0`, every grouped, totalled, compared and
+filtered field tracked, and the point in time inside the covered period
+(after an update). Otherwise they use time-travel instances as before. Rows
+from the index carry the start of their version as `lastModified`.
+
+### SQL and JavaScript paths
+
+Every query runs in JavaScript over the stored versions (the only path of the
+memory table). On SQLite, SQL does the trend aggregation and selects the
+spans for durations, transitions and change statistics; `{ useSql: false }`
+forces the JavaScript path. Tests compare both paths and compare trends with
+time-travel instances at every bucket end.
 
 ## Sizes and speed
 
@@ -168,15 +278,50 @@ silicon), Node 24, 4 materialization workers:
 | | 5,000 deals (25,450 entries) | 50,000 deals (253,977 entries) |
 |---|---|---|
 | Build | 1.5 s, 0.059 ms per entry | **15.8 s, 0.062 ms per entry** |
-| Field spans incl. dictionaries and indexes | 49 B per row (57,648 rows) | **49 B per row** (575,808 rows) |
+| Field spans incl. dictionaries and indexes | 49 B per row (57,648 rows)¹ | **55 B per row** (575,808 rows) |
 | Version table | 39 B per version | 39 B per version (236,378 versions) |
-| Whole index | 3.7 MB | 37.4 MB |
+| Whole index | 3.7 MB¹ | 41.0 MB |
 | For comparison: time-travel instance open + `aggregate()` | 0.2 / 0.6 / 1.0 s | 1.6 / 5.9 / 9.8 s per point in time |
 
-The prototype of the concept reached 0.08 ms per entry and 48 B per field
-row (30 MB without a version table).
+¹ Measured before the predecessor columns were added (see below).
 
-Query times are listed under [Queries](#queries).
+The prototype of the concept reached 0.08 ms per entry and 48 B per field
+row (30 MB without a version table). The 6 bytes per row more than the
+prototype are the predecessor columns (see below); without them it was 49 B.
+
+Query times on the 50,000-deal index (median of five runs, the index brought
+up to date before each query as always):
+
+| Query | Time | Prototype |
+|---|---|---|
+| `aggregate({ groupBy: ["stage"], asOf })` from the index | **17 ms** | 46 ms |
+| `trend` 51 weeks × stage, count + sum (SQL) | **164 ms** | 168 ms |
+| same in JavaScript (`useSql: false`, the memory-table path) | 1,558 ms | 550 ms |
+| `trend` 12 months × stage (SQL, calendar buckets) | 195 ms | |
+| `durations` per stage (count, total, average, extremes) | **87 ms** | 36 ms (average only) |
+| `durations` with median and p90 | 230 ms | |
+| `durations` with median, p90 and distinct documents | 268 ms | |
+| `transitions` stage → stage | **97 ms** | 70 ms |
+| `changeStats` per author | **93 ms** | |
+| one document's full field history | 0.2 ms | < 0.1 ms |
+
+For comparison: one time-travel instance (open + `aggregate()`) takes 1.6 to
+9.8 s per point in time, a weekly series over a year therefore minutes.
+
+How the SQL paths stay fast:
+
+- `aggregate({ asOf })` is one `GROUP BY` over the versions valid at t
+  (falls back to decoding the rows when a key is a list, which aggregate
+  groups per element).
+- A trend groups the versions by (first bucket, bucket after the last,
+  group) in one pass and spreads the few resulting groups over their
+  buckets in JavaScript, instead of one `+1`/`−1` row per version and a
+  window function.
+- Every field row carries its predecessor (`pv`, `pnum`, `pdur`), so
+  transitions and change counts are a single `GROUP BY` without a
+  self-join. That costs about 6 bytes per field row (55 instead of 49).
+- Percentiles need every span length: SQL selects the clipped spans,
+  JavaScript sorts them per value.
 
 ## Privacy
 

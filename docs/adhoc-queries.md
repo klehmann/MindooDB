@@ -722,6 +722,11 @@ const diff = await db.compareAt({ from: "2026-11-01", filter: v.eq(v.field("type
 
 Details, including the two clocks: [timetravel.md](timetravel.md#which-clock-timebasis).
 
+For many points in time (weekly series, durations, transitions) the
+[history index](history-index.md#queries) answers `db.trend()`,
+`db.durations()`, `db.transitions()`, `db.changeStats()` and
+`db.queryHistory()` in one pass each.
+
 ### Questions about relations: the `related` clause
 
 `include` loads related rows onto the rows of a page; it cannot ask *about*

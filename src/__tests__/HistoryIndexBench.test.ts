@@ -193,11 +193,44 @@ export async function buildHistoryBench(setup: HistoryBenchSetup, label: string)
   log("SIZE detail", JSON.stringify(Object.fromEntries(sizes.filter((r) => r.name.includes("hist")).map((r) => [r.name, r.bytes]))));
 }
 
+/** Median of five runs of `run`. */
+async function median(run: () => Promise<unknown>): Promise<number> {
+  const times: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    const started = performance.now();
+    await run();
+    times.push(performance.now() - started);
+  }
+  return times.sort((x, y) => x - y)[2];
+}
+
+/** Query times on the built index (the prototype's query set). */
+export async function queryHistoryBench(setup: HistoryBenchSetup, label: string): Promise<void> {
+  const log = (...a: unknown[]) => console.log(`[${label}]`, ...a);
+  const { db } = setup;
+  const asOf = Date.UTC(2026, 5, 30);
+  const year: [number, number] = [YEAR_START, YEAR_END];
+  const amount = { amount: { op: "sum" as const, field: "amount" } };
+  const ms = (x: number) => `${x.toFixed(1)} ms`;
+  log(`Q asOf 30.06. count + sum by stage (aggregate from the index): ${ms(await median(() => db.aggregate!({ groupBy: ["stage"], totals: amount, asOf })))}`);
+  log(`Q trend weeks x stage, count + sum (SQL delta): ${ms(await median(() => db.trend!({ range: year, bucket: "week", groupBy: "stage", totals: amount })))}`);
+  log(`Q trend weeks x stage, count + sum (JavaScript): ${ms(await median(() => db.trend!({ range: year, bucket: "week", groupBy: "stage", totals: amount }, { useSql: false })))}`);
+  log(`Q trend months x stage (SQL, calendar buckets): ${ms(await median(() => db.trend!({ range: year, bucket: "month", groupBy: "stage", totals: amount })))}`);
+  log(`Q durations per stage (count, total, avg, min, max): ${ms(await median(() => db.durations!({ field: "stage", range: year })))}`);
+  log(`Q durations per stage + median, p90, docs: ${ms(await median(() => db.durations!({ field: "stage", range: year, stats: ["median", "p90", "docs"] })))}`);
+  log(`Q durations per stage + median, p90: ${ms(await median(() => db.durations!({ field: "stage", range: year, stats: ["median", "p90"] })))}`);
+  log(`Q transitions stage -> stage: ${ms(await median(() => db.transitions!({ field: "stage", range: year })))}`);
+  log(`Q change stats per author: ${ms(await median(() => db.changeStats!({ range: year, groupBy: "_author" })))}`);
+  const docId = (await db.queryHistory!({ time: { all: true }, fields: ["stage"], limit: 1 })).rows[0].docId;
+  log(`Q one document's full field history: ${ms(await median(() => db.queryHistory!({ time: { all: true }, docId })))}`);
+}
+
 (RUN ? describe : describe.skip)("history index benchmark", () => {
   it(`${DEALS} deals`, async () => {
     const setup = await setUpHistoryBench("history");
     try {
       await buildHistoryBench(setup, "history");
+      await queryHistoryBench(setup, "history");
       if (CHECK) {
         const { tenant } = setup;
         for (const t of [Date.UTC(2026, 2, 1), Date.UTC(2026, 5, 30), Date.UTC(2026, 9, 15)]) {

@@ -150,6 +150,41 @@ export function finish(accumulators: Accumulator[], totals: Array<[string, Mindo
   return out;
 }
 
+/**
+ * Groups rows (their `fields`) like db.aggregate() does in JavaScript, and
+ * orders the groups. For callers that select the rows themselves (the
+ * history index answering `asOf`).
+ */
+export function aggregateRows(
+  rows: Array<{ fields: Record<string, unknown> }>,
+  request: MindooAggregateRequest,
+): MindooAggregateGroup[] {
+  const totals = validateTotals(request.totals);
+  const groups = new Map<string, { key: unknown[]; count: number; accumulators: Accumulator[] }>();
+  for (const row of rows) {
+    let combinations: unknown[][] = [[]];
+    for (const field of request.groupBy) {
+      const values = groupValues(getSummaryFieldValue(row.fields, field));
+      combinations = combinations.flatMap((prefix) => values.map((value) => [...prefix, value]));
+    }
+    const numbers = totals.map(([, total]) => totalInput(getSummaryFieldValue(row.fields, total.field), total.op));
+    for (const key of combinations) {
+      const id = key.map(keyPart).join("\u0000");
+      let group = groups.get(id);
+      if (!group) {
+        group = { key, count: 0, accumulators: emptyAccumulators(totals.length) };
+        groups.set(id, group);
+      }
+      group.count++;
+      numbers.forEach((number, i) => accumulate(group!.accumulators[i], number));
+    }
+  }
+  return orderGroups(
+    [...groups.values()].map((group) => ({ key: group.key, count: group.count, totals: finish(group.accumulators, totals) })),
+    request,
+  );
+}
+
 /** The matching documents selected like db.query(), grouped here. */
 async function aggregateInMemory(
   db: MindooDB,
@@ -253,7 +288,7 @@ async function aggregateWithSql(
   return { groups, total, coverage: summary.getCoverage() };
 }
 
-function orderGroups(groups: MindooAggregateGroup[], request: MindooAggregateRequest): MindooAggregateGroup[] {
+export function orderGroups(groups: MindooAggregateGroup[], request: MindooAggregateRequest): MindooAggregateGroup[] {
   const descending = request.direction === "descending";
   const byKey = (a: MindooAggregateGroup, b: MindooAggregateGroup) => {
     for (let i = 0; i < a.key.length; i++) {

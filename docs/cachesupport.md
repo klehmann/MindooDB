@@ -153,7 +153,7 @@ Like the doc-state rows, the summary rows are not encrypted by MindooDB and belo
 
 #### History table
 
-The [history index](history-index.md) (opt-in via `historySetup`) keeps every past value of the tracked fields. With a `SqliteHistoryTable` on the cache store its rows live in SQLite (about 50 bytes per field change); without one it uses a `MemoryHistoryTable` and is rebuilt in every session.
+The [history index](history-index.md) (opt-in via `historySetup`) keeps every past value of the tracked fields. With a `SqliteHistoryTable` on the cache store its rows live in SQLite (about 55 bytes per field change); without one it uses a `MemoryHistoryTable` and is rebuilt in every session.
 
 ```typescript
 import { SqliteHistoryTable, withHistoryTable } from "mindoodb";
