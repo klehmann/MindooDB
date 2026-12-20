@@ -317,7 +317,17 @@ import type {
   MindooQuery,
   MindooQueryOptions,
   MindooQueryResult,
+  MindooTimePoint,
+  TimeBasis,
 } from "./query/types";
+import { MindooQueryError } from "./query/types";
+import {
+  diffQueryResults,
+  normalizeTimeBasis,
+  normalizeTimePoint,
+  type MindooCompareAtRequest,
+  type MindooCompareAtResult,
+} from "./query/compareAt";
 import { createEphemeralSummaryView } from "./query/queryView";
 import type {
   EphemeralSummaryView,
@@ -374,6 +384,8 @@ const DEFAULT_RESTORE_BATCH_SIZE = 256;
  * the per-document scan it would have done anyway.
  */
 const MAX_SCANNED_ENTRY_METADATA_ENTRIES = 200_000;
+/** Time-travel instances kept open for `asOf` queries per database (LRU). */
+const MAX_AS_OF_INSTANCES = 3;
 /**
  * Encrypted payload bytes per batched entry fetch
  * ({@link BaseMindooDB.prefetchEntriesForDocuments}). Bounds response size
@@ -864,6 +876,14 @@ export class BaseMindooDB implements MindooDB {
   // Admin-only mode: only entries signed by the admin key are loaded
   private _isAdminOnlyDb: boolean;
   private readonly timeTravelDate: number | null;
+  /** Clock that decides whether an entry lies before {@link timeTravelDate}. */
+  private readonly timeBasis: TimeBasis;
+  /**
+   * Time-travel instances opened for `asOf` queries, most recently used
+   * last (see {@link openAsOfInstance}). Only instances this database
+   * opened itself are closed on eviction.
+   */
+  private asOfInstances = new Map<string, { db: MindooDB; owned: boolean }>();
 
   // Internal changefeed index: ordered by (changeSeq, docId) for deterministic
   // iteration, O(1) lookup by docId and O(1) amortized updates (see
@@ -1336,6 +1356,7 @@ export class BaseMindooDB implements MindooDB {
     logger?: Logger,
     performanceCallback?: PerformanceCallback,
     timeTravelDate: number | null = null,
+    timeBasis: TimeBasis = "author",
   ) {
     validateDatabaseId(store.getId(), "dbId");
     validateDatabaseId(attachmentStore.getId(), "dbId");
@@ -1364,6 +1385,7 @@ export class BaseMindooDB implements MindooDB {
       attachmentConfig?.chunkSizeBytes ?? DEFAULT_CHUNK_SIZE_BYTES;
     this._isAdminOnlyDb = adminOnlyDb;
     this.timeTravelDate = timeTravelDate;
+    this.timeBasis = timeBasis;
     // Register the store-level admin-key resolver (§6.13) before anything loads,
     // so admin checks reached from this directory's own load path never have to
     // open the directory again.
@@ -1871,6 +1893,10 @@ export class BaseMindooDB implements MindooDB {
     return this.timeTravelDate;
   }
 
+  getTimeBasis(): TimeBasis {
+    return this.timeBasis;
+  }
+
   private assertWritable(operation: string): void {
     if (this.isReadOnly()) {
       throw new Error(
@@ -1882,9 +1908,28 @@ export class BaseMindooDB implements MindooDB {
   private metadataVisibleAtTimeTravelDate(
     metadata: StoreEntryMetadata,
   ): boolean {
-    return (
-      this.timeTravelDate == null || metadata.createdAt < this.timeTravelDate
-    );
+    if (this.timeTravelDate == null) {
+      return true;
+    }
+    if (this.timeBasis === "trusted") {
+      // Witness time; an un-witnessed versioned entry counts as "now", so it
+      // never falls before a cutoff in the past (storeEntryTime.ts).
+      return entryTrustedTime(metadata, semanticNow()) < this.timeTravelDate;
+    }
+    return metadata.createdAt < this.timeTravelDate;
+  }
+
+  /**
+   * The entries of a scan page that lie before the cutoff. Scans with the
+   * author clock are already bounded by the store (creationDateUntil); the
+   * trusted clock is checked here.
+   */
+  private filterTimeTravelPage(
+    metadata: StoreEntryMetadata[],
+  ): StoreEntryMetadata[] {
+    return this.timeTravelDate == null || this.timeBasis !== "trusted"
+      ? metadata
+      : metadata.filter((entry) => this.metadataVisibleAtTimeTravelDate(entry));
   }
 
   private applyTimeTravelFilter(
@@ -1898,7 +1943,11 @@ export class BaseMindooDB implements MindooDB {
   private mergeTimeTravelScanFilters(
     filters?: StoreScanFilters,
   ): StoreScanFilters | undefined {
-    if (this.timeTravelDate == null) {
+    if (this.timeTravelDate == null || this.timeBasis === "trusted") {
+      // The store filters on createdAt only. With the trusted clock an entry
+      // can lie before the cutoff although its createdAt does not (a device
+      // clock running ahead), so the scan stays open and the pages are
+      // filtered in memory (filterTimeTravelPage).
       return filters;
     }
     const existingUntil = filters?.creationDateUntil ?? null;
@@ -2659,6 +2708,11 @@ export class BaseMindooDB implements MindooDB {
     query: MindooQuery,
     options?: MindooQueryOptions,
   ): Promise<MindooQueryResult> {
+    if (query?.asOf != null) {
+      const { asOf, timeBasis, ...rest } = query;
+      const snapshot = await this.openAsOfInstance(asOf, timeBasis);
+      return snapshot.query!(rest, options);
+    }
     return executeQuery(
       this as unknown as MindooDB,
       this.getSummaryStore(),
@@ -2675,6 +2729,11 @@ export class BaseMindooDB implements MindooDB {
     request: MindooAggregateRequest,
     options?: MindooQueryOptions,
   ): Promise<MindooAggregateResult> {
+    if (request?.asOf != null) {
+      const { asOf, timeBasis, ...rest } = request;
+      const snapshot = await this.openAsOfInstance(asOf, timeBasis);
+      return snapshot.aggregate!(rest, options);
+    }
     return executeAggregate(this as unknown as MindooDB, this.getSummaryStore(), request, options);
   }
 
@@ -2688,6 +2747,11 @@ export class BaseMindooDB implements MindooDB {
     definition: MindooQueryViewDefinition,
     options?: VirtualViewUpdateOptions,
   ): Promise<EphemeralSummaryView> {
+    if (definition?.asOf != null) {
+      const { asOf, timeBasis, ...rest } = definition;
+      const snapshot = await this.openAsOfInstance(asOf, timeBasis);
+      return snapshot.queryView!(rest, options);
+    }
     return createEphemeralSummaryView(
       this as unknown as MindooDB,
       this.getSummaryStore(),
@@ -2707,6 +2771,10 @@ export class BaseMindooDB implements MindooDB {
     onResult: (result: MindooQueryResult) => void,
     options?: MindooQueryOptions & { onError?: (error: unknown) => void },
   ): MindooQuerySubscription {
+    if (query?.asOf != null) {
+      // A past state does not change: query it once with db.query().
+      throw new MindooQueryError("queryLive does not support asOf; use query() for a point in time.");
+    }
     return executeQueryLive(
       this as unknown as MindooDB,
       this.getSummaryStore(),
@@ -2714,6 +2782,80 @@ export class BaseMindooDB implements MindooDB {
       onResult,
       options,
     );
+  }
+
+  /**
+   * Compare the matching documents at two points in time (see
+   * MindooCompareAtRequest): one summary query per point in time, over the
+   * time-travel instances (`to` omitted: this database as it is).
+   */
+  async compareAt(
+    request: MindooCompareAtRequest,
+    options?: MindooQueryOptions,
+  ): Promise<MindooCompareAtResult> {
+    if (!request || request.from == null) {
+      throw new MindooQueryError("compareAt needs a from time.");
+    }
+    const timeBasis = normalizeTimeBasis(request.timeBasis);
+    const from = normalizeTimePoint(request.from, "from");
+    const to = request.to == null ? null : normalizeTimePoint(request.to, "to");
+    if (to !== null && to < from) {
+      throw new MindooQueryError("compareAt needs from <= to.");
+    }
+    const totalFields = Object.values(request.totals ?? {})
+      .map((total) => total?.field)
+      .filter((field): field is string => typeof field === "string");
+    const projection = request.fields
+      ? [...new Set([...request.fields, ...totalFields])]
+      : undefined;
+    const query: MindooQuery = {
+      filter: request.filter,
+      idPrefix: request.idPrefix,
+      ...(projection ? { fields: projection } : {}),
+    };
+    const before = await (await this.openAsOfInstance(from, timeBasis)).query!(query, options);
+    const after =
+      to === null
+        ? await this.query(query, options)
+        : await (await this.openAsOfInstance(to, timeBasis)).query!(query, options);
+    return diffQueryResults(before, after, request, { from, to });
+  }
+
+  /**
+   * The read-only time-travel instance of this database at `asOf` (the
+   * tenant's, so an instance the caller opened is shared). The last
+   * {@link MAX_AS_OF_INSTANCES} are kept open; older ones this database
+   * opened itself are closed, so a series of `asOf` queries does not pile
+   * up materialized snapshots.
+   */
+  private async openAsOfInstance(
+    asOf: MindooTimePoint,
+    timeBasis: TimeBasis | undefined,
+  ): Promise<MindooDB> {
+    const cutoff = normalizeTimePoint(asOf, "asOf");
+    const basis = normalizeTimeBasis(timeBasis);
+    const key = `${cutoff}:${basis}`;
+    const cached = this.asOfInstances.get(key);
+    if (cached) {
+      this.asOfInstances.delete(key);
+      this.asOfInstances.set(key, cached);
+      return cached.db;
+    }
+    const dbId = this.store.getId();
+    const owned = !this.ownerTenant.hasOpenTimeTravelInstance(dbId, cutoff, basis);
+    const db = await this.ownerTenant.openDB(dbId, { timeTravelDate: cutoff, timeBasis: basis });
+    this.asOfInstances.set(key, { db, owned });
+    while (this.asOfInstances.size > MAX_AS_OF_INSTANCES) {
+      const [oldestKey, oldest] = this.asOfInstances.entries().next().value as [string, { db: MindooDB; owned: boolean }];
+      this.asOfInstances.delete(oldestKey);
+      if (oldest.owned) {
+        const [oldCutoff, oldBasis] = oldestKey.split(":");
+        await this.ownerTenant
+          .closeDB(dbId, { timeTravelDate: Number(oldCutoff), timeBasis: oldBasis as TimeBasis })
+          .catch((error) => this.logger.warn(`Closing asOf instance ${oldestKey} failed: ${error}`));
+      }
+    }
+    return db;
   }
 
   getCachePrefix(): string {
@@ -6500,7 +6642,7 @@ export class BaseMindooDB implements MindooDB {
         1000,
         effectiveFilters,
       );
-      pushAll(all, page.entries);
+      pushAll(all, this.filterTimeTravelPage(page.entries));
       cursor = page.nextCursor;
       if (!page.hasMore) {
         break;
@@ -6543,7 +6685,7 @@ export class BaseMindooDB implements MindooDB {
         1000,
         this.mergeTimeTravelScanFilters(),
       );
-      pushAll(allNew, page.entries);
+      pushAll(allNew, this.filterTimeTravelPage(page.entries));
       cursor = page.nextCursor;
       if (!page.hasMore) {
         break;
@@ -8828,7 +8970,7 @@ export class BaseMindooDB implements MindooDB {
           1000,
           scanFilters,
         );
-        for (const em of page.entries) {
+        for (const em of this.filterTimeTravelPage(page.entries)) {
           await consider(em);
         }
         scanCursor = page.nextCursor;
@@ -11587,17 +11729,18 @@ export class BaseMindooDB implements MindooDB {
     // for the strict checks below (createTime < timestamp, deleteTime > timestamp).
     let upperBoundExclusive =
       timestamp === Number.MAX_SAFE_INTEGER ? timestamp : timestamp + 1;
-    if (this.timeTravelDate != null) {
+    if (this.timeTravelDate != null && this.timeBasis === "author") {
       upperBoundExclusive = Math.min(upperBoundExclusive, this.timeTravelDate);
     }
 
     // We only need lifecycle metadata for this query. Changes and snapshots can
     // affect document contents, but create/delete/undelete determine existence.
-    const [creates, deletes, undeletes] = await Promise.all([
+    // A trusted-clock instance bounds by its cutoff in memory instead.
+    const [creates, deletes, undeletes] = (await Promise.all([
       this.store.findEntries("doc_create", null, upperBoundExclusive),
       this.store.findEntries("doc_delete", null, upperBoundExclusive),
       this.store.findEntries("doc_undelete", null, upperBoundExclusive),
-    ]);
+    ])).map((entries) => this.filterTimeTravelPage(entries));
 
     const lifecycleEntriesByDocId = new Map<string, StoreEntryMetadata[]>();
     const addLifecycleEntry = (entry: StoreEntryMetadata) => {

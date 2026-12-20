@@ -14,7 +14,7 @@ import { VirtualView } from "../indexing/virtualviews/VirtualView";
 import { VirtualViewColumn, type VirtualViewColumnOptions } from "../indexing/virtualviews/VirtualViewColumn";
 import type { VirtualViewUpdateOptions } from "../indexing/virtualviews/IVirtualViewDataProvider";
 import type { CategorizationStyle } from "../indexing/virtualviews/types";
-import { MindooQueryError, type MindooQueryTextClause } from "./types";
+import { MindooQueryError, type MindooQueryTextClause, type MindooTimePoint, type TimeBasis } from "./types";
 
 /**
  * Declarative definition of an ephemeral, summary-backed view. Fully
@@ -53,6 +53,14 @@ export interface MindooQueryViewDefinition {
   /** View columns (categories/sorting/totals work as in persistent views). */
   columns: Array<VirtualViewColumn | VirtualViewColumnOptions>;
   categorizationStyle?: CategorizationStyle;
+  /**
+   * Build the view as of this point in time (see `MindooQuery.asOf`).
+   * Only `db.queryView()` reads it: the view is built from the matching
+   * time-travel instance of that database.
+   */
+  asOf?: MindooTimePoint;
+  /** Clock for {@link asOf} (default `"author"`). */
+  timeBasis?: TimeBasis;
 }
 
 /**

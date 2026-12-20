@@ -502,6 +502,85 @@ virtual-view records) and detaches a still-open snapshot instance first so
 no later flush can resurrect the purged records. Live caches and other
 cutoffs are untouched.
 
+### Which clock: `timeBasis`
+
+Every store entry carries two times: `createdAt`, the clock of the device
+that wrote it, and `receivedAt`, the time a trusted server witnessed it.
+`timeBasis` picks the one the cutoff is compared with:
+
+| `timeBasis` | An entry lies before the cutoff when | Right for |
+|---|---|---|
+| `"author"` (default) | `createdAt < cutoff` | "what had Anna written by then", also offline |
+| `"trusted"` | witness time `< cutoff`; legacy entries (written before witnessing) use `createdAt`; entries **not yet witnessed count as "now"** | audit, reports, trends: "what did the organization know then" |
+
+```typescript
+const knownThen = await tenant.openDB("crm", {
+  timeTravelDate: Date.parse("2026-03-01"),
+  timeBasis: "trusted",
+});
+```
+
+With the author clock a device that was offline for three weeks changes the
+past when it syncs: its entries carry their old `createdAt`. With the
+trusted clock they carry the witness time of their upload, so a cutoff in
+the past stays stable. The default stays `"author"`, so existing callers
+see no change.
+
+The two clocks open separate instances (`closeDB(id, { timeTravelDate,
+timeBasis })` closes one). The trusted clock is checked in memory, so its
+store scans are not bounded by the cutoff, and `persistTimeTravelCache` is
+only available with the author clock.
+
+### Shorthand: `asOf`
+
+`db.query()`, `db.aggregate()` and `db.queryView()` take the point in time
+directly, so an app does not have to manage a second instance:
+
+```typescript
+const open = await db.query({
+  filter: v.eq(v.field("stage"), "open"),
+  asOf: Date.parse("2026-03-01"),  // number | Date | ISO string
+  timeBasis: "trusted",            // optional, default "author"
+});
+const byStage = await db.aggregate({
+  groupBy: ["stage"],
+  totals: { amount: { op: "sum", field: "amount" } },
+  asOf: "2026-03-01",
+});
+```
+
+Internally this opens (or reuses) the time-travel instance for that cutoff
+and runs the same request there. The database keeps its last three `asOf`
+instances open and closes older ones it opened itself; instances the caller
+opened with `openDB` stay open. `include`/`related` entries without their
+own `db` read the same point in time. `queryLive()` rejects `asOf`: a past
+state does not change.
+
+### Comparing two points in time: `compareAt()`
+
+```typescript
+const diff = await db.compareAt({
+  from: Date.parse("2026-11-20"),
+  to: Date.now(),                     // omit for the live state
+  filter: v.eq(v.field("type"), "deal"),
+  fields: ["stage", "amount", "owner"],
+  totals: { amount: { op: "sum", field: "amount" } },
+  timeBasis: "trusted",
+});
+// diff.added:   rows matching at `to` but not at `from`
+// diff.removed: rows matching at `from` but not at `to` (deleted or left the filter)
+// diff.changed: [{ docId, before, after, changedFields }]
+// diff.unchanged: number of documents with equal compared fields
+// diff.totals:  { amount: { before: 812000, after: 945500 } }
+```
+
+The filter is evaluated at each point in time on its own, so a deal that
+moved from `"open"` to `"won"` is *removed* from a comparison filtered on
+`stage = "open"`. Without `fields`, every summary field is compared. Each
+side is one summary query (over the time-travel instance, or the live
+database for an omitted `to`), so `compareAt` needs the compared fields in
+the summary like any other query.
+
 ## Use Cases
 
 ### Audit Trails
