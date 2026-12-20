@@ -556,6 +556,11 @@ opened with `openDB` stay open. `include`/`related` entries without their
 own `db` read the same point in time. `queryLive()` rejects `asOf`: a past
 state does not change.
 
+With an exact [history index](history-index.md) (`coalesceSeconds: 0`, the
+same clock, all fields tracked) `aggregate({ asOf })` and `compareAt()` are
+answered from the index instead, without materializing anything. For
+series over many points in time use `db.trend()` there.
+
 ### Comparing two points in time: `compareAt()`
 
 ```typescript

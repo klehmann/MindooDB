@@ -137,6 +137,12 @@ export class HistoryIndex {
     return () => this.listeners.delete(listener);
   }
 
+  /** Table, key, config and status for the queries (after an update). @internal */
+  querySource(): { table: HistoryTable; historyKey: string; config: ResolvedHistoryConfig; status: HistoryIndexStatus } | null {
+    if (!this.config || !this.config.enabled || this.config.fields.length === 0) return null;
+    return { table: this.host.getTable(), historyKey: this.host.historyKey, config: this.config, status: this.getStatus() };
+  }
+
   /** The resolved config of the last update (null before the first). */
   getConfig(): ResolvedHistoryConfig | null {
     return this.config;
@@ -383,7 +389,12 @@ export class HistoryIndex {
     if (config.retentionMs !== null) await table.pruneEndedBefore(host.historyKey, now - config.retentionMs);
     const done: HistoryMeta = { fingerprint: meta.fingerprint, cursor: target, coveredUntil: now, resume: null, dirtyDocs: [] };
     await table.writeDocuments(host.historyKey, [], pendingRemovals, JSON.stringify(done));
-    const stats = await table.stats(host.historyKey);
+    // Counting (and measuring) only when something changed: a query brings
+    // the index up to date first, and most of the time nothing is new.
+    const changed = plans.length > 0 || removals.length > 0 || config.retentionMs !== null || this.status.coveredUntil === null;
+    const stats = changed
+      ? await table.stats(host.historyKey, { withSize: firstBuild || this.status.sizeBytes === null })
+      : { docs: this.status.docs, versions: this.status.versions, rows: this.status.rows, sizeBytes: this.status.sizeBytes };
     this.status = {
       ...this.status,
       state: "ready",
@@ -395,7 +406,7 @@ export class HistoryIndex {
       docs: stats.docs,
       versions: stats.versions,
       rows: stats.rows,
-      sizeBytes: stats.sizeBytes,
+      sizeBytes: stats.sizeBytes ?? this.status.sizeBytes,
     };
     this.emit(options.onProgress);
   }

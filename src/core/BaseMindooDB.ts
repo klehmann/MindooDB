@@ -339,6 +339,30 @@ import {
   type HistoryIndexUpdateOptions,
 } from "./history/types";
 import { InlineMaterializationPool } from "./materialize/pool";
+import {
+  changeStats as historyChangeStats,
+  durations as historyDurations,
+  compileHistoryFilter,
+  filterCovered,
+  queryHistory as runHistoryQuery,
+  stateAt as historyStateAt,
+  transitions as historyTransitions,
+  trend as historyTrend,
+  type HistoryCoverage,
+  type HistoryQueryOptions,
+  type HistoryQuerySource,
+  type MindooChangeStat,
+  type MindooChangeStatsRequest,
+  type MindooDurationStats,
+  type MindooDurationsRequest,
+  type MindooHistoryQuery,
+  type MindooHistoryQueryResult,
+  type MindooTransition,
+  type MindooTransitionsRequest,
+  type MindooTrendRequest,
+  type MindooTrendResult,
+} from "./history/historyQueries";
+import { aggregateRows } from "./query/executeAggregate";
 import type {
   EphemeralSummaryView,
   MindooQueryViewDefinition,
@@ -2933,6 +2957,13 @@ export class BaseMindooDB implements MindooDB {
   ): Promise<MindooAggregateResult> {
     if (request?.asOf != null) {
       const { asOf, timeBasis, ...rest } = request;
+      const t = normalizeTimePoint(asOf, "asOf");
+      const fields = [...(rest.groupBy ?? []), ...Object.values(rest.totals ?? {}).map((total) => total?.field)];
+      const source = rest.text ? null : await this.exactHistorySource(t, normalizeTimeBasis(timeBasis), fields, rest.filter);
+      if (source) {
+        const rows = await this.historyRowsAt(source, t, rest.filter, rest.idPrefix);
+        return { groups: aggregateRows(rows, rest), total: rows.length, coverage: "full" };
+      }
       const snapshot = await this.openAsOfInstance(asOf, timeBasis);
       return snapshot.aggregate!(rest, options);
     }
@@ -3015,12 +3046,120 @@ export class BaseMindooDB implements MindooDB {
       idPrefix: request.idPrefix,
       ...(projection ? { fields: projection } : {}),
     };
+    if (projection) {
+      // Both points in the covered period of an exact history index: no time-travel instances.
+      const at = to ?? semanticNow();
+      const source =
+        (await this.exactHistorySource(from, timeBasis, projection, request.filter)) &&
+        (await this.exactHistorySource(at, timeBasis, projection, request.filter));
+      if (source) {
+        const rowsAt = async (t: number) => ({
+          rows: (await this.historyRowsAt(source, t, request.filter, request.idPrefix)).map((row) => ({
+            docId: row.docId,
+            fields: Object.fromEntries(projection.filter((f) => row.fields[f] !== undefined).map((f) => [f, row.fields[f]])),
+            lastModified: row.lastModified,
+          })),
+          coverage: "full" as const,
+        });
+        return diffQueryResults(await rowsAt(from), await rowsAt(at), request, { from, to });
+      }
+    }
     const before = await (await this.openAsOfInstance(from, timeBasis)).query!(query, options);
     const after =
       to === null
         ? await this.query(query, options)
         : await (await this.openAsOfInstance(to, timeBasis)).query!(query, options);
     return diffQueryResults(before, after, request, { from, to });
+  }
+
+  /**
+   * The history index's query source when it answers a point-in-time
+   * request exactly: enabled with this clock, no coalescing, `t` inside the
+   * covered period after an update, every field tracked. `null` otherwise
+   * (the caller uses a time-travel instance).
+   */
+  private async exactHistorySource(
+    t: number,
+    timeBasis: TimeBasis,
+    fields: Array<string | undefined>,
+    filter: MindooQuery["filter"],
+  ): Promise<HistoryQuerySource | null> {
+    if (!this.historyIndexAllowed()) return null;
+    const setup = await this.getHistorySetup().catch(() => null);
+    if (!setup?.enabled || (setup.timeBasis ?? "trusted") !== timeBasis || (setup.coalesceSeconds ?? 60) !== 0) return null;
+    if (await this.isAclEnforced()) return null;
+    await this.getHistoryIndex().update();
+    const source = this.getHistoryIndex().querySource();
+    if (!source || source.status.state !== "ready") return null;
+    if (!fields.every((field) => field !== undefined && source.config.fields.includes(field))) return null;
+    if (!filterCovered(filter, source.config.fields)) return null;
+    if (source.status.coveredFrom !== null && t < source.status.coveredFrom) return null;
+    if (source.status.coveredUntil === null || t > source.status.coveredUntil) return null;
+    return source;
+  }
+
+  /** The documents at `t` from the history index, as summary-like rows. */
+  private async historyRowsAt(
+    source: HistoryQuerySource,
+    t: number,
+    filter: MindooQuery["filter"],
+    idPrefix: string | string[] | undefined,
+  ): Promise<Array<{ docId: string; fields: Record<string, unknown>; lastModified: number }>> {
+    const compiled = filter === undefined || filter === null ? null : compileHistoryFilter(filter, source.config.fields);
+    const rows: Array<{ docId: string; fields: Record<string, unknown>; lastModified: number }> = [];
+    for (const { docId, version } of await historyStateAt(source, t, idPrefix)) {
+      if (compiled && !compiled.matches(version.values, docId, version.from)) continue;
+      const fields: Record<string, unknown> = {};
+      source.config.fields.forEach((field, i) => {
+        if (version.values[i] !== undefined) fields[field] = version.values[i];
+      });
+      rows.push({ docId, fields, lastModified: version.from });
+    }
+    return rows;
+  }
+
+  /** The history index brought up to date, as a query source; throws when it is not enabled. */
+  private async historyQuerySource(): Promise<HistoryQuerySource> {
+    await this.updateHistoryIndex();
+    const source = this.getHistoryIndex().querySource();
+    if (!source) {
+      throw new MindooQueryError("The history index is not enabled for this database (see setHistorySetup).");
+    }
+    return source;
+  }
+
+  /** Field values over time from the history index (docs/history-index.md#queries). */
+  async queryHistory(request: MindooHistoryQuery, options?: HistoryQueryOptions): Promise<MindooHistoryQueryResult> {
+    return runHistoryQuery(await this.historyQuerySource(), request, options);
+  }
+
+  /** A measure per bucket (and group) over time, from the history index. */
+  async trend(request: MindooTrendRequest, options?: HistoryQueryOptions): Promise<MindooTrendResult> {
+    return historyTrend(await this.historyQuerySource(), request, options);
+  }
+
+  /** How long a field kept each value (count, average, median, p90), from the history index. */
+  async durations(
+    request: MindooDurationsRequest,
+    options?: HistoryQueryOptions,
+  ): Promise<{ values: MindooDurationStats[]; coverage: HistoryCoverage }> {
+    return historyDurations(await this.historyQuerySource(), request, options);
+  }
+
+  /** Value changes of a field (from → to) with counts, from the history index. */
+  async transitions(
+    request: MindooTransitionsRequest,
+    options?: HistoryQueryOptions,
+  ): Promise<{ transitions: MindooTransition[]; coverage: HistoryCoverage }> {
+    return historyTransitions(await this.historyQuerySource(), request, options);
+  }
+
+  /** How often values changed, per author, document or field, from the history index. */
+  async changeStats(
+    request: MindooChangeStatsRequest,
+    options?: HistoryQueryOptions,
+  ): Promise<{ stats: MindooChangeStat[]; coverage: HistoryCoverage }> {
+    return historyChangeStats(await this.historyQuerySource(), request, options);
   }
 
   /**

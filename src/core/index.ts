@@ -700,6 +700,26 @@ export {
   type SqliteHistoryTableOptions,
 } from "./history/HistoryTable";
 
+export {
+  trendBuckets,
+  type HistoryTime,
+  type HistoryCoverage,
+  type HistoryBucket,
+  type HistoryQueryOptions,
+  type MindooHistoryQuery,
+  type MindooHistoryRow,
+  type MindooHistoryQueryResult,
+  type MindooTrendRequest,
+  type MindooTrendPoint,
+  type MindooTrendResult,
+  type MindooDurationsRequest,
+  type MindooDurationStats,
+  type MindooTransitionsRequest,
+  type MindooTransition,
+  type MindooChangeStatsRequest,
+  type MindooChangeStat,
+} from "./history/historyQueries";
+
 // Ad-hoc query engine over the document summary buffer
 export {
   executeQuery,

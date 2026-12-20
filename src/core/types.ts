@@ -63,6 +63,20 @@ import type { ExtractionConfig } from "./extraction/types";
 import type { MindooAggregateRequest, MindooAggregateResult, MindooQuery, MindooQueryOptions, MindooQueryResult, TimeBasis } from "./query/types";
 import type { MindooCompareAtRequest, MindooCompareAtResult } from "./query/compareAt";
 import type { HistoryConfig, HistoryIndexStatus, HistoryIndexUpdateOptions } from "./history/types";
+import type {
+  HistoryCoverage,
+  HistoryQueryOptions,
+  MindooChangeStat,
+  MindooChangeStatsRequest,
+  MindooDurationStats,
+  MindooDurationsRequest,
+  MindooHistoryQuery,
+  MindooHistoryQueryResult,
+  MindooTransition,
+  MindooTransitionsRequest,
+  MindooTrendRequest,
+  MindooTrendResult,
+} from "./history/historyQueries";
 import type { EphemeralSummaryView, MindooQueryViewDefinition } from "./query/queryView";
 import type { MindooQuerySubscription } from "./query/queryLive";
 import type { VirtualViewUpdateOptions } from "./indexing/virtualviews/IVirtualViewDataProvider";
@@ -7006,6 +7020,21 @@ export interface MindooDB {
 
   /** Bring the history index up to date now (abortable, with progress). */
   updateHistoryIndex?(options?: HistoryIndexUpdateOptions): Promise<HistoryIndexStatus>;
+
+  /** Field values over time (spans), from the history index. */
+  queryHistory?(request: MindooHistoryQuery, options?: HistoryQueryOptions): Promise<MindooHistoryQueryResult>;
+
+  /** A measure per time bucket (and group): counts and totals at each bucket end, from the history index. */
+  trend?(request: MindooTrendRequest, options?: HistoryQueryOptions): Promise<MindooTrendResult>;
+
+  /** How long a field kept each value, from the history index. */
+  durations?(request: MindooDurationsRequest, options?: HistoryQueryOptions): Promise<{ values: MindooDurationStats[]; coverage: HistoryCoverage }>;
+
+  /** Value changes of a field (from → to), from the history index. */
+  transitions?(request: MindooTransitionsRequest, options?: HistoryQueryOptions): Promise<{ transitions: MindooTransition[]; coverage: HistoryCoverage }>;
+
+  /** How often values changed per author, document or field, from the history index. */
+  changeStats?(request: MindooChangeStatsRequest, options?: HistoryQueryOptions): Promise<{ stats: MindooChangeStat[]; coverage: HistoryCoverage }>;
 
   /**
    * Register a listener notified after documents change (local writes,

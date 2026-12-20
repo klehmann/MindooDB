@@ -157,6 +157,109 @@ plaintext, so the tables belong in the device's encrypted SQLite database
 (SQLCipher), like the summary rows. Hosts without SQLite get a
 `MemoryHistoryTable`, which is rebuilt in every session.
 
+## Queries
+
+All queries are declarative (no SQL leaves the engine), bring the index up
+to date first, and report `coverage`: `full`, `partial` (the range reaches
+outside `coveredFrom`…`coveredUntil`) or `building` (the first build is not
+done). Filters use the expression language (`v.*` or formula text) and may
+only reference tracked fields. Without the history index enabled they throw.
+
+**Time semantics.** A value set at t is valid for points in time *after* t,
+up to and including the time it was replaced: the state at t is the version
+with `validFrom < t <= validTo`. That is exactly what a time-travel cutoff t
+shows (entries before t).
+
+### Field history: `db.queryHistory()`
+
+```typescript
+const rows = await db.queryHistory({
+  time: { between: [Date.parse("2026-01-01"), Date.now()] },
+  fields: ["stage", "amount"],
+  filter: v.eq(v.field("type"), "deal"),   // on the state where each span starts
+  direction: "ascending",                   // by validFrom
+  limit: 500,
+});
+// rows.rows: [{ docId, field, value, validFrom, validTo, author }], rows.total
+```
+
+`time` follows `FOR SYSTEM_TIME` of SQL:2011: `{ asOf }`, `{ fromTo: [a, b] }`
+(`validFrom < b AND validTo > a`), `{ between: [a, b] }` (`validFrom <= b AND
+validTo > a`), `{ containedIn: [a, b] }` (`validFrom >= a AND validTo <= b`)
+and `{ all: true }`. `docId` returns one document's history.
+
+### Trends: `db.trend()`
+
+```typescript
+const series = await db.trend({
+  range: [Date.parse("2026-01-01"), Date.now()],
+  bucket: "week",                 // day | week (ISO, Monday) | month | quarter | year | width in ms
+  utcOffsetMinutes: 60,           // calendar of the buckets, default 0 (UTC)
+  filter: v.eq(v.field("type"), "deal"),
+  groupBy: "stage",
+  totals: { amount: { op: "sum", field: "amount" }, n: { op: "count", field: "amount" } },
+});
+// series.points: [{ start, end, label: "2026-W01", key: "open", count: 41, totals: { amount: 812000, n: 41 } }, …]
+```
+
+Each point is the state at the **end** of its bucket (the last bucket ends at
+`range[1]`), grouped like `db.aggregate()` (a list value is one group; use
+scalar fields for grouping). Totals: `sum`, `avg`, `min`, `max`, `count`.
+
+On SQLite, without a filter and with `sum`/`avg`/`count`, the trend is one
+SQL statement over the version table: +1 (and the numbers) at the bucket
+where a version starts, −1 where it ends, then a running sum per group
+(window function), so it reads every version once instead of once per
+bucket. Calendar buckets use a lookup table of bucket starts. Everything
+else runs in JavaScript over the versions, with the same result.
+
+### Durations: `db.durations()`
+
+```typescript
+const dwell = await db.durations({ field: "status", range: [jan1, now], filter: v.eq(v.field("type"), "ticket") });
+// dwell.values: [{ value: "waiting", count, docs, totalMs, avgMs, minMs, maxMs, medianMs, p90Ms }, …]
+```
+
+Spans are clipped to the range; a value that is still valid counts up to
+`range[1]`.
+
+### Transitions: `db.transitions()`
+
+```typescript
+const flows = await db.transitions({ field: "stage", range: [jan1, now] });
+// flows.transitions: [{ from: "lead", to: "open", count: 88, avgAfterMs }, { from: null, to: "lead", … }, …]
+```
+
+A transition is a span that directly follows another span of the same
+field; `from: null` means the field got its first value (document created,
+field set, or document undeleted). `avgAfterMs` is how long the `from` value
+had lasted: the basis for funnels and Sankey diagrams.
+
+### Change activity: `db.changeStats()`
+
+```typescript
+const busy = await db.changeStats({ fields: ["price"], range: [jan1, now], groupBy: "docId", limit: 10 });
+// busy.stats: [{ key, changes, sets }]   // groupBy: "_author" | "docId" | "field"
+```
+
+### `asOf` and `compareAt` from the index
+
+`db.aggregate({ asOf })` and `db.compareAt({ fields })` are answered from
+the history index, without opening time-travel instances, when the index
+gives the exact answer: `historySetup` enabled with the same `timeBasis` as
+the request and `coalesceSeconds: 0`, every grouped, totalled, compared and
+filtered field tracked, and the point in time inside the covered period
+(after an update). Otherwise they use time-travel instances as before. Rows
+from the index carry the start of their version as `lastModified`.
+
+### SQL and JavaScript paths
+
+Every query runs in JavaScript over the stored versions (the only path of the
+memory table). On SQLite, SQL does the trend aggregation and selects the
+spans for durations, transitions and change statistics; `{ useSql: false }`
+forces the JavaScript path. Tests compare both paths and compare trends with
+time-travel instances at every bucket end.
+
 ## Sizes and speed
 
 Measured with the opt-in benchmark (`BENCH_HISTORY=1 npm test --
@@ -176,7 +279,24 @@ silicon), Node 24, 4 materialization workers:
 The prototype of the concept reached 0.08 ms per entry and 48 B per field
 row (30 MB without a version table).
 
-Query times are listed under [Queries](#queries).
+Query times on the 50,000-deal index (median of five runs, the index brought
+up to date before each query as always):
+
+| Query | Time | Prototype |
+|---|---|---|
+| `aggregate({ groupBy: ["stage"], asOf })` from the index | 189 ms | 46 ms (one SQL `GROUP BY`) |
+| `trend` 51 weeks × stage, count + sum (SQL delta + window) | 305 ms | 168 ms |
+| same in JavaScript (`useSql: false`) | 1,576 ms | 550 ms |
+| `trend` 12 months × stage (SQL, calendar buckets) | 360 ms | |
+| `durations` per stage (with median and p90) | 410 ms | 36 ms (average only) |
+| `transitions` stage → stage | 576 ms | 70 ms |
+| `changeStats` per author | 1,068 ms | |
+| one document's full field history | 0.1 ms | < 0.1 ms |
+
+For comparison: one time-travel instance (open + `aggregate()`) takes 1.6 to
+9.8 s per point in time, a weekly series over a year therefore minutes.
+The prototype's queries read narrower tables (only the measured columns and
+no authors); see the PR for possible next steps.
 
 ## Privacy
 

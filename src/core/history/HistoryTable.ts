@@ -50,7 +50,8 @@ export interface HistoryTable {
   readDocuments(historyKey: string, afterDocId: string | null, limit: number): Promise<HistoryDocument[]>;
   /** Remove the versions and spans that ended at or before `cutoff`. */
   pruneEndedBefore(historyKey: string, cutoff: number): Promise<void>;
-  stats(historyKey: string): Promise<HistoryTableStats>;
+  /** Counts; with `withSize` also the bytes (SQLite `dbstat`, a pass over the whole file). */
+  stats(historyKey: string, options?: { withSize?: boolean }): Promise<HistoryTableStats>;
   /** Remove the key with all its rows. */
   clear(historyKey: string): Promise<void>;
   clearAll(): Promise<void>;
@@ -668,7 +669,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
     );
   }
 
-  async stats(historyKey: string): Promise<HistoryTableStats> {
+  async stats(historyKey: string, options: { withSize?: boolean } = {}): Promise<HistoryTableStats> {
     const info = await this.keyInfo(historyKey);
     if (!info) return { docs: 0, versions: 0, rows: 0, sizeBytes: null };
     return this.enqueue(async () => {
@@ -679,7 +680,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
         (await this.executor.get(`SELECT count(*) AS c FROM ${p}hist_field WHERE f >= ? AND f < ?`, [info.n * FIELD_ID_STRIDE, (info.n + 1) * FIELD_ID_STRIDE]))?.c ?? 0,
       );
       let sizeBytes: number | null = null;
-      try {
+      if (options.withSize) try {
         // Whole tables (shared by all keys), so exact only with one key; the
         // version table is this key's own.
         const sizes = await this.executor.all(`SELECT name, SUM(pgsize) AS bytes FROM dbstat GROUP BY name`);
