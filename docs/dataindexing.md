@@ -615,6 +615,12 @@ const path = graphIndex.findPath("doc1", "doc2");
 
 ### 7. Time-Series Indexes
 
+> **Implemented** as the [history index](history-index.md): per document
+> and tracked field every value with its validity span, built in the
+> materialization workers, opt-in via `historySetup`, with progress and
+> abort. Point-in-time queries without it: `asOf` and `compareAt` in
+> [timetravel.md](timetravel.md). The sketch below is the original idea.
+
 **Concept:**
 If documents have temporal aspects, build time-series indexes optimized for time-range queries.
 

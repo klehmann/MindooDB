@@ -151,6 +151,25 @@ const store = withSummaryTable(
 
 Like the doc-state rows, the summary rows are not encrypted by MindooDB and belong in an encrypted database (SQLCipher) on devices. `withSummaryTable` and `withDocStateTable` can be combined in either order.
 
+#### History table
+
+The [history index](history-index.md) (opt-in via `historySetup`) keeps every past value of the tracked fields. With a `SqliteHistoryTable` on the cache store its rows live in SQLite (about 50 bytes per field change); without one it uses a `MemoryHistoryTable` and is rebuilt in every session.
+
+```typescript
+import { SqliteHistoryTable, withHistoryTable } from "mindoodb";
+
+const store = withHistoryTable(
+  withSummaryTable(cacheStore, new SqliteSummaryTable(createNodeSqliteExecutor(db))),
+  new SqliteHistoryTable(createNodeSqliteExecutor(db)),
+);
+```
+
+- tables `hist_key`, `hist_doc`, `hist_dict`, `hist_field` (one row per field and value span, `WITHOUT ROWID`) and one version table `hist_ver_<n>` per database; `tablePrefix` lets them share a database file with the other tables
+- one key per database (`<tenantId>/<cacheIdentity>/history`); a changed `historySetup` drops and rebuilds that key's rows
+- purge and key revocation delete a document's rows at once; `clear()` of the cache store clears the table too
+- the rows are plaintext like the summary rows: keep them in an encrypted database (SQLCipher) on devices
+- `withHistoryTable`, `withSummaryTable`, `withFulltextTable` and `withDocStateTable` combine in any order
+
 #### Cache key scoping
 
 Each database's cache entries are scoped by a prefix constructed from the tenant ID and a store identity:

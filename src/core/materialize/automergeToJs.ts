@@ -90,3 +90,8 @@ export function automergeDocToJs(doc: unknown): Record<string, unknown> {
   }
   return walk(doc, 0) as Record<string, unknown>;
 }
+
+/** One value of an Automerge document as plain JS (see {@link automergeDocToJs}). */
+export function automergeValueToJs(value: unknown): unknown {
+  return walk(value, 0);
+}

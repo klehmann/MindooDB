@@ -22,7 +22,8 @@ import type { ResolvedSummaryConfig } from "../indexing/summary/types";
 import { extractFulltextFields } from "../indexing/fulltext/extractFulltextText";
 import type { ResolvedFulltextConfig } from "../indexing/fulltext/types";
 import type { StoreEntryMetadata } from "../types";
-import { automergeDocToJs } from "./automergeToJs";
+import { automergeDocToJs, automergeValueToJs } from "./automergeToJs";
+import { toSummaryValue } from "../indexing/summary/extractSummaryFields";
 
 /** One store entry to verify, decrypt and apply. */
 export interface MaterializeEntry {
@@ -51,6 +52,21 @@ export interface MaterializeTask {
   fulltext?: { config: ResolvedFulltextConfig; extractors: boolean };
   /** The process's document load budget (setDocumentLoadBudget), in bytes. */
   loadBudget?: number | null;
+  /**
+   * History task (docs/history-index.md): apply `entries` one at a time in
+   * the given (time) order, without a snapshot, and report the tracked
+   * field values after each entry listed in `emitAfter` (ascending entry
+   * indexes). Entries whose hash or signature fails are not applied.
+   */
+  history?: { fields: string[]; emitAfter: number[] };
+}
+
+/** Field values after one entry of a history task. */
+export interface HistoryTaskState {
+  /** Index of the entry in the task. */
+  index: number;
+  /** Values in the order of `history.fields`; `undefined` = absent. */
+  values: unknown[];
 }
 
 export type MaterializeResult =
@@ -69,11 +85,22 @@ export type MaterializeResult =
       attachmentText?: string | null;
       /** An attachment needs an extractor: index this document in the main thread. */
       fulltextNeedsDocument?: boolean;
+      /** History task: the values after each `emitAfter` entry. */
+      historyStates?: HistoryTaskState[];
     }
   | { docId: string; ok: false; reason: string };
 
 export interface MaterializeDeps {
   subtle: SubtleCrypto;
+  /**
+   * Synchronous crypto of the host (Node workers: `node:crypto`), used
+   * instead of WebCrypto where it applies. Each function returns
+   * `undefined` for an entry it does not handle (the async path then does).
+   */
+  sync?: {
+    verify(entry: MaterializeEntry): boolean | undefined;
+    decrypt(entry: MaterializeEntry, keys: Record<string, Uint8Array[]>): Uint8Array | null | undefined;
+  };
   /** Imported Ed25519 verify keys per PEM (kept between tasks). */
   verifyKeys?: Map<string, Promise<CryptoKey>>;
   /** Imported AES keys per raw key (kept between tasks). */
@@ -116,6 +143,8 @@ function aesKey(deps: MaterializeDeps, raw: Uint8Array): Promise<CryptoKey> {
 }
 
 async function verifyEntry(deps: MaterializeDeps, entry: MaterializeEntry): Promise<boolean> {
+  const sync = deps.sync?.verify(entry);
+  if (sync !== undefined) return sync;
   if ((await computeContentHash(entry.data, deps.subtle)) !== entry.meta.contentHash) return false;
   const key = await verifyKey(deps, entry.meta.createdByPublicKey);
   return verifyEntrySignatureWithImportedKey(entry.meta, entry.data, key, deps.subtle, {
@@ -131,6 +160,8 @@ async function decryptEntry(
 ): Promise<Uint8Array | null> {
   const payload = entry.data;
   if (payload.length < 12) return null;
+  const sync = deps.sync?.decrypt(entry, keys);
+  if (sync !== undefined) return sync;
   const iv = payload.slice(0, 12);
   const encrypted = payload.slice(12);
   for (const raw of keys[entry.meta.decryptionKeyId] ?? []) {
@@ -186,8 +217,54 @@ function fulltextOf(
   return { fulltextFields, attachmentText: parts.length > 0 ? parts.join(" ") : null };
 }
 
+/** The value of a field path of an Automerge document, as the summary stores it. */
+export function historyFieldValue(doc: unknown, path: string): unknown {
+  let current: unknown = doc;
+  for (const segment of path.split(".")) {
+    if (current === null || typeof current !== "object" || Array.isArray(current)) return undefined;
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return current === undefined ? undefined : toSummaryValue(automergeValueToJs(current));
+}
+
+/** See {@link MaterializeTask.history}. */
+async function materializeHistory(task: MaterializeTask, deps: MaterializeDeps): Promise<MaterializeResult> {
+  const { docId } = task;
+  const history = task.history!;
+  const verified = await Promise.all(task.entries.map((entry) => verifyEntry(deps, entry)));
+  const invalidEntryIds = task.entries.filter((_, i) => !verified[i]).map((entry) => entry.meta.id);
+  const decrypted = await Promise.all(
+    task.entries.map((entry, i) => (verified[i] ? decryptEntry(deps, entry, task.keys) : Promise.resolve(null))),
+  );
+  if (decrypted.some((plain, i) => verified[i] && !plain)) return { docId, ok: false, reason: "key" };
+  let doc = Automerge.init() as unknown;
+  const appliedEntryIds: string[] = [];
+  const historyStates: HistoryTaskState[] = [];
+  let emit = 0;
+  for (let i = 0; i < task.entries.length; i++) {
+    const plain = decrypted[i];
+    if (plain) {
+      doc = Automerge.loadIncremental(doc as never, plain);
+      appliedEntryIds.push(task.entries[i].meta.id);
+    }
+    while (emit < history.emitAfter.length && history.emitAfter[emit] < i) emit++;
+    if (history.emitAfter[emit] === i) {
+      historyStates.push({ index: i, values: history.fields.map((field) => historyFieldValue(doc, field)) });
+      emit++;
+    }
+  }
+  return { docId, ok: true, appliedEntryIds, invalidEntryIds, historyStates };
+}
+
 export async function materializeDocument(task: MaterializeTask, deps: MaterializeDeps): Promise<MaterializeResult> {
   const { docId } = task;
+  if (task.history) {
+    try {
+      return await materializeHistory(task, deps);
+    } catch (error) {
+      return { docId, ok: false, reason: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
+    }
+  }
   const fail = (reason: string): MaterializeResult => ({ docId, ok: false, reason });
   const previousBudget = getDocumentLoadBudget();
   if (task.loadBudget !== undefined) setDocumentLoadBudget(task.loadBudget);

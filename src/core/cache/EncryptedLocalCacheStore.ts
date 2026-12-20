@@ -1,6 +1,7 @@
 import { getDocStateTable, type DocStateTable } from "./DocStateTable";
 import { getSummaryTable, type SummaryTable } from "./SummaryTable";
 import { getFulltextTable, type FulltextTable } from "./FulltextTable";
+import { getHistoryTable, type HistoryTable } from "../history/HistoryTable";
 import { listCacheIds, LocalCacheStore } from "./LocalCacheStore";
 import { CryptoAdapter } from "../crypto/CryptoAdapter";
 import { DEFAULT_PBKDF2_ITERATIONS, resolvePbkdf2Iterations } from "../crypto/pbkdf2Iterations";
@@ -286,6 +287,10 @@ export class EncryptedLocalCacheStore implements LocalCacheStore {
 
   getFulltextTable(): FulltextTable | null {
     return getFulltextTable(this.inner);
+  }
+
+  getHistoryTable(): HistoryTable | null {
+    return getHistoryTable(this.inner);
   }
 
   async clear(): Promise<void> {

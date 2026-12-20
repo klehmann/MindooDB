@@ -181,6 +181,9 @@ export function withSummaryTable(store: LocalCacheStore, table: SummaryTable): S
     ...(typeof (store as { getFulltextTable?: unknown }).getFulltextTable === "function"
       ? { getFulltextTable: () => (store as unknown as { getFulltextTable(): unknown }).getFulltextTable() }
       : {}),
+    ...(typeof (store as { getHistoryTable?: unknown }).getHistoryTable === "function"
+      ? { getHistoryTable: () => (store as unknown as { getHistoryTable(): unknown }).getHistoryTable() }
+      : {}),
     ...(docStateTable ? { getDocStateTable: () => docStateTable } : {}),
   } as SummaryCapableCacheStore;
 }

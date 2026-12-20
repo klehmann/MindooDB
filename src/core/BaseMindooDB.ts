@@ -329,6 +329,16 @@ import {
   type MindooCompareAtResult,
 } from "./query/compareAt";
 import { createEphemeralSummaryView } from "./query/queryView";
+import { HistoryIndex } from "./history/HistoryIndex";
+import { getHistoryTable, MemoryHistoryTable, type HistoryTable } from "./history/HistoryTable";
+import {
+  HISTORY_SETUP_FIELD,
+  sanitizeHistoryConfig,
+  type HistoryConfig,
+  type HistoryIndexStatus,
+  type HistoryIndexUpdateOptions,
+} from "./history/types";
+import { InlineMaterializationPool } from "./materialize/pool";
 import type {
   EphemeralSummaryView,
   MindooQueryViewDefinition,
@@ -1186,6 +1196,13 @@ export class BaseMindooDB implements MindooDB {
   private changeNotificationHolds: number = 0;
   /** Fire-and-forget work of this database; see {@link whenBackgroundIdle}. */
   private readonly backgroundTasks = new BackgroundTaskTracker();
+  /** History index (docs/history-index.md), created on first use. */
+  private historyIndex: HistoryIndex | null = null;
+  /** Rows of the history index when the cache store has no HistoryTable. */
+  private historyMemoryTable: MemoryHistoryTable | null = null;
+  private historySetupProbed = false;
+  private historyAutoUpdateRunning = false;
+  private historyAutoUpdatePending = false;
 
   // ---------------------------------------------------------------------------
   // Summary auto-follow (see setSummaryAutoUpdateEnabled): keeps the summary
@@ -1461,6 +1478,11 @@ export class BaseMindooDB implements MindooDB {
     // Full-text auto-follow: same coalesced events, opt-in activation.
     this.addChangeListener((event) => {
       this.handleChangesForFulltextAutoUpdate(event.changes);
+    });
+
+    // History index auto-follow: opt-in via historySetup.
+    this.addChangeListener((event) => {
+      this.handleChangesForHistoryAutoUpdate(event.changes);
     });
   }
 
@@ -2283,6 +2305,186 @@ export class BaseMindooDB implements MindooDB {
         this.logger.warn(`Summary auto-update failed: ${error}`);
       } finally {
         this.summaryAutoUpdateRunning = false;
+      }
+    })());
+  }
+
+  // ---------------------------------------------------------------------------
+  // History index (see docs/history-index.md)
+  // ---------------------------------------------------------------------------
+
+  /** Whether this database can have a history index (not the system databases, not a snapshot). */
+  private historyIndexAllowed(): boolean {
+    return (
+      this.timeTravelDate === null &&
+      !this._isAdminOnlyDb &&
+      this.bulkMaterializationAllowed()
+    );
+  }
+
+  /**
+   * The history index of this database (created on first use). Its
+   * configuration comes from `historySetup` in the `dbsetup` document.
+   * @internal Use the db.*History* methods.
+   */
+  getHistoryIndex(): HistoryIndex {
+    if (!this.historyIndexAllowed()) {
+      throw new Error(`Database "${this.store.getId()}" has no history index (system database or time-travel instance).`);
+    }
+    if (!this.historyIndex) {
+      this.historyIndex = new HistoryIndex({
+        store: this.store,
+        logger: this.logger,
+        historyKey: `${this.getCachePrefix()}/history`,
+        getSetup: () => this.getHistorySetup(),
+        getSummaryInclude: async () => (await this.getSummarySetup())?.include ?? [],
+        getTable: () => this.getHistoryTableForIndex(),
+        getPool: () => this.tenant.getMaterializationPool() ?? new InlineMaterializationPool(this.getSubtle()),
+        prepareEntry: async (entry, trustedAuthors) => {
+          if (await this.shouldSkipLoadedEntryForBuiltin(entry)) return null;
+          let trusted = trustedAuthors.get(entry.createdByPublicKey);
+          if (trusted === undefined) {
+            trusted = (await this.getOrImportPublicKey(entry.createdByPublicKey)) !== null;
+            trustedAuthors.set(entry.createdByPublicKey, trusted);
+          }
+          if (!trusted) return null;
+          const { encryptedData, ...meta } = entry;
+          return { meta, data: encryptedData, requireMetadataSignature: await this.requiresMetadataSignature(entry) };
+        },
+        getKeyVersions: async (keyId) => {
+          try {
+            return await this.tenant.getDecryptionKeyVersions(keyId);
+          } catch {
+            return [];
+          }
+        },
+        isDeleted: (replayEntries) => this.computeIsDeletedFromMetadata(replayEntries),
+        isExcludedDoc: (docId) => docId === DB_SETUP_DOC_ID,
+        now: () => semanticNow(),
+      });
+    }
+    return this.historyIndex;
+  }
+
+  private getHistoryTableForIndex(): HistoryTable {
+    const table = getHistoryTable(this.cacheManager?.getStore());
+    if (table) return table;
+    if (!this.historyMemoryTable) this.historyMemoryTable = new MemoryHistoryTable();
+    return this.historyMemoryTable;
+  }
+
+  /**
+   * The history index configuration of the synced setup document
+   * (`dbsetup`, field `historySetup`), or `null`.
+   */
+  async getHistorySetup(): Promise<HistoryConfig | null> {
+    try {
+      const doc = await this.getDocument(DB_SETUP_DOC_ID);
+      return sanitizeHistoryConfig(doc.getData()[HISTORY_SETUP_FIELD]) ?? null;
+    } catch (error) {
+      if (error instanceof DocumentNotFoundError || error instanceof DocumentDeletedError) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Write the history index configuration into the synced setup document
+   * (`null` removes it; the index is then dropped on every device).
+   * Idempotent: an unchanged configuration writes nothing.
+   */
+  async setHistorySetup(config: HistoryConfig | null): Promise<void> {
+    const sanitized = config === null ? null : (sanitizeHistoryConfig(config) ?? {});
+    const current = await this.getHistorySetup();
+    if (JSON.stringify(current) === JSON.stringify(sanitized)) {
+      return;
+    }
+    const doc = await this.createDocument({ id: DB_SETUP_DOC_ID });
+    await this.changeDoc(doc, (d) => {
+      const data = d.getData();
+      if (sanitized === null) {
+        delete data[HISTORY_SETUP_FIELD];
+      } else {
+        data[HISTORY_SETUP_FIELD] = sanitized;
+      }
+    });
+  }
+
+  /** Progress and coverage of the history index (`disabled` without an enabled setup). */
+  async getHistoryIndexStatus(): Promise<HistoryIndexStatus> {
+    if (!this.historyIndexAllowed()) {
+      return {
+        state: "disabled", fields: [], timeBasis: "trusted", entriesDone: 0, entriesTotal: 0, docsDone: 0, docsTotal: 0,
+        etaMs: null, coveredFrom: null, coveredUntil: null, docs: 0, versions: 0, rows: 0, sizeBytes: null,
+        storage: "memory", lastError: null,
+      };
+    }
+    const index = this.getHistoryIndex();
+    const status = index.getStatus();
+    if (status.state === "idle" && !(await this.getHistorySetup())?.enabled) status.state = "disabled";
+    return status;
+  }
+
+  /** Listen to the progress of every history index run (also background ones). */
+  onHistoryIndexProgress(listener: (status: HistoryIndexStatus) => void): () => void {
+    return this.getHistoryIndex().onProgress(listener);
+  }
+
+  /**
+   * Bring the history index up to date now (a first build, or the new
+   * entries since the last update). With `signal`, the run stops after the
+   * current batch and continues with the next update.
+   */
+  async updateHistoryIndex(options?: HistoryIndexUpdateOptions): Promise<HistoryIndexStatus> {
+    if (await this.isAclEnforced()) {
+      throw new Error("The history index is not available for databases with access control lists yet.");
+    }
+    return this.getHistoryIndex().update(options);
+  }
+
+  /**
+   * Change-event hook: while the history setup is enabled, the index
+   * follows the database in the background (like the summary).
+   */
+  private handleChangesForHistoryAutoUpdate(changes: DbChange[]): void {
+    if (!this.summaryAutoUpdateEnabled || !this.historyIndexAllowed()) {
+      return;
+    }
+    const hasSetupChange = changes.some((change) => change.docId === DB_SETUP_DOC_ID);
+    if (!this.historyIndex) {
+      if (!hasSetupChange && this.historySetupProbed) return;
+      this.historySetupProbed = true;
+      this.backgroundTasks.run((async () => {
+        try {
+          if ((await this.getHistorySetup())?.enabled !== true) return;
+          this.scheduleHistoryAutoUpdate();
+        } catch (error) {
+          this.logger.warn(`History index auto-activation failed: ${error}`);
+        }
+      })());
+      return;
+    }
+    this.scheduleHistoryAutoUpdate();
+  }
+
+  private scheduleHistoryAutoUpdate(): void {
+    if (this.historyAutoUpdateRunning) {
+      this.historyAutoUpdatePending = true;
+      return;
+    }
+    this.historyAutoUpdateRunning = true;
+    this.backgroundTasks.run((async () => {
+      try {
+        do {
+          this.historyAutoUpdatePending = false;
+          if (await this.isAclEnforced()) return;
+          await this.getHistoryIndex().update();
+        } while (this.historyAutoUpdatePending && this.summaryAutoUpdateEnabled);
+      } catch (error) {
+        this.logger.warn(`History index auto-update failed: ${error}`);
+      } finally {
+        this.historyAutoUpdateRunning = false;
       }
     })());
   }
@@ -5254,6 +5456,13 @@ export class BaseMindooDB implements MindooDB {
     this.summaryStore?.removeDocument(docId);
     // Nor extracted plaintext tokens in the full-text index.
     this.fulltextIndex?.removeDocument(docId);
+    // Nor the document's past values in the history index.
+    if (this.historyIndex) {
+      const history = this.historyIndex;
+      this.backgroundTasks.run(
+        history.removeDocuments([docId]).catch((error) => this.logger.warn(`History index: removing ${docId} failed: ${error}`)),
+      );
+    }
 
     const store = this.cacheManager?.getStore();
     if (store) {

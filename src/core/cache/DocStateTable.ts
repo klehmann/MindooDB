@@ -117,6 +117,9 @@ export function withDocStateTable(
     },
     getDocStateTable: () => table,
     // Keep a FulltextTable of `store` (see withFulltextTable).
+    ...(typeof (store as { getHistoryTable?: unknown }).getHistoryTable === "function"
+      ? { getHistoryTable: () => (store as unknown as { getHistoryTable(): unknown }).getHistoryTable() }
+      : {}),
     ...(typeof (store as { getFulltextTable?: unknown }).getFulltextTable === "function"
       ? { getFulltextTable: () => (store as unknown as { getFulltextTable(): unknown }).getFulltextTable() }
       : {}),

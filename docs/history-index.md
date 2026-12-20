@@ -1,0 +1,203 @@
+# History Index
+
+## Overview
+
+MindooDB never overwrites anything: every change is a signed entry in an
+append-only store, so every past state of a database can be reconstructed.
+[Time-travel instances](timetravel.md#time-travel-database-instances) do
+exactly that for one point in time. For **trends and periods** they are too
+expensive: a weekly series over a year would materialize the database 52
+times.
+
+The **history index** keeps, per document and tracked field, every value
+the field ever had together with the time span it was valid in (system-time
+versioning in the sense of SQL:2011). It is a local, derived index like the
+summary and the full-text index:
+
+- **Opt-in per database**, configured in the synced `dbsetup` document;
+  every device builds its own index from what *it* can decrypt.
+- **Built in the background**, in the materialization workers, with
+  progress, abort and resume.
+- **Exact**: for a point in time t the index holds the state that
+  `openDB(id, { timeTravelDate: t, timeBasis })` shows (verified by a
+  property test with concurrent edits on two replicas and entries an
+  offline replica delivers late).
+- **Compact**: about 50 bytes per field change in SQLite.
+
+Queries over the index (`queryHistory`, `trend`, `durations`,
+`transitions`, `changeStats`) are described in [Queries](#queries).
+
+## Setup
+
+```typescript
+await db.setHistorySetup({
+  enabled: true,
+  fields: ["stage", "amount", "owner"],  // dot paths allowed; omitted: summarySetup.include
+  timeBasis: "trusted",                  // default; or "author" (see timetravel.md)
+  coalesceSeconds: 60,                   // default; 0 = every point in time
+  retentionDays: 730,                    // omit to keep everything
+  idPrefixes: ["deal"],                  // like SummaryConfig.idPrefixes
+});
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Nothing is built without it. Setting `null` (or `enabled: false`) drops the index on every device. |
+| `fields` | `summarySetup.include` | Field paths to track, at most 32. Fields starting with `_` are internal and cannot be tracked. |
+| `timeBasis` | `"trusted"` | Clock of the spans: witness time (stable past) or the author's clock. See [Which clock](timetravel.md#which-clock-timebasis). |
+| `coalesceSeconds` | `60` | Changes of the same author within this many seconds of each other become one version, stamped with the time of the last of them, so a typing session does not create a version per keystroke. With `0` every answer equals the time-travel instance exactly. |
+| `retentionDays` | none | Spans that *ended* longer ago are dropped from the index (never from the store). Values still valid are always kept. |
+| `idPrefixes` | all | Only documents whose id matches a prefix. The `dbsetup` document itself is never indexed. |
+
+The setup syncs like `summarySetup` and `fulltextSetup`. Changing it
+rebuilds the index from scratch (the fingerprint of fields, clock,
+coalescing, retention and prefixes no longer matches). System databases
+(directory, user directory, join requests, admin-only databases) and
+time-travel instances have no history index. Databases with access control
+lists (ACL-enforced) are not supported yet: `updateHistoryIndex()` throws
+there and the background run skips them.
+
+### Following the database
+
+Once enabled, the index follows the database in the background like the
+summary: after every coalesced change event (a sync batch, a local commit)
+it indexes the new entries. `setSummaryAutoUpdateEnabled(false)` stops
+that for all derived indexes; `updateHistoryIndex()` then runs it on
+demand.
+
+## Progress
+
+The build follows the pattern of the VirtualViews (`onProgress`,
+`AbortSignal`), so apps and Haven need nothing new:
+
+```typescript
+const status = await db.getHistoryIndexStatus();
+// { state: "disabled" | "idle" | "building" | "catching-up" | "ready" | "paused" | "error",
+//   entriesDone, entriesTotal, docsDone, docsTotal, etaMs,
+//   coveredFrom, coveredUntil, docs, versions, rows, sizeBytes, storage, lastError }
+
+const off = db.onHistoryIndexProgress((s) => bar.update(s.entriesDone / s.entriesTotal, s.etaMs));
+const controller = new AbortController();
+await db.updateHistoryIndex({ signal: controller.signal, onProgress: (s) => console.log(s.state, s.etaMs) });
+```
+
+- `entriesTotal` comes from the one metadata scan at the start of a run, so
+  the percentage is real from the first report; `etaMs` is derived from the
+  rate of the run so far. The first batch reports at once, then about twice
+  a second.
+- `abort()` stops the run after the current batch (`state: "paused"`). The
+  next update continues where it stopped: documents already written are
+  kept unless they changed in the meantime.
+- `coveredUntil` is the time of the last completed update; `coveredFrom` the
+  retention limit (`null`: the whole history). The index answers exactly in
+  between.
+- `onHistoryIndexProgress` sees every run, also the background ones.
+
+## How it is built
+
+1. **One metadata scan** over the store (`scanEntriesSince`, no payloads),
+   grouped by document. Later updates scan from the stored cursor and
+   re-read the complete metadata of the touched documents only.
+2. **Per document, the entries in time order** (author clock: `createdAt`;
+   trusted clock: `receivedAt`, legacy `createdAt`; entries not yet
+   witnessed are left out under the trusted clock and indexed once their
+   receipt arrives). Entries at the same instant always form one point in
+   time; with coalescing, a run of one author's entries too.
+3. **Batches of about 2000 entries** are fetched with one `getEntries` call
+   and handed to the tenant's `MaterializationPool` as tasks of type
+   `history`. Two batches are in flight, so the main thread prepares the
+   next while the workers run.
+4. **Trust is decided in the main thread** (is the author a member, the
+   metadata-signature floor, which key versions), exactly like for the
+   summary's bulk materialization. **The worker computes**: content hash,
+   Ed25519 signature, AES-GCM and Automerge. There is no "already verified"
+   flag: an entry whose hash or signature fails is not applied. Node
+   workers use `node:crypto` synchronously, one core each, instead of
+   queueing all crypto on the shared WebCrypto thread pool.
+5. The worker applies the entries **one at a time to one running Automerge
+   document** (no clones) and reports the tracked field values after each
+   point in time. Deletion is derived from metadata in the main thread, the
+   same way the database derives it, so a document deleted or undeleted
+   concurrently ends up in the same state as in a time-travel instance.
+6. **Late entries** (an offline device delivering entries older than what is
+   indexed) simply make their document part of the next update; its
+   versions are recomputed. Witness receipts re-deliver entries the same
+   way.
+
+Without a materialization pool the same tasks run inline in the main
+thread (slower, same result).
+
+## Data model
+
+Per document the index keeps **versions**: the tracked values valid from
+one point in time to the next. A version that starts at t is visible to
+points in time *after* t, just like a time-travel cutoff shows the entries
+*before* it. Consecutive versions with the same tracked values are merged,
+so a change of an untracked field costs nothing. A deleted document has no
+version for the time it is deleted.
+
+From the versions the index derives **field spans**: per field and value
+the time it was valid, with the author who set it.
+
+In SQLite (`SqliteHistoryTable`, attached to the cache store with
+`withHistoryTable`, like the summary table) the layout is the compact
+variant of the prototype:
+
+| Table | Rows |
+|---|---|
+| `hist_key` | one per database (its number, fields, cursor and status) |
+| `hist_doc` | document ids (and decryption key ids) as numbers |
+| `hist_dict` | JSON values and author keys as numbers |
+| `hist_field` | one per field and value span: `(f, valid_from, d)` primary key, `WITHOUT ROWID`; numbers in `num`, other values as dictionary numbers |
+| `hist_ver_<n>` | one per version, a number/value column pair per field, for trends in one pass |
+
+Values are stored as the summary stores them (timestamps as ISO strings,
+`MindooValue` JSON as is). Automerge never leaves the engine. The rows are
+plaintext, so the tables belong in the device's encrypted SQLite database
+(SQLCipher), like the summary rows. Hosts without SQLite get a
+`MemoryHistoryTable`, which is rebuilt in every session.
+
+## Sizes and speed
+
+Measured with the opt-in benchmark (`BENCH_HISTORY=1 npm test --
+HistoryIndexBench`), the scenario of the prototype: CRM deals over one
+simulated year with stage, amount, owner, probability and region tracked,
+an untracked title, 2.5 % of the lost deals deleted. MacBook (Apple
+silicon), Node 24, 4 materialization workers:
+
+| | 5,000 deals (25,450 entries) | 50,000 deals (253,977 entries) |
+|---|---|---|
+| Build | 1.5 s, 0.059 ms per entry | **15.8 s, 0.062 ms per entry** |
+| Field spans incl. dictionaries and indexes | 49 B per row (57,648 rows) | **49 B per row** (575,808 rows) |
+| Version table | 39 B per version | 39 B per version (236,378 versions) |
+| Whole index | 3.7 MB | 37.4 MB |
+| For comparison: time-travel instance open + `aggregate()` | 0.2 / 0.6 / 1.0 s | 1.6 / 5.9 / 9.8 s per point in time |
+
+The prototype of the concept reached 0.08 ms per entry and 48 B per field
+row (30 MB without a version table).
+
+Query times are listed under [Queries](#queries).
+
+## Privacy
+
+The index makes past values easy to find, which so far needed opening a
+document's history one by one. It therefore follows the rules of the other
+derived indexes, and a few more:
+
+- **Opt-in** per database and per field list.
+- **Only what this device can decrypt.** Two users with different keys get
+  different histories; that is correct and should be visible in a UI.
+- **Purge and key revocation** remove a document's rows at once (the same
+  hook as for the summary and the full-text index). A document that becomes
+  readable again is rebuilt by the next update; a purged one has no entries
+  left to rebuild from.
+- **Retention** (`retentionDays`) bounds the index, never the store.
+- Text history (search through time) is a separate, later stage and not
+  part of this index.
+
+## Related
+
+- [Time travel](timetravel.md): time-travel instances, `asOf`, `timeBasis`,
+  `compareAt`.
+- [Ad-hoc queries](adhoc-queries.md): the summary the field list defaults to.
+- [Caching](cachesupport.md): where the SQLite tables live.
