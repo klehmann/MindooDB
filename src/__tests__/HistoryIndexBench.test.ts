@@ -216,7 +216,9 @@ export async function queryHistoryBench(setup: HistoryBenchSetup, label: string)
   log(`Q trend weeks x stage, count + sum (SQL delta): ${ms(await median(() => db.trend!({ range: year, bucket: "week", groupBy: "stage", totals: amount })))}`);
   log(`Q trend weeks x stage, count + sum (JavaScript): ${ms(await median(() => db.trend!({ range: year, bucket: "week", groupBy: "stage", totals: amount }, { useSql: false })))}`);
   log(`Q trend months x stage (SQL, calendar buckets): ${ms(await median(() => db.trend!({ range: year, bucket: "month", groupBy: "stage", totals: amount })))}`);
-  log(`Q durations per stage: ${ms(await median(() => db.durations!({ field: "stage", range: year })))}`);
+  log(`Q durations per stage (count, total, avg, min, max): ${ms(await median(() => db.durations!({ field: "stage", range: year })))}`);
+  log(`Q durations per stage + median, p90, docs: ${ms(await median(() => db.durations!({ field: "stage", range: year, stats: ["median", "p90", "docs"] })))}`);
+  log(`Q durations per stage + median, p90: ${ms(await median(() => db.durations!({ field: "stage", range: year, stats: ["median", "p90"] })))}`);
   log(`Q transitions stage -> stage: ${ms(await median(() => db.transitions!({ field: "stage", range: year })))}`);
   log(`Q change stats per author: ${ms(await median(() => db.changeStats!({ range: year, groupBy: "_author" })))}`);
   const docId = (await db.queryHistory!({ time: { all: true }, fields: ["stage"], limit: 1 })).rows[0].docId;

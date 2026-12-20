@@ -22,6 +22,13 @@ export interface HistorySpan {
   to: number | null;
   value: unknown;
   author: string | null;
+  /**
+   * The span of the same field this one directly follows (its `to` is this
+   * span's `from`), or `null` when the field got a value here for the first
+   * time (document created or undeleted, field set). Transitions and change
+   * counts read it without a self-join.
+   */
+  previous?: { from: number; value: unknown } | null;
 }
 
 /** Sizes of one history key. */
@@ -71,12 +78,14 @@ export function versionsToSpans(fieldCount: number, versions: readonly HistoryVe
       const value = version.values[field];
       const key = value === undefined ? "" : canonicalJson(value);
       const adjacent = open !== null && previousTo === version.from;
+      let before: { from: number; value: unknown } | null = null;
       if (open && (!adjacent || key !== openKey)) {
         open.to = adjacent ? version.from : previousTo ?? null;
+        if (adjacent) before = { from: open.from, value: open.value };
         open = null;
       }
       if (!open && value !== undefined) {
-        open = { field, from: version.from, to: null, value, author: version.author };
+        open = { field, from: version.from, to: null, value, author: version.author, previous: before };
         openKey = key;
         spans.push(open);
       }
@@ -325,6 +334,38 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
 `);
           },
         },
+        {
+          // The previous span per row (pv/pnum: its value, pdur: its length,
+          // NULL: no previous span), so transitions and change counts need
+          // no self-join. Rows of version 1 lack it: start over (a rebuild).
+          version: 2,
+          run: async (executor) => {
+            const tables = await executor.all(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE ?`, [`${p}hist_ver_%`]);
+            for (const row of tables) {
+              const name = String(row.name);
+              if (name.startsWith(`${p}hist_ver_`)) await executor.exec(`DROP TABLE IF EXISTS "${name}"`);
+            }
+            await executor.exec(`
+DELETE FROM ${p}hist_key;
+DELETE FROM ${p}hist_doc;
+DROP TABLE IF EXISTS ${p}hist_field;
+CREATE TABLE ${p}hist_field (
+  f INTEGER NOT NULL,
+  valid_from INTEGER NOT NULL,
+  d INTEGER NOT NULL,
+  valid_to INTEGER,
+  v INTEGER,
+  num REAL,
+  author INTEGER,
+  pv INTEGER,
+  pnum REAL,
+  pdur INTEGER,
+  PRIMARY KEY (f, valid_from, d)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_from);
+`);
+          },
+        },
       ],
     });
   }
@@ -478,6 +519,10 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
       for (const span of spans) {
         const [, text] = SqliteHistoryTable.encodeValue(span.value);
         if (text !== null) texts.add(text);
+        if (span.previous) {
+          const [, previousText] = SqliteHistoryTable.encodeValue(span.previous.value);
+          if (previousText !== null) texts.add(previousText);
+        }
         if (span.author) texts.add(`a:${span.author}`);
       }
       for (const version of doc.versions) {
@@ -512,6 +557,8 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
           const d = docNumbers.get(doc.docId)!;
           for (const span of spans) {
             const [num, text] = SqliteHistoryTable.encodeValue(span.value);
+            const before = span.previous ?? null;
+            const [pnum, ptext] = before ? SqliteHistoryTable.encodeValue(before.value) : [null, null];
             fieldRows.push([
               info.n * FIELD_ID_STRIDE + span.field,
               span.from,
@@ -520,6 +567,9 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
               text === null ? null : this.dictCache.get(text)!,
               num,
               author(span.author),
+              ptext === null ? null : this.dictCache.get(ptext)!,
+              pnum,
+              before ? span.from - before.from : null,
             ]);
           }
           for (const version of doc.versions) {
@@ -531,7 +581,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
             versionRows.push(row);
           }
         }
-        await this.insertRows(`${p}hist_field (f, valid_from, d, valid_to, v, num, author)`, 7, fieldRows);
+        await this.insertRows(`${p}hist_field (f, valid_from, d, valid_to, v, num, author, pv, pnum, pdur)`, 10, fieldRows);
         const columns = ["d", "valid_from", "valid_to", "author", ...this.versionColumns(fieldCount)];
         await this.insertRows(`${verTable} (${columns.join(", ")})`, columns.length, versionRows);
         await this.executor.run(`UPDATE ${p}hist_key SET meta_json = ? WHERE n = ?`, [metaJson, info.n]);

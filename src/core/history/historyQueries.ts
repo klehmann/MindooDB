@@ -15,9 +15,16 @@
 import { evaluateExpression, expressionToBoolean, getReferencedFields, parseMindooDBFormulaBooleanExpression } from "../expressions";
 import type { MindooDBAppBooleanExpression } from "../expressions/types";
 import { buildSummaryEvaluationDoc } from "../indexing/summary/extractSummaryFields";
-import { accumulate, emptyAccumulators, finish, totalInput, validateTotals, type Accumulator } from "../query/executeAggregate";
+import { accumulate, emptyAccumulators, finish, orderGroups, totalInput, validateTotals, type Accumulator } from "../query/executeAggregate";
 import { canonicalJson, normalizeTimePoint } from "../query/compareAt";
-import { MindooQueryError, type MindooAggregateTotal, type MindooQuery, type MindooTimePoint } from "../query/types";
+import {
+  MindooQueryError,
+  type MindooAggregateGroup,
+  type MindooAggregateRequest,
+  type MindooAggregateTotal,
+  type MindooQuery,
+  type MindooTimePoint,
+} from "../query/types";
 import { matchesAnyDocIdPrefix, normalizeDocIdPrefixes } from "../utils/idGeneration";
 import type { SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
 import { FIELD_ID_STRIDE, SqliteHistoryTable, versionsToSpans, type HistorySpan, type HistoryTable } from "./HistoryTable";
@@ -123,20 +130,28 @@ export interface MindooDurationsRequest {
   range: [MindooTimePoint, MindooTimePoint];
   filter?: MindooQuery["filter"];
   idPrefix?: string | string[];
+  /**
+   * Figures beyond count, total, average, minimum and maximum (those are
+   * always there): `"median"`, `"p90"` and `"docs"` (distinct documents).
+   * They need a sort of all spans, so ask only for what you show.
+   */
+  stats?: Array<"median" | "p90" | "docs">;
 }
 
 export interface MindooDurationStats {
   value: unknown;
   /** Spans with this value (overlapping the range). */
   count: number;
-  /** Documents that had the value. */
-  docs: number;
   totalMs: number;
   avgMs: number;
   minMs: number;
   maxMs: number;
-  medianMs: number;
-  p90Ms: number;
+  /** With `stats: ["docs"]`: documents that had the value. */
+  docs?: number;
+  /** With `stats: ["median"]`. */
+  medianMs?: number;
+  /** With `stats: ["p90"]`. */
+  p90Ms?: number;
 }
 
 export interface MindooTransitionsRequest {
@@ -478,7 +493,7 @@ export async function trend(source: HistoryQuerySource, request: MindooTrendRequ
   const sql = sqlTable(source, request.filter, options.useSql);
   const ends = buckets.map((bucket) => bucket[1]);
   let perBucket: Array<Map<string, GroupState>>;
-  if (sql && !normalizeDocIdPrefixes(request.idPrefix) && totals.every(([, total]) => total.op === "sum" || total.op === "count" || total.op === "avg")) {
+  if (sql && !normalizeDocIdPrefixes(request.idPrefix)) {
     perBucket = await trendSql(sql, source, buckets, groupIndex, totals, totalIndexes);
   } else {
     perBucket = ends.map(() => new Map());
@@ -511,11 +526,13 @@ export async function trend(source: HistoryQuerySource, request: MindooTrendRequ
 }
 
 /**
- * The trend in SQL on the version table: per version +1 (and its numbers)
- * at the first bucket whose end lies after its start, −1 at the first
- * bucket whose end lies after its end, then a running sum per group (one
- * pass over the versions instead of one per bucket). Bucket ends are passed
- * as a table, so calendar buckets work too.
+ * The trend in SQL on the version table. A version counts for the buckets
+ * from the first one ending after its start up to the last one ending at or
+ * before its end, so SQL groups the versions by (first bucket, bucket after
+ * the last, group) in one pass, with count, sum, extremes and number of
+ * inputs per total; JavaScript then spreads the (few) groups over their
+ * buckets. Bucket indexes come from arithmetic for buckets of one width and
+ * from a lookup table of bucket ends for calendar buckets.
  */
 async function trendSql(
   table: SqliteHistoryTable,
@@ -531,34 +548,30 @@ async function trendSql(
   const perBucket: Array<Map<string, GroupState>> = ends.map(() => new Map());
   if (!info) return perBucket;
   const ver = table.versionTable(info.n);
-  const empty = await emptyDictIds(table);
+  const empty = totals.some(([, total]) => total.op === "count") ? await emptyDictIds(table) : [];
   const g = groupIndex === null ? "NULL AS gn, NULL AS gv" : `n${groupIndex} AS gn, v${groupIndex} AS gv`;
-  // Per total: the delta of the sum and of the number of inputs.
   const totalCols = totals
     .map(([, total], i) => {
       const n = `n${totalIndexes[i]}`;
       const v = `v${totalIndexes[i]}`;
-      const present =
-        total.op === "count"
-          ? `(CASE WHEN ${n} IS NOT NULL OR (${v} IS NOT NULL${empty.length > 0 ? ` AND ${v} NOT IN (${empty.join(", ")})` : ""}) THEN 1 ELSE 0 END)`
-          : `(CASE WHEN ${n} IS NOT NULL THEN 1 ELSE 0 END)`;
-      return `${total.op === "count" ? "0" : `COALESCE(${n}, 0)`} AS s${i}, ${present} AS c${i}`;
+      if (total.op === "count") {
+        const present = `${n} IS NOT NULL OR (${v} IS NOT NULL${empty.length > 0 ? ` AND ${v} NOT IN (${empty.join(", ")})` : ""})`;
+        return `, SUM(CASE WHEN ${present} THEN 1 ELSE 0 END) AS c${i}, NULL AS s${i}, NULL AS mn${i}, NULL AS mx${i}`;
+      }
+      const extremes = total.op === "min" || total.op === "max" ? `MIN(${n}) AS mn${i}, MAX(${n}) AS mx${i}` : `NULL AS mn${i}, NULL AS mx${i}`;
+      return `, COUNT(${n}) AS c${i}, SUM(${n}) AS s${i}, ${extremes}`;
     })
-    .join(", ");
-  const sumCols = totals.map((_, i) => `, SUM(s${i} * dn) AS s${i}, SUM(c${i} * dn) AS c${i}`).join("");
-  const runCols = totals.map((_, i) => `, SUM(s${i}) OVER w AS s${i}, SUM(c${i}) OVER w AS c${i}`).join("");
-  // The bucket index of a time x: the number of bucket ends <= x. Buckets
-  // of one width (all but the last, which may end early): arithmetic, as in
-  // the prototype; calendar buckets: a lookup in a temporary table of the
-  // bucket starts (one index probe per row).
+    .join("");
   const width = buckets.length > 1 ? buckets[0][1] - buckets[0][0] : 0;
   const fixed = buckets.slice(0, -1).every(([start, end]) => end - start === width) && width > 0;
   const s0 = buckets[0][0];
   const last = ends[ends.length - 1];
+  const count = ends.length;
   let indexOf: (column: string) => string;
   if (fixed || buckets.length === 1) {
     const w = Math.max(1, width || last - s0);
-    indexOf = (column) => `(CASE WHEN ${column} >= ${last} THEN ${ends.length} WHEN ${column} < ${s0} THEN 0 ELSE (${column} - ${s0}) / ${w} END)`;
+    indexOf = (column) =>
+      `(CASE WHEN ${column} IS NULL OR ${column} >= ${last} THEN ${count} WHEN ${column} < ${s0} THEN 0 ELSE (${column} - ${s0}) / ${w} END)`;
   } else {
     await table.executor.exec(`CREATE TEMP TABLE IF NOT EXISTS hist_trend_bucket (lo INTEGER PRIMARY KEY, i INTEGER NOT NULL)`);
     await table.executor.run(`DELETE FROM hist_trend_bucket`);
@@ -567,46 +580,39 @@ async function trendSql(
       const chunk = rowsToInsert.slice(i, i + 400);
       await table.executor.run(`INSERT INTO hist_trend_bucket (lo, i) VALUES ${chunk.map(() => "(?, ?)").join(", ")}`, chunk.flat());
     }
-    indexOf = (column) => `(SELECT i FROM hist_trend_bucket WHERE lo <= ${column} ORDER BY lo DESC LIMIT 1)`;
+    indexOf = (column) =>
+      `COALESCE((SELECT i FROM hist_trend_bucket WHERE lo <= ${column} ORDER BY lo DESC LIMIT 1), ${count})`;
   }
-  const sql = `
-WITH v AS (SELECT valid_from, valid_to, ${g}${totalCols ? `, ${totalCols}` : ""} FROM ${ver}
-      WHERE valid_from < ? AND (valid_to IS NULL OR valid_to >= ?)),
-d AS (
-  SELECT ${indexOf("valid_from")} AS i, gn, gv, 1 AS dn${totals.map((_, i) => `, s${i}, c${i}`).join("")} FROM v
-  UNION ALL
-  SELECT ${indexOf("valid_to")} AS i, gn, gv, -1 AS dn${totals.map((_, i) => `, s${i}, c${i}`).join("")} FROM v WHERE valid_to IS NOT NULL
-),
-agg AS (SELECT i, gn, gv, SUM(dn) AS dn${sumCols} FROM d WHERE i < ? GROUP BY i, gn, gv)
-SELECT i, gn, gv, SUM(dn) OVER w AS n${runCols} FROM agg
-WINDOW w AS (PARTITION BY gn, gv ORDER BY i ROWS UNBOUNDED PRECEDING)
-ORDER BY i`;
-  const params: SqliteValue[] = [last, ends[0], ends.length];
-  const rows = await table.executor.all(sql, params);
+  const rows = await table.executor.all(
+    `SELECT ${indexOf("valid_from")} AS i0, ${indexOf("valid_to")} AS i1, ${g}, COUNT(*) AS n${totalCols}
+       FROM ${ver}
+      WHERE valid_from < ? AND (valid_to IS NULL OR valid_to >= ?)
+      GROUP BY i0, i1, gn, gv`,
+    [last, ends[0]],
+  );
   const dictIds = new Set<number>();
   for (const row of rows) if (row.gv !== null && row.gv !== undefined) dictIds.add(Number(row.gv));
   const dict = await table.dictLookup(dictIds);
-  // Running values per group, carried forward over buckets without a change.
-  const current = new Map<string, { key: unknown; n: number; s: number[]; c: number[] }>();
-  let rowIndex = 0;
-  for (let i = 0; i < ends.length; i++) {
-    while (rowIndex < rows.length && Number(rows[rowIndex].i) === i) {
-      const row = rows[rowIndex++];
-      const key = row.gn !== null && row.gn !== undefined ? Number(row.gn) : row.gv === null || row.gv === undefined ? null : JSON.parse(dict.get(Number(row.gv))!);
-      const id = groupKeyOf(key);
-      current.set(id, {
-        key,
-        n: Number(row.n),
-        s: totals.map((_, t) => Number(row[`s${t}`] ?? 0)),
-        c: totals.map((_, t) => Number(row[`c${t}`] ?? 0)),
-      });
-    }
-    for (const [id, state] of current) {
-      if (state.n <= 0) continue;
-      perBucket[i].set(id, {
-        key: state.key,
-        count: state.n,
-        accumulators: totals.map((_, t) => ({ sum: state.s[t], min: null, max: null, n: state.c[t] })),
+  for (const row of rows) {
+    const i0 = Number(row.i0);
+    const i1 = Math.min(Number(row.i1), count);
+    if (i0 >= i1) continue;
+    const key = row.gn !== null && row.gn !== undefined ? Number(row.gn) : row.gv === null || row.gv === undefined ? null : JSON.parse(dict.get(Number(row.gv))!);
+    const id = groupKeyOf(key);
+    for (let i = i0; i < i1; i++) {
+      let group = perBucket[i].get(id);
+      if (!group) perBucket[i].set(id, (group = { key, count: 0, accumulators: emptyAccumulators(totals.length) }));
+      group.count += Number(row.n);
+      totals.forEach((_, t) => {
+        const a = group!.accumulators[t];
+        const n = Number(row[`c${t}`] ?? 0);
+        if (n === 0) return;
+        a.n += n;
+        a.sum += Number(row[`s${t}`] ?? 0);
+        const mn = row[`mn${t}`];
+        const mx = row[`mx${t}`];
+        if (mn !== null && mn !== undefined) a.min = a.min === null ? Number(mn) : Math.min(a.min, Number(mn));
+        if (mx !== null && mx !== undefined) a.max = a.max === null ? Number(mx) : Math.max(a.max, Number(mx));
       });
     }
   }
@@ -625,8 +631,8 @@ async function emptyDictIds(table: SqliteHistoryTable): Promise<number[]> {
 
 interface FieldSpan extends HistorySpan {
   docId: string;
-  /** Whether the span directly follows another span of the field (a change, not a first set). */
-  previous: HistorySpan | null;
+  /** The span this one directly follows (a change, not a first set). */
+  previous: { from: number; value: unknown } | null;
 }
 
 /**
@@ -652,16 +658,14 @@ async function fieldSpans(
     const t = sql.tables;
     const fieldIds = fields.map((f) => info.n * FIELD_ID_STRIDE + f);
     const rows = await sql.executor.all(
-      `SELECT doc.doc_id, b.f, b.valid_from, b.valid_to, b.v, b.num, b.author,
-              a.valid_from AS p_from, a.v AS p_v, a.num AS p_num, a.author AS p_author
+      `SELECT doc.doc_id, b.f, b.valid_from, b.valid_to, b.v, b.num, b.author, b.pv, b.pnum, b.pdur
          FROM ${t.field} b
          JOIN ${t.doc} doc ON doc.n = b.d
-         LEFT JOIN ${t.field} a ON a.d = b.d AND a.f = b.f AND a.valid_to = b.valid_from
         WHERE b.f IN (${fieldIds.map(() => "?").join(", ")}) AND b.valid_from < ? AND (b.valid_to IS NULL OR b.valid_to > ?)`,
       [...fieldIds, hi, lo],
     );
     const ids = new Set<number>();
-    for (const row of rows) for (const column of ["v", "p_v", "author", "p_author"]) if (row[column] !== null && row[column] !== undefined) ids.add(Number(row[column]));
+    for (const row of rows) for (const column of ["v", "pv", "author"]) if (row[column] !== null && row[column] !== undefined) ids.add(Number(row[column]));
     const dict = await sql.dictLookup(ids);
     const author = (id: unknown) => (id === null || id === undefined ? null : (dict.get(Number(id)) ?? "a:").slice(2));
     const out: FieldSpan[] = [];
@@ -677,9 +681,9 @@ async function fieldSpans(
         value: sql.decode(row.num, row.v, dict),
         author: author(row.author),
         previous:
-          row.p_from === null || row.p_from === undefined
+          row.pdur === null || row.pdur === undefined
             ? null
-            : { field, from: Number(row.p_from), to: Number(row.valid_from), value: sql.decode(row.p_num, row.p_v, dict), author: author(row.p_author) },
+            : { from: Number(row.valid_from) - Number(row.pdur), value: sql.decode(row.pnum, row.pv, dict) },
       };
       out.push(span);
     }
@@ -712,7 +716,7 @@ async function fieldSpans(
 }
 
 /** The value at rank ceil(n * num / den) (1-based), in integers like the SQL path. */
-function percentile(sorted: number[], num: number, den: number): number {
+function percentile(sorted: ArrayLike<number>, num: number, den: number): number {
   if (sorted.length === 0) return 0;
   const rank = Math.floor((sorted.length * num + den - 1) / den);
   return sorted[Math.min(sorted.length, Math.max(1, rank)) - 1];
@@ -749,33 +753,76 @@ export async function durations(
   const field = fieldIndex(source, request.field);
   const sql = await fieldSql(source, request.filter, request.idPrefix, options);
   if (sql) {
-    // Count, sum, extremes and the two percentiles per value in one statement.
-    const rows = await sql.table.executor.all(
-      `WITH s AS (
-         SELECT v, num, d, MIN(COALESCE(valid_to, ?), ?) - MAX(valid_from, ?) AS ms
-           FROM ${sql.table.tables.field} WHERE f = ? AND valid_from < ? AND (valid_to IS NULL OR valid_to > ?)),
-       p AS (
-         SELECT v, num, d, ms, ROW_NUMBER() OVER (PARTITION BY v, num ORDER BY ms) AS rn, COUNT(*) OVER (PARTITION BY v, num) AS cnt
-           FROM s WHERE ms > 0)
-       SELECT v, num, COUNT(*) AS count, COUNT(DISTINCT d) AS docs, SUM(ms) AS total, MIN(ms) AS mn, MAX(ms) AS mx,
-              MAX(CASE WHEN rn = MAX(1, (cnt + 1) / 2) THEN ms END) AS p50,
-              MAX(CASE WHEN rn = MAX(1, (9 * cnt + 9) / 10) THEN ms END) AS p90
-         FROM p GROUP BY v, num`,
-      [b, b, a, sql.n * FIELD_ID_STRIDE + field, b, a],
-    );
+    const extras = new Set(request.stats ?? []);
+    const ms = `MIN(COALESCE(valid_to, ?), ?) - MAX(valid_from, ?)`;
+    const where = `f = ? AND valid_from < ? AND (valid_to IS NULL OR valid_to > ?)`;
+    const params: SqliteValue[] = [b, b, a, sql.n * FIELD_ID_STRIDE + field, b, a];
+    const rows =
+      extras.size === 0
+        ? // One pass, one GROUP BY.
+          await sql.table.executor.all(
+            `SELECT v, num, COUNT(*) AS count, SUM(ms) AS total, MIN(ms) AS mn, MAX(ms) AS mx
+               FROM (SELECT v, num, ${ms} AS ms FROM ${sql.table.tables.field} WHERE ${where}) WHERE ms > 0
+              GROUP BY v, num`,
+            params,
+          )
+        : null;
+    if (!rows) {
+      // Percentiles and distinct documents: SQL selects the clipped spans,
+      // JavaScript groups and sorts them (cheaper than ranking with window
+      // functions in SQLite).
+      const spans = await sql.table.executor.all(
+        `SELECT v, num, ${extras.has("docs") ? "d" : "NULL AS d"}, ${ms} AS ms FROM ${sql.table.tables.field} WHERE ${where}`,
+        params,
+      );
+      const groups = new Map<string, { row: Record<string, unknown>; ms: number[]; docs: Set<number> }>();
+      for (const span of spans) {
+        const length = Number(span.ms);
+        if (length <= 0) continue;
+        const id = `${span.v ?? ""}|${span.num ?? ""}`;
+        let group = groups.get(id);
+        if (!group) groups.set(id, (group = { row: span, ms: [], docs: new Set() }));
+        group.ms.push(length);
+        if (extras.has("docs")) group.docs.add(Number(span.d));
+      }
+      const keyOf = await decodeKeys(sql.table, [...groups.values()].map((group) => group.row), [["num", "v"]]);
+      const values = [...groups.values()]
+        .map((group) => {
+          const sorted = Float64Array.from(group.ms).sort();
+          let total = 0;
+          for (const length of sorted) total += length;
+          const stats: MindooDurationStats = {
+            value: keyOf(group.row, 0),
+            count: sorted.length,
+            totalMs: total,
+            avgMs: total / sorted.length,
+            minMs: sorted[0],
+            maxMs: sorted[sorted.length - 1],
+          };
+          if (extras.has("docs")) stats.docs = group.docs.size;
+          if (extras.has("median")) stats.medianMs = percentile(sorted, 1, 2);
+          if (extras.has("p90")) stats.p90Ms = percentile(sorted, 9, 10);
+          return stats;
+        })
+        .sort((x, y) => (groupKeyOf(x.value) < groupKeyOf(y.value) ? -1 : groupKeyOf(x.value) > groupKeyOf(y.value) ? 1 : 0));
+      return { values, coverage: coverageOf(source, a, b) };
+    }
     const key = await decodeKeys(sql.table, rows, [["num", "v"]]);
     const values = rows
-      .map((row) => ({
-        value: key(row, 0),
-        count: Number(row.count),
-        docs: Number(row.docs),
-        totalMs: Number(row.total),
-        avgMs: Number(row.total) / Number(row.count),
-        minMs: Number(row.mn),
-        maxMs: Number(row.mx),
-        medianMs: Number(row.p50),
-        p90Ms: Number(row.p90),
-      }))
+      .map((row) => {
+        const stats: MindooDurationStats = {
+          value: key(row, 0),
+          count: Number(row.count),
+          totalMs: Number(row.total),
+          avgMs: Number(row.total) / Number(row.count),
+          minMs: Number(row.mn),
+          maxMs: Number(row.mx),
+        };
+        if (extras.has("docs")) stats.docs = Number(row.docs);
+        if (extras.has("median")) stats.medianMs = Number(row.p50);
+        if (extras.has("p90")) stats.p90Ms = Number(row.p90);
+        return stats;
+      })
       .sort((x, y) => (groupKeyOf(x.value) < groupKeyOf(y.value) ? -1 : groupKeyOf(x.value) > groupKeyOf(y.value) ? 1 : 0));
     return { values, coverage: coverageOf(source, a, b) };
   }
@@ -795,17 +842,19 @@ export async function durations(
     .map(([, group]) => {
       const sorted = group.ms.sort((x, y) => x - y);
       const total = sorted.reduce((sum, ms) => sum + ms, 0);
-      return {
+      const extras = new Set(request.stats ?? []);
+      const stats: MindooDurationStats = {
         value: group.value,
         count: sorted.length,
-        docs: group.docs.size,
         totalMs: total,
         avgMs: total / sorted.length,
         minMs: sorted[0],
         maxMs: sorted[sorted.length - 1],
-        medianMs: percentile(sorted, 1, 2),
-        p90Ms: percentile(sorted, 9, 10),
       };
+      if (extras.has("docs")) stats.docs = group.docs.size;
+      if (extras.has("median")) stats.medianMs = percentile(sorted, 1, 2);
+      if (extras.has("p90")) stats.p90Ms = percentile(sorted, 9, 10);
+      return stats;
     });
   return { values, coverage: coverageOf(source, a, b) };
 }
@@ -821,12 +870,11 @@ export async function transitions(
   if (sql) {
     const t = sql.table.tables;
     const rows = await sql.table.executor.all(
-      `SELECT p.num AS pn, p.v AS pv, p.valid_from IS NOT NULL AS has_prev, s.num AS sn, s.v AS sv,
-              COUNT(*) AS count, SUM(s.valid_from - p.valid_from) AS after, COUNT(p.valid_from) AS after_count
-         FROM ${t.field} s
-         LEFT JOIN ${t.field} p ON p.d = s.d AND p.f = s.f AND p.valid_to = s.valid_from
-        WHERE s.f = ? AND s.valid_from >= ? AND s.valid_from < ?
-        GROUP BY p.num, p.v, has_prev, s.num, s.v`,
+      `SELECT pnum AS pn, pv, MAX(pdur IS NOT NULL) AS has_prev, num AS sn, v AS sv,
+              COUNT(*) AS count, SUM(pdur) AS after, COUNT(pdur) AS after_count
+         FROM ${t.field}
+        WHERE f = ? AND valid_from >= ? AND valid_from < ?
+        GROUP BY pv, pnum, v, num`,
       [sql.n * FIELD_ID_STRIDE + field, a, b],
     );
     const key = await decodeKeys(sql.table, rows, [["pn", "pv"], ["sn", "sv"]]);
@@ -884,12 +932,11 @@ export async function changeStats(
   const sql = await fieldSql(source, request.filter, request.idPrefix, options);
   if (sql) {
     const t = sql.table.tables;
-    const group = request.groupBy === "_author" ? "s.author" : request.groupBy === "docId" ? "s.d" : "s.f";
+    const group = request.groupBy === "_author" ? "author" : request.groupBy === "docId" ? "d" : "f";
     const rows = await sql.table.executor.all(
-      `SELECT ${group} AS g, COUNT(*) AS sets,
-              SUM(EXISTS (SELECT 1 FROM ${t.field} p WHERE p.d = s.d AND p.f = s.f AND p.valid_to = s.valid_from)) AS changes
-         FROM ${t.field} s
-        WHERE s.f IN (${fields.map(() => "?").join(", ")}) AND s.valid_from >= ? AND s.valid_from < ?
+      `SELECT ${group} AS g, COUNT(*) AS sets, COUNT(pdur) AS changes
+         FROM ${t.field}
+        WHERE f IN (${fields.map(() => "?").join(", ")}) AND valid_from >= ? AND valid_from < ?
         GROUP BY ${group}`,
       [...fields.map((f) => sql.n * FIELD_ID_STRIDE + f), a, b],
     );
@@ -978,6 +1025,67 @@ export async function stateAt(source: HistoryQuerySource, t: number, idPrefix?: 
     if (version) out.push({ docId: doc.docId, version });
   }
   return out;
+}
+
+/**
+ * `db.aggregate({ asOf })` in one SQL `GROUP BY` over the versions valid at
+ * `t`, or `null` when that would not give the exact groups (memory table,
+ * filter, id prefixes, or a list value among the group keys: aggregate
+ * groups list elements).
+ */
+export async function aggregateAtSql(
+  source: HistoryQuerySource,
+  t: number,
+  request: MindooAggregateRequest,
+): Promise<{ groups: MindooAggregateGroup[]; total: number } | null> {
+  if (!(source.table instanceof SqliteHistoryTable) || request.filter || normalizeDocIdPrefixes(request.idPrefix)) return null;
+  const table = source.table;
+  await table.init();
+  const info = await table.keyInfo(source.historyKey);
+  if (!info) return null;
+  const totals = validateTotals(request.totals);
+  const groupIndexes = request.groupBy.map((field) => fieldIndex(source, field));
+  const totalIndexes = totals.map(([, total]) => fieldIndex(source, total.field));
+  const empty = totals.some(([, total]) => total.op === "count") ? await emptyDictIds(table) : [];
+  const groupCols = groupIndexes.map((g, i) => `n${g} AS gn${i}, v${g} AS gv${i}`).join(", ");
+  const totalCols = totals
+    .map(([, total], i) => {
+      const n = `n${totalIndexes[i]}`;
+      const v = `v${totalIndexes[i]}`;
+      if (total.op === "count") {
+        return `, SUM(CASE WHEN ${n} IS NOT NULL OR (${v} IS NOT NULL${empty.length > 0 ? ` AND ${v} NOT IN (${empty.join(", ")})` : ""}) THEN 1 ELSE 0 END) AS c${i}, NULL AS s${i}, NULL AS mn${i}, NULL AS mx${i}`;
+      }
+      const extremes = total.op === "min" || total.op === "max" ? `MIN(${n}) AS mn${i}, MAX(${n}) AS mx${i}` : `NULL AS mn${i}, NULL AS mx${i}`;
+      return `, COUNT(${n}) AS c${i}, SUM(${n}) AS s${i}, ${extremes}`;
+    })
+    .join("");
+  const rows = await table.executor.all(
+    `SELECT ${groupCols}, COUNT(*) AS n${totalCols} FROM ${table.versionTable(info.n)}
+      WHERE valid_from < ? AND (valid_to IS NULL OR valid_to >= ?)
+      GROUP BY ${groupIndexes.map((_, i) => `gn${i}, gv${i}`).join(", ")}`,
+    [t, t],
+  );
+  const ids = new Set<number>();
+  for (const row of rows) groupIndexes.forEach((_, i) => row[`gv${i}`] !== null && row[`gv${i}`] !== undefined && ids.add(Number(row[`gv${i}`])));
+  const dict = await table.dictLookup(ids);
+  const groups: MindooAggregateGroup[] = [];
+  let total = 0;
+  for (const row of rows) {
+    const key = groupIndexes.map((_, i) => {
+      const value = table.decode(row[`gn${i}`], row[`gv${i}`], dict);
+      return value === undefined ? null : value;
+    });
+    if (key.some((value) => Array.isArray(value))) return null;
+    const accumulators = totals.map((_, i) => ({
+      sum: Number(row[`s${i}`] ?? 0),
+      min: row[`mn${i}`] === null || row[`mn${i}`] === undefined ? null : Number(row[`mn${i}`]),
+      max: row[`mx${i}`] === null || row[`mx${i}`] === undefined ? null : Number(row[`mx${i}`]),
+      n: Number(row[`c${i}`] ?? 0),
+    }));
+    groups.push({ key, count: Number(row.n), totals: finish(accumulators, totals) });
+    total += Number(row.n);
+  }
+  return { groups: orderGroups(groups, request), total };
 }
 
 /** Whether every field an expression references is tracked. */

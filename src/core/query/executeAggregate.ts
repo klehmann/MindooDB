@@ -288,7 +288,7 @@ async function aggregateWithSql(
   return { groups, total, coverage: summary.getCoverage() };
 }
 
-function orderGroups(groups: MindooAggregateGroup[], request: MindooAggregateRequest): MindooAggregateGroup[] {
+export function orderGroups(groups: MindooAggregateGroup[], request: MindooAggregateRequest): MindooAggregateGroup[] {
   const descending = request.direction === "descending";
   const byKey = (a: MindooAggregateGroup, b: MindooAggregateGroup) => {
     for (let i = 0; i < a.key.length; i++) {

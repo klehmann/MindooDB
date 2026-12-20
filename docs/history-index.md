@@ -22,7 +22,7 @@ summary and the full-text index:
   `openDB(id, { timeTravelDate: t, timeBasis })` shows (verified by a
   property test with concurrent edits on two replicas and entries an
   offline replica delivers late).
-- **Compact**: about 50 bytes per field change in SQLite.
+- **Compact**: about 55 bytes per field change in SQLite.
 
 Queries over the index (`queryHistory`, `trend`, `durations`,
 `transitions`, `changeStats`) are described in [Queries](#queries).
@@ -148,7 +148,7 @@ variant of the prototype:
 | `hist_key` | one per database (its number, fields, cursor and status) |
 | `hist_doc` | document ids (and decryption key ids) as numbers |
 | `hist_dict` | JSON values and author keys as numbers |
-| `hist_field` | one per field and value span: `(f, valid_from, d)` primary key, `WITHOUT ROWID`; numbers in `num`, other values as dictionary numbers |
+| `hist_field` | one per field and value span: `(f, valid_from, d)` primary key, `WITHOUT ROWID`; numbers in `num`, other values as dictionary numbers; the span it directly follows as `pv`/`pnum` (value) and `pdur` (its length, `NULL` for a first value), so transitions and change counts need no self-join |
 | `hist_ver_<n>` | one per version, a number/value column pair per field, for trends in one pass |
 
 Values are stored as the summary stores them (timestamps as ISO strings,
@@ -216,12 +216,19 @@ else runs in JavaScript over the versions, with the same result.
 ### Durations: `db.durations()`
 
 ```typescript
-const dwell = await db.durations({ field: "status", range: [jan1, now], filter: v.eq(v.field("type"), "ticket") });
-// dwell.values: [{ value: "waiting", count, docs, totalMs, avgMs, minMs, maxMs, medianMs, p90Ms }, …]
+const dwell = await db.durations({
+  field: "status",
+  range: [jan1, now],
+  filter: v.eq(v.field("type"), "ticket"),
+  stats: ["median", "p90", "docs"],   // optional extras
+});
+// dwell.values: [{ value: "waiting", count, totalMs, avgMs, minMs, maxMs, medianMs, p90Ms, docs }, …]
 ```
 
 Spans are clipped to the range; a value that is still valid counts up to
-`range[1]`.
+`range[1]`. Count, total, average, minimum and maximum are always computed
+(one SQL `GROUP BY`). Median, p90 and the number of distinct documents need
+every span length, so they come only when `stats` asks for them.
 
 ### Transitions: `db.transitions()`
 
@@ -271,32 +278,50 @@ silicon), Node 24, 4 materialization workers:
 | | 5,000 deals (25,450 entries) | 50,000 deals (253,977 entries) |
 |---|---|---|
 | Build | 1.5 s, 0.059 ms per entry | **15.8 s, 0.062 ms per entry** |
-| Field spans incl. dictionaries and indexes | 49 B per row (57,648 rows) | **49 B per row** (575,808 rows) |
+| Field spans incl. dictionaries and indexes | 49 B per row (57,648 rows)¹ | **55 B per row** (575,808 rows) |
 | Version table | 39 B per version | 39 B per version (236,378 versions) |
-| Whole index | 3.7 MB | 37.4 MB |
+| Whole index | 3.7 MB¹ | 41.0 MB |
 | For comparison: time-travel instance open + `aggregate()` | 0.2 / 0.6 / 1.0 s | 1.6 / 5.9 / 9.8 s per point in time |
 
+¹ Measured before the predecessor columns were added (see below).
+
 The prototype of the concept reached 0.08 ms per entry and 48 B per field
-row (30 MB without a version table).
+row (30 MB without a version table). The 6 bytes per row more than the
+prototype are the predecessor columns (see below); without them it was 49 B.
 
 Query times on the 50,000-deal index (median of five runs, the index brought
 up to date before each query as always):
 
 | Query | Time | Prototype |
 |---|---|---|
-| `aggregate({ groupBy: ["stage"], asOf })` from the index | 189 ms | 46 ms (one SQL `GROUP BY`) |
-| `trend` 51 weeks × stage, count + sum (SQL delta + window) | 305 ms | 168 ms |
-| same in JavaScript (`useSql: false`) | 1,576 ms | 550 ms |
-| `trend` 12 months × stage (SQL, calendar buckets) | 360 ms | |
-| `durations` per stage (with median and p90) | 410 ms | 36 ms (average only) |
-| `transitions` stage → stage | 576 ms | 70 ms |
-| `changeStats` per author | 1,068 ms | |
-| one document's full field history | 0.1 ms | < 0.1 ms |
+| `aggregate({ groupBy: ["stage"], asOf })` from the index | **17 ms** | 46 ms |
+| `trend` 51 weeks × stage, count + sum (SQL) | **164 ms** | 168 ms |
+| same in JavaScript (`useSql: false`, the memory-table path) | 1,558 ms | 550 ms |
+| `trend` 12 months × stage (SQL, calendar buckets) | 195 ms | |
+| `durations` per stage (count, total, average, extremes) | **87 ms** | 36 ms (average only) |
+| `durations` with median and p90 | 230 ms | |
+| `durations` with median, p90 and distinct documents | 268 ms | |
+| `transitions` stage → stage | **97 ms** | 70 ms |
+| `changeStats` per author | **93 ms** | |
+| one document's full field history | 0.2 ms | < 0.1 ms |
 
 For comparison: one time-travel instance (open + `aggregate()`) takes 1.6 to
 9.8 s per point in time, a weekly series over a year therefore minutes.
-The prototype's queries read narrower tables (only the measured columns and
-no authors); see the PR for possible next steps.
+
+How the SQL paths stay fast:
+
+- `aggregate({ asOf })` is one `GROUP BY` over the versions valid at t
+  (falls back to decoding the rows when a key is a list, which aggregate
+  groups per element).
+- A trend groups the versions by (first bucket, bucket after the last,
+  group) in one pass and spreads the few resulting groups over their
+  buckets in JavaScript, instead of one `+1`/`−1` row per version and a
+  window function.
+- Every field row carries its predecessor (`pv`, `pnum`, `pdur`), so
+  transitions and change counts are a single `GROUP BY` without a
+  self-join. That costs about 6 bytes per field row (55 instead of 49).
+- Percentiles need every span length: SQL selects the clipped spans,
+  JavaScript sorts them per value.
 
 ## Privacy
 

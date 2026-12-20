@@ -340,6 +340,7 @@ import {
 } from "./history/types";
 import { InlineMaterializationPool } from "./materialize/pool";
 import {
+  aggregateAtSql as historyAggregateAtSql,
   changeStats as historyChangeStats,
   durations as historyDurations,
   compileHistoryFilter,
@@ -2961,6 +2962,8 @@ export class BaseMindooDB implements MindooDB {
       const fields = [...(rest.groupBy ?? []), ...Object.values(rest.totals ?? {}).map((total) => total?.field)];
       const source = rest.text ? null : await this.exactHistorySource(t, normalizeTimeBasis(timeBasis), fields, rest.filter);
       if (source) {
+        const fast = await historyAggregateAtSql(source, t, rest);
+        if (fast) return { ...fast, coverage: "full" };
         const rows = await this.historyRowsAt(source, t, rest.filter, rest.idPrefix);
         return { groups: aggregateRows(rows, rest), total: rows.length, coverage: "full" };
       }

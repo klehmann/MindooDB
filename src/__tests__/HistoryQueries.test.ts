@@ -110,7 +110,13 @@ describe("history index queries", () => {
     const request = {
       range: [T0, END] as [number, number],
       groupBy: "stage",
-      totals: { amount: { op: "sum" as const, field: "amount" }, n: { op: "count" as const, field: "amount" }, avg: { op: "avg" as const, field: "amount" } },
+      totals: {
+        amount: { op: "sum" as const, field: "amount" },
+        n: { op: "count" as const, field: "amount" },
+        avg: { op: "avg" as const, field: "amount" },
+        min: { op: "min" as const, field: "amount" },
+        max: { op: "max" as const, field: "amount" },
+      },
     };
     for (const bucket of ["week", "month", 5 * DAY] as const) {
       const sql = await db.trend!({ ...request, bucket });
@@ -133,9 +139,14 @@ describe("history index queries", () => {
 
   it("durations, transitions and change statistics: SQL equals JavaScript", async () => {
     const range: [number, number] = [T0, END];
-    const d1 = await db.durations!({ field: "stage", range });
-    const d2 = await db.durations!({ field: "stage", range }, { useSql: false });
+    const plain = await db.durations!({ field: "stage", range });
+    expect(round(plain)).toEqual(round(await db.durations!({ field: "stage", range }, { useSql: false })));
+    expect(plain.values[0].medianMs).toBeUndefined();
+    const stats = ["median", "p90", "docs"] as Array<"median" | "p90" | "docs">;
+    const d1 = await db.durations!({ field: "stage", range, stats });
+    const d2 = await db.durations!({ field: "stage", range, stats }, { useSql: false });
     expect(round(d1)).toEqual(round(d2));
+    expect(round(d1.values.map(({ docs, medianMs, p90Ms, ...rest }) => rest))).toEqual(round(plain.values));
     expect(d1.values.map((x) => x.value)).toEqual(["lead", "lost", "proposal", "qualified", "won"]);
     const lead = d1.values.find((x) => x.value === "lead")!;
     expect(lead.docs).toBeGreaterThan(30);
@@ -181,6 +192,12 @@ describe("history index queries", () => {
     expect(tenant.hasOpenTimeTravelInstance("deals", t, "author")).toBe(false);
     const snapshot = await tenant.openDB("deals", { timeTravelDate: t });
     expect(round(fromIndex.groups)).toEqual(round((await snapshot.aggregate(request)).groups));
+    await tenant.closeDB("deals", { timeTravelDate: t });
+
+    // A list value among the keys: the SQL GROUP BY steps aside, the result stays exact.
+    const byTags = await db.aggregate!({ groupBy: ["tags", "stage"], totals: { max: { op: "max", field: "amount" } }, asOf: t });
+    const snapshotTags = await tenant.openDB("deals", { timeTravelDate: t });
+    expect(round(byTags.groups)).toEqual(round((await snapshotTags.aggregate({ groupBy: ["tags", "stage"], totals: { max: { op: "max", field: "amount" } } })).groups));
     await tenant.closeDB("deals", { timeTravelDate: t });
 
     const from = T0 + 20 * DAY;
