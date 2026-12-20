@@ -1,0 +1,200 @@
+/**
+ * The history index (docs/history-index.md): per document and tracked field
+ * every value it ever had, with the time span it was valid in, kept locally
+ * so that points in time, periods, durations and trends are answered by one
+ * query instead of materializing the database once per point in time.
+ */
+import type { TimeBasis } from "../query/types";
+import { normalizeDocIdPrefixes } from "../utils/idGeneration";
+
+/** Field of the `dbsetup` document holding the {@link HistoryConfig}. */
+export const HISTORY_SETUP_FIELD = "historySetup";
+
+/** At most this many tracked fields (each one is a column pair of the version table). */
+export const MAX_HISTORY_FIELDS = 32;
+
+/**
+ * Configuration of the history index, stored in the synced `dbsetup`
+ * document (`db.setHistorySetup()`); every device builds its own index from
+ * what it can decrypt. Opt-in: without `enabled: true` nothing is built.
+ */
+export interface HistoryConfig {
+  enabled?: boolean;
+  /**
+   * Document field paths to track (dot paths like `deal.amount` are
+   * allowed). Omitted or empty: the `include` list of the summary setup.
+   * At most {@link MAX_HISTORY_FIELDS}.
+   */
+  fields?: string[];
+  /** Clock of the spans (see `TimeBasis`). Default `"trusted"`. */
+  timeBasis?: TimeBasis;
+  /**
+   * Changes of the same author within this many seconds of each other form
+   * one version, stamped with the time of the last of them (so typing does
+   * not create a version per keystroke). Default 60; 0 keeps every
+   * point in time, which makes every answer equal to a time-travel instance.
+   */
+  coalesceSeconds?: number;
+  /**
+   * Keep spans that ended within this many days (spans still valid are
+   * always kept). Applies to the index only, never to the store. Omit for
+   * no limit.
+   */
+  retentionDays?: number;
+  /** Only documents whose id matches one of these prefixes (as in `SummaryConfig.idPrefixes`). */
+  idPrefixes?: string[];
+}
+
+/** {@link HistoryConfig} with defaults applied. */
+export interface ResolvedHistoryConfig {
+  enabled: boolean;
+  fields: string[];
+  timeBasis: TimeBasis;
+  coalesceMs: number;
+  /** `null` for no limit. */
+  retentionMs: number | null;
+  idPrefixes: string[] | null;
+}
+
+export const DEFAULT_HISTORY_COALESCE_SECONDS = 60;
+
+/** A config as stored (unknown keys and invalid values dropped), or `undefined`. */
+export function sanitizeHistoryConfig(value: unknown): HistoryConfig | undefined {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const config: HistoryConfig = {};
+  if (typeof raw.enabled === "boolean") config.enabled = raw.enabled;
+  if (Array.isArray(raw.fields)) {
+    const fields = raw.fields.filter((field): field is string => isValidHistoryField(field));
+    config.fields = [...new Set(fields)];
+  }
+  if (raw.timeBasis === "author" || raw.timeBasis === "trusted") config.timeBasis = raw.timeBasis;
+  if (typeof raw.coalesceSeconds === "number" && Number.isFinite(raw.coalesceSeconds) && raw.coalesceSeconds >= 0) {
+    config.coalesceSeconds = raw.coalesceSeconds;
+  }
+  if (typeof raw.retentionDays === "number" && Number.isFinite(raw.retentionDays) && raw.retentionDays > 0) {
+    config.retentionDays = raw.retentionDays;
+  }
+  if (Array.isArray(raw.idPrefixes)) {
+    config.idPrefixes = raw.idPrefixes.filter((prefix): prefix is string => typeof prefix === "string" && prefix.length > 0);
+  }
+  return config;
+}
+
+/** A trackable field path: no `_` segment (internal fields), no empty segment. */
+export function isValidHistoryField(field: unknown): field is string {
+  return (
+    typeof field === "string" &&
+    field.length > 0 &&
+    field.length <= 200 &&
+    field.split(".").every((segment) => segment.length > 0 && !segment.startsWith("_"))
+  );
+}
+
+/**
+ * Defaults applied. `summaryInclude` supplies the fields when the config
+ * names none.
+ */
+export function resolveHistoryConfig(config: HistoryConfig | null | undefined, summaryInclude: string[] = []): ResolvedHistoryConfig {
+  const fields = (config?.fields && config.fields.length > 0 ? config.fields : summaryInclude).filter(isValidHistoryField);
+  const unique = [...new Set(fields)].slice(0, MAX_HISTORY_FIELDS);
+  return {
+    enabled: config?.enabled === true,
+    fields: unique,
+    timeBasis: config?.timeBasis ?? "trusted",
+    coalesceMs: Math.round((config?.coalesceSeconds ?? DEFAULT_HISTORY_COALESCE_SECONDS) * 1000),
+    retentionMs: config?.retentionDays ? Math.round(config.retentionDays * 86_400_000) : null,
+    idPrefixes: normalizeDocIdPrefixes(config?.idPrefixes) ?? null,
+  };
+}
+
+/**
+ * Identity of what the rows contain: a different fingerprint means the
+ * index is rebuilt from scratch.
+ */
+export function historyConfigFingerprint(config: ResolvedHistoryConfig): string {
+  return JSON.stringify([
+    1,
+    config.fields,
+    config.timeBasis,
+    config.coalesceMs,
+    config.retentionMs,
+    config.idPrefixes,
+  ]);
+}
+
+/**
+ * One version of a document: the tracked field values valid from `from`
+ * (inclusive) to `to` (exclusive; `null` = still valid). A document that is
+ * deleted (or not created yet) has no version for that time.
+ */
+export interface HistoryVersion {
+  from: number;
+  to: number | null;
+  /** Values in the order of the index's fields; `undefined` = field absent. */
+  values: unknown[];
+  /** Signing key (PEM) of the author of the change that started the version. */
+  author: string | null;
+}
+
+/** The versions of one document, as the index stores them. */
+export interface HistoryDocument {
+  docId: string;
+  /** Decryption key id of the document (purge on key removal). */
+  keyId: string | null;
+  versions: HistoryVersion[];
+}
+
+export type HistoryIndexState =
+  | "disabled"
+  | "idle"
+  | "building"
+  | "catching-up"
+  | "ready"
+  | "paused"
+  | "error";
+
+/** Progress and coverage of the history index (`db.getHistoryIndexStatus()`). */
+export interface HistoryIndexStatus {
+  /**
+   * `disabled`: no enabled `historySetup`. `idle`: enabled, nothing built
+   * yet. `building`: the first build (or a rebuild after a config change)
+   * runs. `catching-up`: new entries are being added. `ready`: up to date
+   * with the store as of {@link coveredUntil}. `paused`: a build was
+   * aborted and continues with the next update. `error`: see `lastError`.
+   */
+  state: HistoryIndexState;
+  fields: string[];
+  timeBasis: TimeBasis;
+  /** Store entries of the current run: done and total (total known after the first scan). */
+  entriesDone: number;
+  entriesTotal: number;
+  docsDone: number;
+  docsTotal: number;
+  /** Estimated remaining time of the current run, from its rate so far. */
+  etaMs: number | null;
+  /**
+   * The index answers exactly for points in time in
+   * [`coveredFrom`, `coveredUntil`]: `coveredFrom` is the retention limit
+   * (or `null` for the whole history), `coveredUntil` the time of the last
+   * completed update (`null` while the first build runs).
+   */
+  coveredFrom: number | null;
+  coveredUntil: number | null;
+  /** Documents, versions and field spans in the index. */
+  docs: number;
+  versions: number;
+  rows: number;
+  /** Bytes the index takes in SQLite (`null` when unknown, e.g. memory). */
+  sizeBytes: number | null;
+  /** `sqlite` (a HistoryTable on the cache store) or `memory`. */
+  storage: "sqlite" | "memory";
+  lastError: string | null;
+}
+
+export interface HistoryIndexUpdateOptions {
+  /** Stops the run after the current batch; it continues with the next update. */
+  signal?: AbortSignal;
+  /** Progress of this run (about twice a second, and at the end). */
+  onProgress?: (status: HistoryIndexStatus) => void;
+}

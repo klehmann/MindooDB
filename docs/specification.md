@@ -715,6 +715,24 @@ for await (const { doc, cursor: currentCursor } of db.iterateChangesSince(cursor
 }
 ```
 
+### Derived Local Indexes
+
+Every device derives its query indexes locally from the entries it can
+decrypt; none of them is synced or seen by a server:
+
+| Index | Holds | Configured in `dbsetup` | Doc |
+|---|---|---|---|
+| Summary | the current value of selected fields per document | `summarySetup` | [adhoc-queries.md](adhoc-queries.md) |
+| Full-text | tokens of the current text | `fulltextSetup` | [fulltext-search.md](fulltext-search.md) |
+| History | every past value of selected fields with its time span | `historySetup` (opt-in) | [history-index.md](history-index.md) |
+
+All three follow the database through the changefeed or the store cursor,
+drop a document's rows when it is purged or its key is revoked, and live in
+the device's encrypted cache (SQLite tables or encrypted records). The
+history index replays entries in the materialization workers, verifying
+every signature again; it answers exactly like a time-travel instance
+(`openDB(id, { timeTravelDate })`) for the same point in time and clock.
+
 ---
 
 ## 10. Limitations & Trade-offs

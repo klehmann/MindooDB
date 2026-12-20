@@ -637,6 +637,15 @@ operation with a paper trail, never as routine cleanup: it is the one place wher
 append-only integrity is intentionally broken for a document, and it is
 irreversible. See [Compliance Patterns](usecases/compliance-patterns.md).
 
+**Analytics over the past see deletions and purges too.** The
+[history index](history-index.md) keeps past field values for trends and
+periods. A deleted document simply has no version for the time it is
+deleted (and comes back with an undelete); a purged document, or one whose
+key was revoked, loses all its rows at once, so what is purged from the
+store is not analyzable either. `historySetup.retentionDays` bounds how far
+back the index goes, but only the index: for a real erasure obligation,
+purge.
+
 ### 6.6 Keep large values cheap to load
 
 Loading a document replays its Automerge history in WebAssembly, and the memory

@@ -681,6 +681,25 @@ export {
 // re-exports these symbols as a compatibility wrapper)
 export * from "./expressions";
 
+// History index (docs/history-index.md)
+export {
+  HISTORY_SETUP_FIELD,
+  MAX_HISTORY_FIELDS,
+  type HistoryConfig,
+  type HistoryIndexState,
+  type HistoryIndexStatus,
+  type HistoryIndexUpdateOptions,
+} from "./history/types";
+export {
+  MemoryHistoryTable,
+  SqliteHistoryTable,
+  getHistoryTable,
+  withHistoryTable,
+  type HistoryTable,
+  type HistoryCapableCacheStore,
+  type SqliteHistoryTableOptions,
+} from "./history/HistoryTable";
+
 // Ad-hoc query engine over the document summary buffer
 export {
   executeQuery,

@@ -88,6 +88,9 @@ export function withFulltextTable(store: LocalCacheStore, table: FulltextTable):
     getFulltextTable: () => table,
     ...(docStateTable ? { getDocStateTable: () => docStateTable } : {}),
     ...(summaryTable ? { getSummaryTable: () => summaryTable } : {}),
+    ...(typeof (store as { getHistoryTable?: unknown }).getHistoryTable === "function"
+      ? { getHistoryTable: () => (store as unknown as { getHistoryTable(): unknown }).getHistoryTable() }
+      : {}),
   } as FulltextCapableCacheStore;
 }
 

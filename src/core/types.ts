@@ -62,6 +62,7 @@ import type { DocumentFullTextIndex } from "./indexing/fulltext/DocumentFullText
 import type { ExtractionConfig } from "./extraction/types";
 import type { MindooAggregateRequest, MindooAggregateResult, MindooQuery, MindooQueryOptions, MindooQueryResult, TimeBasis } from "./query/types";
 import type { MindooCompareAtRequest, MindooCompareAtResult } from "./query/compareAt";
+import type { HistoryConfig, HistoryIndexStatus, HistoryIndexUpdateOptions } from "./history/types";
 import type { EphemeralSummaryView, MindooQueryViewDefinition } from "./query/queryView";
 import type { MindooQuerySubscription } from "./query/queryLive";
 import type { VirtualViewUpdateOptions } from "./indexing/virtualviews/IVirtualViewDataProvider";
@@ -6984,6 +6985,27 @@ export interface MindooDB {
    * queries over time-travel instances (`to` omitted: the live state).
    */
   compareAt?(request: MindooCompareAtRequest, options?: MindooQueryOptions): Promise<MindooCompareAtResult>;
+
+  /**
+   * The history index configuration of the synced `dbsetup` document
+   * (field `historySetup`, see docs/history-index.md), or `null`.
+   */
+  getHistorySetup?(): Promise<HistoryConfig | null>;
+
+  /**
+   * Write the history index configuration (opt-in, synced; every device
+   * builds its own index from what it can decrypt). `null` removes it.
+   */
+  setHistorySetup?(config: HistoryConfig | null): Promise<void>;
+
+  /** Progress and coverage of the history index. */
+  getHistoryIndexStatus?(): Promise<HistoryIndexStatus>;
+
+  /** Listen to the progress of history index runs (background ones included). */
+  onHistoryIndexProgress?(listener: (status: HistoryIndexStatus) => void): () => void;
+
+  /** Bring the history index up to date now (abortable, with progress). */
+  updateHistoryIndex?(options?: HistoryIndexUpdateOptions): Promise<HistoryIndexStatus>;
 
   /**
    * Register a listener notified after documents change (local writes,
