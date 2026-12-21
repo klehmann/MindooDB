@@ -985,7 +985,13 @@ export async function changeStats(
 // ---------------------------------------------------------------------------
 
 /** The tracked values of every document at `t` (`from < t <= to`). */
-export async function stateAt(source: HistoryQuerySource, t: number, idPrefix?: string | string[]): Promise<Array<{ docId: string; version: HistoryVersion }>> {
+export async function stateAt(
+  source: HistoryQuerySource,
+  t: number,
+  idPrefix?: string | string[],
+  /** Only these tracked fields (names); the others come back `undefined`. Default: all. */
+  onlyFields?: string[],
+): Promise<Array<{ docId: string; version: HistoryVersion }>> {
   const out: Array<{ docId: string; version: HistoryVersion }> = [];
   if (source.table instanceof SqliteHistoryTable) {
     const table = source.table;
@@ -993,8 +999,11 @@ export async function stateAt(source: HistoryQuerySource, t: number, idPrefix?: 
     const info = await table.keyInfo(source.historyKey);
     if (!info) return out;
     const prefixes = normalizeDocIdPrefixes(idPrefix);
+    const wanted = info.fields.map((field) => !onlyFields || onlyFields.includes(field));
+    const selected = info.fields.flatMap((_, i) => (wanted[i] ? [`v.n${i}`, `v.v${i}`] : []));
     const rows = await table.executor.all(
-      `SELECT doc.doc_id, v.* FROM ${table.versionTable(info.n)} v JOIN ${table.tables.doc} doc ON doc.n = v.d
+      `SELECT doc.doc_id, v.valid_from, v.valid_to${onlyFields ? "" : ", v.author"}${selected.length > 0 ? `, ${selected.join(", ")}` : ""}
+         FROM ${table.versionTable(info.n)} v JOIN ${table.tables.doc} doc ON doc.n = v.d
         WHERE v.valid_from < ? AND (v.valid_to IS NULL OR v.valid_to >= ?)`,
       [t, t],
     );
@@ -1013,8 +1022,8 @@ export async function stateAt(source: HistoryQuerySource, t: number, idPrefix?: 
         version: {
           from: Number(row.valid_from),
           to: row.valid_to === null ? null : Number(row.valid_to),
-          author: row.author === null ? null : (dict.get(Number(row.author)) ?? "a:").slice(2),
-          values: columns.map(([n, v]) => table.decode(row[n], row[v], dict)),
+          author: row.author === null || row.author === undefined ? null : (dict.get(Number(row.author)) ?? "a:").slice(2),
+          values: columns.map(([n, v], i) => (wanted[i] ? table.decode(row[n], row[v], dict) : undefined)),
         },
       });
     }
@@ -1039,6 +1048,8 @@ export async function aggregateAtSql(
   request: MindooAggregateRequest,
 ): Promise<{ groups: MindooAggregateGroup[]; total: number } | null> {
   if (!(source.table instanceof SqliteHistoryTable) || request.filter || normalizeDocIdPrefixes(request.idPrefix)) return null;
+  // Merged changes spanning t: those documents are replayed (the caller's row path).
+  if ((await docsWithRunAt(source, t)).length > 0) return null;
   const table = source.table;
   await table.init();
   const info = await table.keyInfo(source.historyKey);
@@ -1086,6 +1097,19 @@ export async function aggregateAtSql(
     total += Number(row.n);
   }
   return { groups: orderGroups(groups, request), total };
+}
+
+/**
+ * Documents whose merged changes (agent runs, `coalesceSeconds`) span `t`:
+ * the index does not hold their state at `t` (see `HistoryVersion.runFrom`).
+ */
+export async function docsWithRunAt(source: HistoryQuerySource, t: number): Promise<string[]> {
+  if (source.table instanceof SqliteHistoryTable) return source.table.docsWithRunAt(source.historyKey, t);
+  const out: string[] = [];
+  for await (const doc of allDocuments(source)) {
+    if (doc.versions.some((v) => v.runFrom !== undefined && v.runFrom < t && v.from >= t)) out.push(doc.docId);
+  }
+  return out;
 }
 
 /** Whether every field an expression references is tracked. */

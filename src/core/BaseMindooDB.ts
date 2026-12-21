@@ -319,12 +319,14 @@ import type {
   MindooQueryResult,
   MindooTimePoint,
   TimeBasis,
+  TimeRounding,
 } from "./query/types";
 import { MindooQueryError } from "./query/types";
 import {
   diffQueryResults,
   normalizeTimeBasis,
   normalizeTimePoint,
+  roundTimePoint,
   type MindooCompareAtRequest,
   type MindooCompareAtResult,
 } from "./query/compareAt";
@@ -341,6 +343,7 @@ import {
 import { InlineMaterializationPool } from "./materialize/pool";
 import {
   aggregateAtSql as historyAggregateAtSql,
+  docsWithRunAt as historyDocsWithRunAt,
   changeStats as historyChangeStats,
   durations as historyDurations,
   compileHistoryFilter,
@@ -2936,8 +2939,9 @@ export class BaseMindooDB implements MindooDB {
     options?: MindooQueryOptions,
   ): Promise<MindooQueryResult> {
     if (query?.asOf != null) {
-      const { asOf, timeBasis, ...rest } = query;
-      const snapshot = await this.openAsOfInstance(asOf, timeBasis);
+      const { asOf, timeBasis, roundTo, ...rest } = query;
+      const point = await this.resolveAsOf(asOf, timeBasis, roundTo);
+      const snapshot = await this.openAsOfInstance(point.t, point.timeBasis);
       return snapshot.query!(rest, options);
     }
     return executeQuery(
@@ -2957,17 +2961,17 @@ export class BaseMindooDB implements MindooDB {
     options?: MindooQueryOptions,
   ): Promise<MindooAggregateResult> {
     if (request?.asOf != null) {
-      const { asOf, timeBasis, ...rest } = request;
-      const t = normalizeTimePoint(asOf, "asOf");
+      const { asOf, timeBasis: requestedBasis, roundTo, ...rest } = request;
+      const { t, timeBasis } = await this.resolveAsOf(asOf, requestedBasis, roundTo);
       const fields = [...(rest.groupBy ?? []), ...Object.values(rest.totals ?? {}).map((total) => total?.field)];
-      const source = rest.text ? null : await this.exactHistorySource(t, normalizeTimeBasis(timeBasis), fields, rest.filter);
+      const source = rest.text ? null : await this.exactHistorySource(t, timeBasis, fields, rest.filter);
       if (source) {
         const fast = await historyAggregateAtSql(source, t, rest);
         if (fast) return { ...fast, coverage: "full" };
-        const rows = await this.historyRowsAt(source, t, rest.filter, rest.idPrefix);
+        const rows = await this.historyRowsAt(source, t, rest.filter, rest.idPrefix, fields);
         return { groups: aggregateRows(rows, rest), total: rows.length, coverage: "full" };
       }
-      const snapshot = await this.openAsOfInstance(asOf, timeBasis);
+      const snapshot = await this.openAsOfInstance(t, timeBasis);
       return snapshot.aggregate!(rest, options);
     }
     return executeAggregate(this as unknown as MindooDB, this.getSummaryStore(), request, options);
@@ -2984,8 +2988,9 @@ export class BaseMindooDB implements MindooDB {
     options?: VirtualViewUpdateOptions,
   ): Promise<EphemeralSummaryView> {
     if (definition?.asOf != null) {
-      const { asOf, timeBasis, ...rest } = definition;
-      const snapshot = await this.openAsOfInstance(asOf, timeBasis);
+      const { asOf, timeBasis, roundTo, ...rest } = definition;
+      const point = await this.resolveAsOf(asOf, timeBasis, roundTo);
+      const snapshot = await this.openAsOfInstance(point.t, point.timeBasis);
       return snapshot.queryView!(rest, options);
     }
     return createEphemeralSummaryView(
@@ -3032,9 +3037,9 @@ export class BaseMindooDB implements MindooDB {
     if (!request || request.from == null) {
       throw new MindooQueryError("compareAt needs a from time.");
     }
-    const timeBasis = normalizeTimeBasis(request.timeBasis);
-    const from = normalizeTimePoint(request.from, "from");
-    const to = request.to == null ? null : normalizeTimePoint(request.to, "to");
+    const timeBasis = request.timeBasis != null ? normalizeTimeBasis(request.timeBasis) : await this.defaultTimeBasis();
+    const from = roundTimePoint(normalizeTimePoint(request.from, "from"), request.roundTo);
+    const to = request.to == null ? null : roundTimePoint(normalizeTimePoint(request.to, "to"), request.roundTo);
     if (to !== null && to < from) {
       throw new MindooQueryError("compareAt needs from <= to.");
     }
@@ -3057,7 +3062,7 @@ export class BaseMindooDB implements MindooDB {
         (await this.exactHistorySource(at, timeBasis, projection, request.filter));
       if (source) {
         const rowsAt = async (t: number) => ({
-          rows: (await this.historyRowsAt(source, t, request.filter, request.idPrefix)).map((row) => ({
+          rows: (await this.historyRowsAt(source, t, request.filter, request.idPrefix, projection)).map((row) => ({
             docId: row.docId,
             fields: Object.fromEntries(projection.filter((f) => row.fields[f] !== undefined).map((f) => [f, row.fields[f]])),
             lastModified: row.lastModified,
@@ -3076,6 +3081,28 @@ export class BaseMindooDB implements MindooDB {
   }
 
   /**
+   * The clock of an `asOf`/`compareAt` request that names none: the history
+   * index's when one is enabled (so it can answer), else `"author"`.
+   */
+  private async defaultTimeBasis(): Promise<TimeBasis> {
+    if (!this.historyIndexAllowed()) return "author";
+    const setup = await this.getHistorySetup().catch(() => null);
+    return setup?.enabled ? setup.timeBasis ?? "trusted" : "author";
+  }
+
+  /** Point in time and clock of an `asOf` request (rounded, default clock applied). */
+  private async resolveAsOf(
+    asOf: MindooTimePoint,
+    timeBasis: TimeBasis | undefined,
+    roundTo: TimeRounding | undefined,
+  ): Promise<{ t: number; timeBasis: TimeBasis }> {
+    return {
+      t: roundTimePoint(normalizeTimePoint(asOf, "asOf"), roundTo),
+      timeBasis: timeBasis != null ? normalizeTimeBasis(timeBasis) : await this.defaultTimeBasis(),
+    };
+  }
+
+  /**
    * The history index's query source when it answers a point-in-time
    * request exactly: enabled with this clock, no coalescing, `t` inside the
    * covered period after an update, every field tracked. `null` otherwise
@@ -3089,7 +3116,9 @@ export class BaseMindooDB implements MindooDB {
   ): Promise<HistoryQuerySource | null> {
     if (!this.historyIndexAllowed()) return null;
     const setup = await this.getHistorySetup().catch(() => null);
-    if (!setup?.enabled || (setup.timeBasis ?? "trusted") !== timeBasis || (setup.coalesceSeconds ?? 60) !== 0) return null;
+    // Merged changes (coalesceSeconds, agent runs) do not stop it: documents
+    // whose merged changes span t are replayed (historyRowsAt).
+    if (!setup?.enabled || (setup.timeBasis ?? "trusted") !== timeBasis) return null;
     if (await this.isAclEnforced()) return null;
     await this.getHistoryIndex().update();
     const source = this.getHistoryIndex().querySource();
@@ -3101,25 +3130,47 @@ export class BaseMindooDB implements MindooDB {
     return source;
   }
 
-  /** The documents at `t` from the history index, as summary-like rows. */
+  /**
+   * The documents at `t` from the history index, as summary-like rows.
+   * Documents whose merged changes (agent runs, `coalesceSeconds`) span `t`
+   * are replayed for `t` instead, so the rows equal a time-travel instance.
+   */
   private async historyRowsAt(
     source: HistoryQuerySource,
     t: number,
     filter: MindooQuery["filter"],
     idPrefix: string | string[] | undefined,
+    /** Fields the caller reads (all when a filter is given). */
+    fields?: Array<string | undefined>,
   ): Promise<Array<{ docId: string; fields: Record<string, unknown>; lastModified: number }>> {
     const compiled = filter === undefined || filter === null ? null : compileHistoryFilter(filter, source.config.fields);
+    const onlyFields = compiled || !fields ? undefined : fields.filter((field): field is string => typeof field === "string");
+    const prefixes = normalizeDocIdPrefixes(idPrefix);
+    const replay = new Set(await historyDocsWithRunAt(source, t));
+    this.lastHistoryReplayCount = replay.size;
     const rows: Array<{ docId: string; fields: Record<string, unknown>; lastModified: number }> = [];
-    for (const { docId, version } of await historyStateAt(source, t, idPrefix)) {
-      if (compiled && !compiled.matches(version.values, docId, version.from)) continue;
+    const push = (docId: string, values: unknown[], lastModified: number) => {
+      if (compiled && !compiled.matches(values, docId, lastModified)) return;
       const fields: Record<string, unknown> = {};
       source.config.fields.forEach((field, i) => {
-        if (version.values[i] !== undefined) fields[field] = version.values[i];
+        if (values[i] !== undefined) fields[field] = values[i];
       });
-      rows.push({ docId, fields, lastModified: version.from });
+      rows.push({ docId, fields, lastModified });
+    };
+    for (const { docId, version } of await historyStateAt(source, t, idPrefix, onlyFields)) {
+      if (!replay.has(docId)) push(docId, version.values, version.from);
+    }
+    if (replay.size > 0) {
+      const ids = [...replay].filter((docId) => !prefixes || matchesAnyDocIdPrefix(docId, prefixes));
+      for (const [docId, values] of await this.getHistoryIndex().statesAt(ids, t)) {
+        if (values) push(docId, values, t);
+      }
     }
     return rows;
   }
+
+  /** Documents replayed by the last history-index `asOf`/`compareAt` side (benchmarks). @internal */
+  lastHistoryReplayCount = 0;
 
   /** The history index brought up to date, as a query source; throws when it is not enabled. */
   private async historyQuerySource(): Promise<HistoryQuerySource> {

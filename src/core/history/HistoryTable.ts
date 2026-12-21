@@ -256,6 +256,8 @@ export class SqliteHistoryTable implements HistoryTable {
   /** Dictionary numbers per value (bounded; refilled from the table). */
   private dictCache = new Map<string, number>();
   private dictValues = new Map<number, string>();
+  /** Longest merged run per history key (ms; -1: none), until the next write. */
+  private longestRun = new Map<string, number>();
   /** Number and fields per history key. */
   private keyCache = new Map<string, { n: number; fields: string[] }>();
 
@@ -366,6 +368,18 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
 `);
           },
         },
+        {
+          // Version tables gain `run_from` (merged changes): start over (a rebuild).
+          version: 3,
+          run: async (executor) => {
+            const tables = await executor.all(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE ?`, [`${p}hist_ver_%`]);
+            for (const row of tables) {
+              const name = String(row.name);
+              if (name.startsWith(`${p}hist_ver_`)) await executor.exec(`DROP TABLE IF EXISTS "${name}"`);
+            }
+            await executor.exec(`DELETE FROM ${p}hist_key; DELETE FROM ${p}hist_doc; DELETE FROM ${p}hist_field;`);
+          },
+        },
       ],
     });
   }
@@ -428,10 +442,12 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
         const n = Number(row!.n);
         const columns = this.versionColumns(fields.length).map((c) => `${c} ${c.startsWith("n") ? "REAL" : "INTEGER"}`);
         await this.executor.exec(
-          `CREATE TABLE ${this.versionTable(n)} (d INTEGER NOT NULL, valid_from INTEGER NOT NULL, valid_to INTEGER, author INTEGER` +
+          `CREATE TABLE ${this.versionTable(n)} (d INTEGER NOT NULL, valid_from INTEGER NOT NULL, valid_to INTEGER, author INTEGER, run_from INTEGER` +
             (columns.length > 0 ? `, ${columns.join(", ")}` : "") +
             `, PRIMARY KEY (d, valid_from)) WITHOUT ROWID`,
         );
+        // Small: only versions after merged changes (asOf finds the documents to replay).
+        await this.executor.exec(`CREATE INDEX ${this.versionTable(n)}_run ON ${this.versionTable(n)} (valid_from, run_from) WHERE run_from IS NOT NULL`);
         this.keyCache.set(historyKey, { n, fields: fields.slice() });
       }),
     );
@@ -442,6 +458,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
     const p = this.prefix;
     const row = await this.executor.get(`SELECT n FROM ${p}hist_key WHERE history_key = ?`, [historyKey]);
     this.keyCache.delete(historyKey);
+    this.longestRun.delete(historyKey);
     if (!row) return;
     const n = Number(row.n);
     await this.executor.run(`DELETE FROM ${p}hist_field WHERE f >= ? AND f < ?`, [n * FIELD_ID_STRIDE, (n + 1) * FIELD_ID_STRIDE]);
@@ -508,6 +525,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
 
   async writeDocuments(historyKey: string, docs: HistoryDocument[], removeDocIds: string[], metaJson: string): Promise<void> {
     await this.init();
+    this.longestRun.delete(historyKey);
     const info = await this.keyInfo(historyKey);
     if (!info) throw new Error(`History key ${historyKey} was not reset`);
     const p = this.prefix;
@@ -573,7 +591,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
             ]);
           }
           for (const version of doc.versions) {
-            const row: SqliteValue[] = [d, version.from, version.to, author(version.author)];
+            const row: SqliteValue[] = [d, version.from, version.to, author(version.author), version.runFrom ?? null];
             for (let i = 0; i < fieldCount; i++) {
               const [num, text] = SqliteHistoryTable.encodeValue(version.values[i]);
               row.push(num, text === null ? null : this.dictCache.get(text)!);
@@ -582,7 +600,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
           }
         }
         await this.insertRows(`${p}hist_field (f, valid_from, d, valid_to, v, num, author, pv, pnum, pdur)`, 10, fieldRows);
-        const columns = ["d", "valid_from", "valid_to", "author", ...this.versionColumns(fieldCount)];
+        const columns = ["d", "valid_from", "valid_to", "author", "run_from", ...this.versionColumns(fieldCount)];
         await this.insertRows(`${verTable} (${columns.join(", ")})`, columns.length, versionRows);
         await this.executor.run(`UPDATE ${p}hist_key SET meta_json = ? WHERE n = ?`, [metaJson, info.n]);
       }),
@@ -692,6 +710,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
         to: row.valid_to === null ? null : Number(row.valid_to),
         author: row.author === null ? null : (dict.get(Number(row.author)) ?? "a:").slice(2),
         values: info.fields.map((_, i) => this.decode(row[`n${i}`], row[`v${i}`], dict)),
+        ...(row.run_from === null || row.run_from === undefined ? {} : { runFrom: Number(row.run_from) }),
       });
     }
     return docs.map((doc) => ({
@@ -701,8 +720,31 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
     }));
   }
 
+  /** Documents with merged changes spanning `t` (`run_from < t <= valid_from`). */
+  async docsWithRunAt(historyKey: string, t: number): Promise<string[]> {
+    await this.init();
+    const info = await this.keyInfo(historyKey);
+    if (!info) return [];
+    // Runs are short: only versions starting within the longest run after t
+    // can span t, a small range of the partial index.
+    let longest = this.longestRun.get(historyKey);
+    if (longest === undefined) {
+      const row = await this.executor.get(`SELECT MAX(valid_from - run_from) AS m FROM ${this.versionTable(info.n)} WHERE run_from IS NOT NULL`);
+      longest = row?.m === null || row?.m === undefined ? -1 : Number(row.m);
+      this.longestRun.set(historyKey, longest);
+    }
+    if (longest < 0) return [];
+    const rows = await this.executor.all(
+      `SELECT DISTINCT doc.doc_id FROM ${this.versionTable(info.n)} v JOIN ${this.prefix}hist_doc doc ON doc.n = v.d
+        WHERE v.run_from IS NOT NULL AND v.valid_from >= ? AND v.valid_from <= ? AND v.run_from < ?`,
+      [t, t + longest, t],
+    );
+    return rows.map((row) => String(row.doc_id));
+  }
+
   async pruneEndedBefore(historyKey: string, cutoff: number): Promise<void> {
     const info = await this.keyInfo(historyKey);
+    this.longestRun.delete(historyKey);
     if (!info) return;
     await this.enqueue(() =>
       this.transaction(async () => {

@@ -432,18 +432,25 @@ export class HistoryIndex {
     return { docId, keyId: create.decryptionKeyId ?? null, metas: replay };
   }
 
+  /**
+   * Worker tasks for a batch of documents. `until`: only entries before this
+   * time, and one state after the last of them (a point-in-time replay, see
+   * {@link statesAt}); otherwise every point in time.
+   */
   private async prepareBatch(
     batch: DocPlan[],
     config: ResolvedHistoryConfig,
     trustedAuthors: Map<string, boolean>,
-  ): Promise<Array<{ plan: DocPlan; task: MaterializeTask; groups: Array<{ time: number; author: string; exists: boolean; index: number }> }>> {
+    until?: number,
+  ): Promise<PreparedDoc[]> {
     const host = this.host;
-    const ids = batch.flatMap((plan) => plan.metas.map((meta) => meta.id));
-    const stored = await host.store.getEntries(ids);
+    const plans = until === undefined ? batch : batch.map((plan) => ({ ...plan, metas: plan.metas.filter((m) => this.entryTime(m, config) < until) }));
+    const ids = plans.flatMap((plan) => plan.metas.map((meta) => meta.id));
+    const stored = ids.length > 0 ? await host.store.getEntries(ids) : [];
     const byId = new Map(stored.map((entry) => [entry.id, entry]));
-    const out: Array<{ plan: DocPlan; task: MaterializeTask; groups: Array<{ time: number; author: string; exists: boolean; index: number }> }> = [];
+    const out: PreparedDoc[] = [];
     const keyCache = new Map<string, Uint8Array[]>();
-    for (const plan of batch) {
+    for (const plan of plans) {
       const inputs: MaterializeEntry[] = [];
       const inputMetas: StoreEntryMetadata[] = [];
       for (const meta of plan.metas) {
@@ -464,84 +471,171 @@ export class HistoryIndex {
         keys[keyId] = versions;
       }
       if (missingKey) continue;
-      // Points in time: entries at the same time always form one; with
-      // coalescing, a run of one author's entries close together too.
-      const groups: Array<{ time: number; author: string; exists: boolean; index: number }> = [];
+      const groups: HistoryGroup[] = [];
       const hasTerminal = plan.metas.some((meta) => TERMINAL_TYPES.has(meta.entryType));
       let created = false;
       for (let i = 0; i < inputMetas.length; i++) {
         const meta = inputMetas[i];
         const time = this.entryTime(meta, config);
+        const terminal = TERMINAL_TYPES.has(meta.entryType);
         if (meta.entryType === "doc_create") created = true;
         const last = groups[groups.length - 1];
+        // Entries at the same instant always form one point in time. With
+        // coalesceSeconds, a run of one author's entries close together
+        // too, but never across a deletion or undeletion (a merged span must
+        // not hide a time the document did not exist).
         const joins =
           last !== undefined &&
           (last.time === time ||
-            (config.coalesceMs > 0 && last.author === meta.createdByPublicKey && time - last.time <= config.coalesceMs));
-        const group = { time, author: meta.createdByPublicKey, exists: created, index: i };
+            (until === undefined &&
+              config.coalesceMs > 0 &&
+              !terminal &&
+              !last.terminal &&
+              last.author === meta.createdByPublicKey &&
+              time - last.time <= config.coalesceMs));
         if (joins) {
-          // The version carries the time of the last entry of the run.
           last.time = time;
           last.index = i;
-          last.exists = group.exists;
+          last.exists = created;
+          last.terminal = last.terminal || terminal;
         } else {
-          groups.push(group);
+          groups.push({ start: time, time, author: meta.createdByPublicKey, exists: created, index: i, firstIndex: i, terminal });
         }
       }
       // Deletion as the database derives it, from the metadata up to each point in time.
       if (hasTerminal) {
         for (const group of groups) {
           const deleted = host.isDeleted(plan.metas.filter((m) => this.entryTime(m, config) <= group.time));
-          const created = inputMetas.slice(0, group.index + 1).some((m) => m.entryType === "doc_create");
-          group.exists = created && !deleted;
+          const createdThen = inputMetas.slice(0, group.index + 1).some((m) => m.entryType === "doc_create");
+          group.exists = createdThen && !deleted;
         }
       }
+      const emitAfter = until === undefined ? groups.map((group) => group.index) : groups.length > 0 ? [groups[groups.length - 1].index] : [];
       out.push({
         plan,
-        groups,
+        groups: until === undefined ? groups : groups.slice(-1),
         task: {
           docId: plan.docId,
           entries: inputs,
           keys,
-          history: { fields: this.config!.fields, emitAfter: groups.map((group) => group.index) },
+          history: { fields: this.config!.fields, emitAfter, ...(config.coalesceAgentRuns && until === undefined ? { runIds: true } : {}) },
         },
       });
     }
     return out;
   }
 
+  /**
+   * Merges consecutive points in time of one agent run: every entry of both
+   * carries the same run id, they have the same author, and neither holds a
+   * deletion or undeletion.
+   */
+  private mergeAgentRuns(groups: HistoryGroup[], runIds: Array<string | null>): HistoryGroup[] {
+    const runOf = (group: HistoryGroup): string | null => {
+      let id: string | null = null;
+      for (let i = group.firstIndex; i <= group.index; i++) {
+        const runId = runIds[i] ?? null;
+        if (runId === null || (id !== null && runId !== id)) return null;
+        id = runId;
+      }
+      return id;
+    };
+    const out: HistoryGroup[] = [];
+    let lastRun: string | null = null;
+    for (const group of groups) {
+      const run = group.terminal ? null : runOf(group);
+      const last = out[out.length - 1];
+      if (last && run !== null && run === lastRun && last.author === group.author && !last.terminal) {
+        last.time = group.time;
+        last.index = group.index;
+        last.exists = group.exists;
+        continue;
+      }
+      out.push({ ...group });
+      lastRun = run;
+    }
+    return out;
+  }
+
   /** The document's versions from a pool result, or `null` (not readable: no rows). */
-  private versionsFromResult(
-    item: { plan: DocPlan; groups: Array<{ time: number; author: string; exists: boolean; index: number }> },
-    result: MaterializeResult | undefined,
-  ): HistoryDocument | null {
+  private versionsFromResult(item: PreparedDoc, result: MaterializeResult | undefined): HistoryDocument | null {
     if (!result || !result.ok || !result.historyStates) {
       if (result && !result.ok) this.host.logger.debug(`History: ${item.plan.docId} not indexed (${result.reason})`);
       return null;
     }
     for (const id of result.invalidEntryIds) this.host.logger.warn(`History: invalid signature for entry ${id}, skipping`);
     const valuesByIndex = new Map(result.historyStates.map((state) => [state.index, state.values]));
+    const groups = result.historyRunIds ? this.mergeAgentRuns(item.groups, result.historyRunIds) : item.groups;
     const versions: HistoryVersion[] = [];
     let open: HistoryVersion | null = null;
     let openKey = "";
-    for (const group of item.groups) {
+    for (const group of groups) {
       const values = valuesByIndex.get(group.index);
       if (open) open.to = group.time;
       if (!group.exists || !values) {
         open = null;
         continue;
       }
+      const merged = group.start < group.time;
       const key = canonicalJson(values.map((value) => (value === undefined ? null : [value])));
-      if (open && key === openKey) {
-        // Same tracked values as before: the version simply goes on.
+      if (open && key === openKey && !merged) {
+        // Same tracked values as before: the version simply goes on. (Not
+        // after merged changes: their intermediate states must stay known.)
         open.to = null;
         continue;
       }
-      open = { from: group.time, to: null, values, author: group.author };
+      open = { from: group.time, to: null, values, author: group.author, ...(merged ? { runFrom: group.start } : {}) };
       openKey = key;
       versions.push(open);
     }
-    if (versions.length === 0) return { docId: item.plan.docId, keyId: item.plan.keyId, versions: [] };
     return { docId: item.plan.docId, keyId: item.plan.keyId, versions };
   }
+
+  /**
+   * The tracked values of `docIds` at `t` (entries before `t`), replayed from
+   * the store like the index itself: for documents whose merged changes span
+   * `t` (see `HistoryVersion.runFrom`). `null`: the document did not exist
+   * (or is not readable) then.
+   */
+  async statesAt(docIds: string[], t: number): Promise<Map<string, unknown[] | null>> {
+    const out = new Map<string, unknown[] | null>();
+    const config = this.config;
+    if (!config || docIds.length === 0) return out;
+    const plans: DocPlan[] = [];
+    for (const docId of docIds) {
+      const metas = (await this.host.store.findNewEntriesForDoc([], docId)).filter((entry) => REPLAY_TYPES.has(entry.entryType));
+      const plan = this.planDoc(docId, metas, config);
+      if (plan) plans.push(plan);
+      else out.set(docId, null);
+    }
+    const prepared = await this.prepareBatch(plans, config, new Map(), t);
+    const results = prepared.length > 0 ? await this.host.getPool().run(prepared.map((item) => item.task)) : [];
+    prepared.forEach((item, index) => {
+      const result = results[index];
+      const group = item.groups[0];
+      const values = result && result.ok ? result.historyStates?.[0]?.values : undefined;
+      out.set(item.plan.docId, group && group.exists && values ? values : null);
+    });
+    for (const docId of docIds) if (!out.has(docId)) out.set(docId, null);
+    return out;
+  }
+}
+
+/** A point in time of a document: the entries `firstIndex..index`, valid from `time`. */
+interface HistoryGroup {
+  /** Time of the first entry (earlier than `time` when entries were merged). */
+  start: number;
+  time: number;
+  author: string;
+  exists: boolean;
+  index: number;
+  firstIndex: number;
+  /** Holds a deletion or undeletion. */
+  terminal: boolean;
+}
+
+interface PreparedDoc {
+  plan: DocPlan;
+  task: MaterializeTask;
+  groups: HistoryGroup[];
 }

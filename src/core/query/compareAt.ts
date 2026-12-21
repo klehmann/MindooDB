@@ -8,6 +8,7 @@ import {
   type MindooQueryRow,
   type MindooTimePoint,
   type TimeBasis,
+  type TimeRounding,
 } from "./types";
 
 /**
@@ -34,8 +35,13 @@ export interface MindooCompareAtRequest {
    * Defaults to all summary fields.
    */
   fields?: string[];
-  /** Clock for both points in time (default `"author"`). */
+  /**
+   * Clock for both points in time. Default: the clock of the database's
+   * history index when one is enabled, else `"author"`.
+   */
   timeBasis?: TimeBasis;
+  /** Round `from` and `to` down (see {@link TimeRounding}). */
+  roundTo?: TimeRounding;
   /**
    * Named totals over all matching documents at each point in time, as in
    * `db.aggregate()` (e.g. `{ amount: { op: "sum", field: "amount" } }`).
@@ -81,6 +87,16 @@ export function normalizeTimePoint(value: MindooTimePoint, label: string): numbe
     throw new MindooQueryError(`Invalid ${label}: ${String(value)}`);
   }
   return timestamp;
+}
+
+const ROUNDING_MS: Record<TimeRounding, number> = { minute: 60_000, hour: 3_600_000, day: 86_400_000 };
+
+/** `t` rounded down to its UTC minute, hour or day (unchanged without `roundTo`). */
+export function roundTimePoint(t: number, roundTo: TimeRounding | undefined): number {
+  if (roundTo === undefined || roundTo === null) return t;
+  const unit = ROUNDING_MS[roundTo];
+  if (!unit) throw new MindooQueryError(`Invalid roundTo "${String(roundTo)}": use "minute", "hour" or "day".`);
+  return Math.floor(t / unit) * unit;
 }
 
 /** Validated time basis (default `"author"`). */

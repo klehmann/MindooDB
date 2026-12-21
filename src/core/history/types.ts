@@ -29,12 +29,23 @@ export interface HistoryConfig {
   /** Clock of the spans (see `TimeBasis`). Default `"trusted"`. */
   timeBasis?: TimeBasis;
   /**
-   * Changes of the same author within this many seconds of each other form
-   * one version, stamped with the time of the last of them (so typing does
-   * not create a version per keystroke). Default 60; 0 keeps every
-   * point in time, which makes every answer equal to a time-travel instance.
+   * Changes of the same author (signing key) within this many seconds of
+   * each other form one version, stamped with the time of the last of them.
+   * Default 0: every point in time is kept, and every answer equals a
+   * time-travel instance. Useful only for data saved very often; note that
+   * an AI agent signs with its user's key.
    */
   coalesceSeconds?: number;
+  /**
+   * Changes of one AI-agent run (the same `ChangeAttribution.runId`, in a
+   * row, by the same signing key) form one version, stamped with the time
+   * of the last of them, so an agent that sets four fields in four tool
+   * calls counts as one change. Changes without a run id are never merged.
+   * Deletions and undeletions end a run. `asOf` and `compareAt` stay exact:
+   * a document whose run spans the requested point in time is replayed for
+   * that point. Default `false`.
+   */
+  coalesceAgentRuns?: boolean;
   /**
    * Keep spans that ended within this many days (spans still valid are
    * always kept). Applies to the index only, never to the store. Omit for
@@ -51,12 +62,13 @@ export interface ResolvedHistoryConfig {
   fields: string[];
   timeBasis: TimeBasis;
   coalesceMs: number;
+  coalesceAgentRuns: boolean;
   /** `null` for no limit. */
   retentionMs: number | null;
   idPrefixes: string[] | null;
 }
 
-export const DEFAULT_HISTORY_COALESCE_SECONDS = 60;
+export const DEFAULT_HISTORY_COALESCE_SECONDS = 0;
 
 /** A config as stored (unknown keys and invalid values dropped), or `undefined`. */
 export function sanitizeHistoryConfig(value: unknown): HistoryConfig | undefined {
@@ -69,6 +81,7 @@ export function sanitizeHistoryConfig(value: unknown): HistoryConfig | undefined
     config.fields = [...new Set(fields)];
   }
   if (raw.timeBasis === "author" || raw.timeBasis === "trusted") config.timeBasis = raw.timeBasis;
+  if (typeof raw.coalesceAgentRuns === "boolean") config.coalesceAgentRuns = raw.coalesceAgentRuns;
   if (typeof raw.coalesceSeconds === "number" && Number.isFinite(raw.coalesceSeconds) && raw.coalesceSeconds >= 0) {
     config.coalesceSeconds = raw.coalesceSeconds;
   }
@@ -103,6 +116,7 @@ export function resolveHistoryConfig(config: HistoryConfig | null | undefined, s
     fields: unique,
     timeBasis: config?.timeBasis ?? "trusted",
     coalesceMs: Math.round((config?.coalesceSeconds ?? DEFAULT_HISTORY_COALESCE_SECONDS) * 1000),
+    coalesceAgentRuns: config?.coalesceAgentRuns === true,
     retentionMs: config?.retentionDays ? Math.round(config.retentionDays * 86_400_000) : null,
     idPrefixes: normalizeDocIdPrefixes(config?.idPrefixes) ?? null,
   };
@@ -118,6 +132,7 @@ export function historyConfigFingerprint(config: ResolvedHistoryConfig): string 
     config.fields,
     config.timeBasis,
     config.coalesceMs,
+    config.coalesceAgentRuns,
     config.retentionMs,
     config.idPrefixes,
   ]);
@@ -135,6 +150,12 @@ export interface HistoryVersion {
   values: unknown[];
   /** Signing key (PEM) of the author of the change that started the version. */
   author: string | null;
+  /**
+   * Start of the merged changes (agent run or `coalesceSeconds`) whose last
+   * change is `from`. Between `runFrom` and `from` the document had
+   * intermediate states the index does not keep; absent when nothing was merged.
+   */
+  runFrom?: number;
 }
 
 /** The versions of one document, as the index stores them. */

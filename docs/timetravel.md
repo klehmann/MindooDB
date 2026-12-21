@@ -540,7 +540,8 @@ directly, so an app does not have to manage a second instance:
 const open = await db.query({
   filter: v.eq(v.field("stage"), "open"),
   asOf: Date.parse("2026-03-01"),  // number | Date | ISO string
-  timeBasis: "trusted",            // optional, default "author"
+  timeBasis: "trusted",            // optional, default: the history index's clock, else "author"
+  roundTo: "minute",               // optional: round asOf down (minute | hour | day)
 });
 const byStage = await db.aggregate({
   groupBy: ["stage"],
@@ -556,10 +557,16 @@ opened with `openDB` stay open. `include`/`related` entries without their
 own `db` read the same point in time. `queryLive()` rejects `asOf`: a past
 state does not change.
 
-With an exact [history index](history-index.md) (`coalesceSeconds: 0`, the
-same clock, all fields tracked) `aggregate({ asOf })` and `compareAt()` are
-answered from the index instead, without materializing anything. For
-series over many points in time use `db.trend()` there.
+With a [history index](history-index.md) (the same clock, all fields
+tracked) `aggregate({ asOf })` and `compareAt()` are answered from the index
+instead, without opening a time-travel instance; documents whose merged
+changes (agent runs) span the point in time are replayed one by one. A
+request without `timeBasis` takes the index's clock when one is enabled,
+else `"author"`. For series over many points in time use `db.trend()`.
+
+`asOf` and `compareAt` also take `roundTo: "minute" | "hour" | "day"`: the
+points in time are rounded down (UTC), so relative points like "7 days ago"
+repeat exactly and reuse the same time-travel instance.
 
 ### Comparing two points in time: `compareAt()`
 

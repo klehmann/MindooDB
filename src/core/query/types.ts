@@ -24,6 +24,14 @@ export type TimeBasis = "author" | "trusted";
 export type MindooTimePoint = number | Date | string;
 
 /**
+ * Round a point in time down to the start of its UTC minute, hour or day.
+ * Relative points ("7 days ago") then repeat exactly, so repeated queries
+ * reuse the same time-travel instance instead of opening a new one per
+ * millisecond.
+ */
+export type TimeRounding = "minute" | "hour" | "day";
+
+/**
  * One sort key of a {@link MindooQuery}. Either a plain summary field
  * path, a computed expression (evaluated per row before comparison), or a
  * special pseudo-key (`{ special: "textScore" }` sorts by the full-text
@@ -282,8 +290,13 @@ export interface MindooQuery {
    * with a `db` handle read that handle as it is.
    */
   asOf?: MindooTimePoint;
-  /** Clock for {@link asOf} (default `"author"`); see {@link TimeBasis}. */
+  /**
+   * Clock for {@link asOf}; see {@link TimeBasis}. Default: the clock of the
+   * database's history index when one is enabled, else `"author"`.
+   */
   timeBasis?: TimeBasis;
+  /** Round {@link asOf} down (see {@link TimeRounding}). */
+  roundTo?: TimeRounding;
 }
 
 /** A {@link MindooQueryRelated} whose formula-source expressions have been parsed. */
@@ -342,8 +355,10 @@ export interface MindooAggregateRequest {
   limit?: number;
   /** Aggregate as of this point in time, as in {@link MindooQuery.asOf}. */
   asOf?: MindooTimePoint;
-  /** Clock for {@link asOf} (default `"author"`); see {@link TimeBasis}. */
+  /** Clock for {@link asOf}, as in {@link MindooQuery.timeBasis}. */
   timeBasis?: TimeBasis;
+  /** Round {@link asOf} down (see {@link TimeRounding}). */
+  roundTo?: TimeRounding;
 }
 
 export interface MindooAggregateGroup {

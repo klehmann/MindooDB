@@ -24,6 +24,7 @@ import type { ResolvedFulltextConfig } from "../indexing/fulltext/types";
 import type { StoreEntryMetadata } from "../types";
 import { automergeDocToJs, automergeValueToJs } from "./automergeToJs";
 import { toSummaryValue } from "../indexing/summary/extractSummaryFields";
+import { decodeChangeAttribution } from "../changeAttribution";
 
 /** One store entry to verify, decrypt and apply. */
 export interface MaterializeEntry {
@@ -58,7 +59,12 @@ export interface MaterializeTask {
    * field values after each entry listed in `emitAfter` (ascending entry
    * indexes). Entries whose hash or signature fails are not applied.
    */
-  history?: { fields: string[]; emitAfter: number[] };
+  history?: {
+    fields: string[];
+    emitAfter: number[];
+    /** Also report each entry's agent-run id (`ChangeAttribution.runId`) in `historyRunIds`. */
+    runIds?: boolean;
+  };
 }
 
 /** Field values after one entry of a history task. */
@@ -87,6 +93,8 @@ export type MaterializeResult =
       fulltextNeedsDocument?: boolean;
       /** History task: the values after each `emitAfter` entry. */
       historyStates?: HistoryTaskState[];
+      /** History task with `runIds`: the agent-run id per entry (`null`: none, or not applied). */
+      historyRunIds?: Array<string | null>;
     }
   | { docId: string; ok: false; reason: string };
 
@@ -240,6 +248,7 @@ async function materializeHistory(task: MaterializeTask, deps: MaterializeDeps):
   let doc = Automerge.init() as unknown;
   const appliedEntryIds: string[] = [];
   const historyStates: HistoryTaskState[] = [];
+  const historyRunIds: Array<string | null> | undefined = history.runIds ? [] : undefined;
   let emit = 0;
   for (let i = 0; i < task.entries.length; i++) {
     const plain = decrypted[i];
@@ -247,13 +256,24 @@ async function materializeHistory(task: MaterializeTask, deps: MaterializeDeps):
       doc = Automerge.loadIncremental(doc as never, plain);
       appliedEntryIds.push(task.entries[i].meta.id);
     }
+    if (historyRunIds) {
+      let runId: string | null = null;
+      if (plain) {
+        try {
+          runId = decodeChangeAttribution(Automerge.decodeChange(plain).message)?.runId ?? null;
+        } catch {
+          runId = null;
+        }
+      }
+      historyRunIds.push(runId);
+    }
     while (emit < history.emitAfter.length && history.emitAfter[emit] < i) emit++;
     if (history.emitAfter[emit] === i) {
       historyStates.push({ index: i, values: history.fields.map((field) => historyFieldValue(doc, field)) });
       emit++;
     }
   }
-  return { docId, ok: true, appliedEntryIds, invalidEntryIds, historyStates };
+  return { docId, ok: true, appliedEntryIds, invalidEntryIds, historyStates, ...(historyRunIds ? { historyRunIds } : {}) };
 }
 
 export async function materializeDocument(task: MaterializeTask, deps: MaterializeDeps): Promise<MaterializeResult> {

@@ -37,6 +37,8 @@ const RUN = process.env.BENCH_HISTORY === "1";
 const DEALS = Number(process.env.BENCH_DEALS ?? 5000);
 const WORKERS = Number(process.env.BENCH_WORKERS ?? 4);
 const CHECK = process.env.BENCH_CHECK === "1";
+/** BENCH_AGENT_RUNS=1: 30 % of the stage steps are agent runs (one tool call per field, seconds apart). */
+const AGENT_RUNS = process.env.BENCH_AGENT_RUNS === "1";
 const DAY = 86_400_000;
 const YEAR_START = Date.UTC(2026, 0, 1);
 const YEAR_END = Date.UTC(2026, 11, 20);
@@ -135,6 +137,9 @@ export async function setUpHistoryBench(label: string): Promise<HistoryBenchSetu
   db.setSummaryAutoUpdateEnabled!(false);
 
   const clock = installManualSemanticClock(YEAR_START);
+  let agentSeed = 7;
+  const agentRnd = () => (agentSeed = (agentSeed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  let runs = 0;
   const started = Date.now();
   let entries = 0;
   for (const plan of planDeals(DEALS)) {
@@ -143,10 +148,22 @@ export async function setUpHistoryBench(label: string): Promise<HistoryBenchSetu
       clock.set(event.t);
       if (event.create) doc = await db.createDocument({ initialValues: event.create });
       else if (event.del) await db.deleteDocument(doc!.getId());
-      else await db.applyDocumentUpdate!(doc!, { set: event.set! });
+      else if (AGENT_RUNS && Object.keys(event.set!).length > 1 && agentRnd() < 0.3) {
+        // An agent run: one tool call per field, seconds apart, one run id.
+        const runId = `run-${runs++}`;
+        let t = event.t;
+        for (const [field, value] of Object.entries(event.set!)) {
+          clock.set(t);
+          await db.applyDocumentUpdate!(doc!, { set: { [field]: value } }, { attribution: { kind: "agent", via: "webmcp", tool: "deal_update", runId } });
+          entries++;
+          t += 3000 + Math.floor(agentRnd() * 5000);
+        }
+        entries--;
+      } else await db.applyDocumentUpdate!(doc!, { set: event.set! });
       entries++;
     }
   }
+  if (AGENT_RUNS) log(`agent runs: ${runs}`);
   clock.set(YEAR_END + DAY);
   log(`generated ${DEALS} deals, ${entries} entries in ${((Date.now() - started) / 1000).toFixed(1)} s`);
   const pool = WORKERS > 0 ? new NodeMaterializationPool({ size: WORKERS, workerScript: bundleWorker() }) : new InlineMaterializationPool(crypto.getSubtle());
@@ -193,6 +210,68 @@ export async function buildHistoryBench(setup: HistoryBenchSetup, label: string)
   log("SIZE detail", JSON.stringify(Object.fromEntries(sizes.filter((r) => r.name.includes("hist")).map((r) => [r.name, r.bytes]))));
 }
 
+/**
+ * asOf and compareAt from the index at a spread of points in time (and, with
+ * merged agent runs, how many documents had to be replayed).
+ */
+async function pointInTimeBench(setup: HistoryBenchSetup, label: string): Promise<void> {
+  const log = (...a: unknown[]) => console.log(`[${label}]`, ...a);
+  const { db } = setup;
+  const points = Array.from({ length: 12 }, (_, i) => YEAR_START + Math.floor(((i + 0.5) * (YEAR_END - YEAR_START)) / 12) + 4321);
+  const amount = { amount: { op: "sum" as const, field: "amount" } };
+  const asOfTimes: number[] = [];
+  const replays: number[] = [];
+  for (const t of points) {
+    const started = performance.now();
+    await db.aggregate!({ groupBy: ["stage"], totals: amount, asOf: t });
+    asOfTimes.push(performance.now() - started);
+    replays.push((db as any).lastHistoryReplayCount);
+  }
+  const sorted = (x: number[]) => x.slice().sort((a, b) => a - b);
+  const med = (x: number[]) => sorted(x)[Math.floor(x.length / 2)];
+  const docs = (await db.getHistoryIndexStatus!()).docs;
+  log(
+    `P asOf at 12 points: median ${med(asOfTimes).toFixed(1)} ms, max ${Math.max(...asOfTimes).toFixed(1)} ms; ` +
+      `replayed documents per point: median ${med(replays)}, max ${Math.max(...replays)} (${((100 * med(replays)) / Math.max(1, docs)).toFixed(3)} % of ${docs})`,
+  );
+  const compareTimes: number[] = [];
+  for (let i = 0; i + 1 < points.length; i += 2) {
+    const started = performance.now();
+    await db.compareAt!({ from: points[i], to: points[i + 1], fields: ["stage", "amount"], totals: amount });
+    compareTimes.push(performance.now() - started);
+  }
+  log(`P compareAt (6 pairs, stage + amount): median ${med(compareTimes).toFixed(1)} ms, max ${Math.max(...compareTimes).toFixed(1)} ms`);
+  // Points in time inside merged agent runs: those documents are replayed.
+  const runs = setup.sqlite
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'hist_ver_%'`)
+    .all()
+    .map((row) => String((row as { name: string }).name));
+  const table = runs[runs.length - 1];
+  const total = table ? Number((setup.sqlite.prepare(`SELECT count(*) AS c FROM ${table} WHERE run_from IS NOT NULL`).get() as { c: number }).c) : 0;
+  if (total === 0) return;
+  const insideTimes: number[] = [];
+  const insideReplays: number[] = [];
+  const compareInside: number[] = [];
+  for (let i = 0; i < 12; i++) {
+    const row = setup.sqlite
+      .prepare(`SELECT run_from AS a, valid_from AS b FROM ${table} WHERE run_from IS NOT NULL ORDER BY valid_from LIMIT 1 OFFSET ?`)
+      .get(Math.floor(((i + 0.5) * total) / 12)) as { a: number; b: number };
+    const t = Math.floor((row.a + row.b) / 2) + 1;
+    let started = performance.now();
+    await db.aggregate!({ groupBy: ["stage"], totals: amount, asOf: t });
+    insideTimes.push(performance.now() - started);
+    insideReplays.push((db as any).lastHistoryReplayCount);
+    started = performance.now();
+    await db.compareAt!({ from: t - 7 * DAY, to: t, fields: ["stage", "amount"], totals: amount });
+    compareInside.push(performance.now() - started);
+  }
+  log(
+    `P asOf inside agent runs (12 points): median ${med(insideTimes).toFixed(1)} ms, max ${Math.max(...insideTimes).toFixed(1)} ms; ` +
+      `replayed documents per point: median ${med(insideReplays)}, max ${Math.max(...insideReplays)} (${((100 * med(insideReplays)) / Math.max(1, docs)).toFixed(3)} %)`,
+  );
+  log(`P compareAt ending inside agent runs (12): median ${med(compareInside).toFixed(1)} ms, max ${Math.max(...compareInside).toFixed(1)} ms`);
+}
+
 /** Median of five runs of `run`. */
 async function median(run: () => Promise<unknown>): Promise<number> {
   const times: number[] = [];
@@ -231,6 +310,15 @@ export async function queryHistoryBench(setup: HistoryBenchSetup, label: string)
     try {
       await buildHistoryBench(setup, "history");
       await queryHistoryBench(setup, "history");
+      await pointInTimeBench(setup, "history plain");
+      if (AGENT_RUNS) {
+        await setup.db.setHistorySetup!({ enabled: true, fields: TRACKED, timeBasis: "author", coalesceAgentRuns: true });
+        const started = performance.now();
+        const status = await setup.db.updateHistoryIndex!();
+        console.log(`[history runs] BUILD merged agent runs: ${status.versions} versions, ${status.rows} field rows, ${((performance.now() - started) / 1000).toFixed(1)} s`);
+        await pointInTimeBench(setup, "history runs");
+        await queryHistoryBench(setup, "history runs");
+      }
       if (CHECK) {
         const { tenant } = setup;
         for (const t of [Date.UTC(2026, 2, 1), Date.UTC(2026, 5, 30), Date.UTC(2026, 9, 15)]) {

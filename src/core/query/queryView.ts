@@ -14,7 +14,7 @@ import { VirtualView } from "../indexing/virtualviews/VirtualView";
 import { VirtualViewColumn, type VirtualViewColumnOptions } from "../indexing/virtualviews/VirtualViewColumn";
 import type { VirtualViewUpdateOptions } from "../indexing/virtualviews/IVirtualViewDataProvider";
 import type { CategorizationStyle } from "../indexing/virtualviews/types";
-import { MindooQueryError, type MindooQueryTextClause, type MindooTimePoint, type TimeBasis } from "./types";
+import { MindooQueryError, type MindooQueryTextClause, type MindooTimePoint, type TimeBasis, type TimeRounding } from "./types";
 
 /**
  * Declarative definition of an ephemeral, summary-backed view. Fully
@@ -59,8 +59,10 @@ export interface MindooQueryViewDefinition {
    * time-travel instance of that database.
    */
   asOf?: MindooTimePoint;
-  /** Clock for {@link asOf} (default `"author"`). */
+  /** Clock for {@link asOf}, as in `MindooQuery.timeBasis`. */
   timeBasis?: TimeBasis;
+  /** Round {@link asOf} down (see `TimeRounding`). */
+  roundTo?: TimeRounding;
 }
 
 /**
