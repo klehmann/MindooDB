@@ -103,7 +103,12 @@ into a single version (`historySetup.coalesceAgentRuns: true`):
   replayed for that point.
 
 Write one `runId` per agent request (all tool calls of one assistant
-answer), so a run is what a person would call one change.
+answer), so a run is what a person would call one change. Use
+`generateObjectId()` for it: unique and in time order like document ids
+(the first 8 hex characters are the creation time). Haven does so for its
+assistant and jobs, and for agents outside Haven (WebMCP, MCP through Haven
+Desktop) it keeps one run id per agent session (an MCP connection), renewed
+after two minutes without a tool call.
 
 ### Agent activity across a database
 
