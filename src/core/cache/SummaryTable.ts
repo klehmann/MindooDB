@@ -146,6 +146,17 @@ export interface SummaryTable {
   clearAll(): Promise<void>;
   /** The query plan for `select`, one line per step (for tests and benchmarks). */
   explain?(summaryKey: string, select: SummaryTableSelect): Promise<string[]>;
+  /**
+   * Make `virtualKey` read as the rows of `baseKey` without the documents
+   * masked for `draftKey`, plus the rows of `draftKey` (a draft's summary,
+   * docs/drafts.md). Selects, counts and aggregates accept `virtualKey`
+   * like a stored summary; nothing is written under it. In-process only.
+   */
+  registerOverlay?(virtualKey: string, baseKey: string, draftKey: string): void;
+  /** Hide the base rows of these documents behind the draft `draftKey` (idempotent). */
+  addMask?(draftKey: string, docIds: readonly string[]): Promise<void>;
+  /** Show the base rows of these documents again (`null`: every document of `draftKey`). */
+  removeMask?(draftKey: string, docIds: readonly string[] | null): Promise<void>;
 }
 
 /** A {@link LocalCacheStore} that also offers a {@link SummaryTable}. */
@@ -246,7 +257,7 @@ export class SqliteSummaryTable implements SummaryTable {
       // A cache: rebuilt from the documents when its format is too new.
       onIncompatible: "reset",
       drop: async (executor) => {
-        for (const table of ["summary_row", "summary_meta", "summary_index", "summary_count"]) {
+        for (const table of ["summary_row", "summary_meta", "summary_index", "summary_count", "summary_mask"]) {
           await executor.exec(`DROP TABLE IF EXISTS ${p}${table}`);
         }
       },
@@ -308,6 +319,15 @@ END;
             // Write-order reads of views (readEntriesBySeq).
             await executor.exec(
               `CREATE INDEX IF NOT EXISTS ${p}summary_row_seq ON ${p}summary_row (summary_key, update_seq, doc_id)`,
+            );
+          },
+        },
+        {
+          version: 3,
+          run: async (executor) => {
+            // Documents a draft changed: their base rows are hidden (registerOverlay).
+            await executor.exec(
+              `CREATE TABLE IF NOT EXISTS ${p}summary_mask (summary_key TEXT NOT NULL, doc_id TEXT NOT NULL, PRIMARY KEY (summary_key, doc_id)) WITHOUT ROWID`,
             );
           },
         },
@@ -542,15 +562,16 @@ END;
     const keys = select.sources.map((_, i) => `g${i}.type AS t${i}, g${i}.value AS v${i}`);
     const values = select.totals.map((expression, i) => `${expression} AS x${i}`);
     // One row per document and group (a list with a value twice counts once).
+    const source = this.rowSource([summaryKey]);
     const inner =
       `SELECT DISTINCT ${[`${this.rowTable}.doc_id AS d`, ...keys, ...values].join(", ")} ` +
-      `FROM ${this.rowTable}${select.sources.map((source, i) => `, ${source} AS g${i}`).join("")} ` +
+      `FROM ${source.sql}${select.sources.map((source, i) => `, ${source} AS g${i}`).join("")} ` +
       `WHERE summary_key = ?${select.where ? ` AND (${select.where})` : ""}`;
     const groupBy = select.sources.flatMap((_, i) => [`t${i}`, `v${i}`]);
     const sql =
       `SELECT ${[...groupBy, "count(*) AS n", ...select.totals.flatMap((_, i) => [`sum(x${i}) AS s${i}`, `min(x${i}) AS lo${i}`, `max(x${i}) AS hi${i}`, `count(x${i}) AS c${i}`])].join(", ")} ` +
       `FROM (${inner}) GROUP BY ${groupBy.join(", ")}`;
-    const rows = await this.enqueue(() => this.executor.all(sql, [summaryKey, ...select.params]));
+    const rows = await this.enqueue(() => this.executor.all(sql, [...source.params, summaryKey, ...select.params]));
     return rows.map((row) => ({
       key: select.sources.map((_, i) => ({ type: String(row[`t${i}`]), value: row[`v${i}`] })),
       count: Number(row.n),
@@ -586,22 +607,96 @@ END;
   private fromSql(summaryKey: string, select: SummaryTableSelect): { sql: string; params: SqliteValue[] } {
     if (select.summaryKeys) {
       if (select.text) throw new Error("A select over several summaries cannot join full-text matches.");
+      const source = this.rowSource(select.summaryKeys);
       return {
-        sql: `FROM ${this.rowTable} WHERE summary_key IN (${select.summaryKeys.map(() => "?").join(", ")})`,
-        params: [...select.summaryKeys],
+        sql: `FROM ${source.sql} WHERE summary_key IN (${select.summaryKeys.map(() => "?").join(", ")})`,
+        params: [...source.params, ...select.summaryKeys],
       };
     }
+    const source = this.rowSource([summaryKey]);
     if (!select.text) {
-      return { sql: `FROM ${this.rowTable} WHERE summary_key = ?`, params: [summaryKey] };
+      return { sql: `FROM ${source.sql} WHERE summary_key = ?`, params: [...source.params, summaryKey] };
     }
     // The matches drive the join: FTS5 finds them, the unique (summary_key, doc_id) index the rows.
     return {
-      sql: `FROM (${select.text.sql}) AS fts CROSS JOIN ${this.rowTable} ON doc_id = fts_doc_id WHERE summary_key = ?`,
-      params: [...select.text.params, summaryKey],
+      sql: `FROM (${select.text.sql}) AS fts CROSS JOIN ${source.sql} ON doc_id = fts_doc_id WHERE summary_key = ?`,
+      params: [...select.text.params, ...source.params, summaryKey],
     };
   }
 
+  /** Virtual summaries of drafts: key → the base summary and the draft's own rows (see registerOverlay). */
+  private readonly overlays = new Map<string, { baseKey: string; draftKey: string }>();
+
+  registerOverlay(virtualKey: string, baseKey: string, draftKey: string): void {
+    this.overlays.set(virtualKey, { baseKey, draftKey });
+  }
+
+  async addMask(draftKey: string, docIds: readonly string[]): Promise<void> {
+    if (docIds.length === 0) return;
+    await this.init();
+    await this.enqueue(async () => {
+      for (let i = 0; i < docIds.length; i += 400) {
+        const chunk = docIds.slice(i, i + 400);
+        await this.executor.run(
+          `INSERT OR IGNORE INTO ${this.prefix}summary_mask (summary_key, doc_id) VALUES ${chunk.map(() => "(?, ?)").join(", ")}`,
+          chunk.flatMap((docId) => [draftKey, docId]),
+        );
+      }
+    });
+  }
+
+  async removeMask(draftKey: string, docIds: readonly string[] | null): Promise<void> {
+    await this.init();
+    await this.enqueue(async () => {
+      if (docIds === null) {
+        await this.executor.run(`DELETE FROM ${this.prefix}summary_mask WHERE summary_key = ?`, [draftKey]);
+        return;
+      }
+      for (let i = 0; i < docIds.length; i += 400) {
+        const chunk = docIds.slice(i, i + 400);
+        await this.executor.run(
+          `DELETE FROM ${this.prefix}summary_mask WHERE summary_key = ? AND doc_id IN (${chunk.map(() => "?").join(", ")})`,
+          [draftKey, ...chunk],
+        );
+      }
+    });
+  }
+
+  /**
+   * The rows of these summaries as a `FROM` source named like the row
+   * table: the table itself, or for a draft's virtual summary the base rows
+   * without the masked documents plus the draft's rows. SQLite pushes the
+   * caller's conditions into both arms of the `UNION ALL`, so the
+   * expression indexes of the summary serve them.
+   */
+  private rowSource(keys: readonly string[]): { sql: string; params: SqliteValue[] } {
+    if (!keys.some((key) => this.overlays.has(key))) return { sql: this.rowTable, params: [] };
+    const columns = "doc_id, doc_key, change_seq, update_seq, last_modified, key_id, fields, sort_keys";
+    const arms: string[] = [];
+    const params: SqliteValue[] = [];
+    for (const key of keys) {
+      const overlay = this.overlays.get(key);
+      if (!overlay) {
+        arms.push(`SELECT summary_key, ${columns} FROM ${this.rowTable} WHERE summary_key = ?`);
+        params.push(key);
+        continue;
+      }
+      arms.push(
+        `SELECT ? AS summary_key, ${columns} FROM ${this.rowTable} AS base_row WHERE base_row.summary_key = ? ` +
+          `AND NOT EXISTS (SELECT 1 FROM ${this.prefix}summary_mask AS mask WHERE mask.summary_key = ? AND mask.doc_id = base_row.doc_id)`,
+      );
+      params.push(key, overlay.baseKey, overlay.draftKey);
+      arms.push(`SELECT ? AS summary_key, ${columns} FROM ${this.rowTable} WHERE summary_key = ?`);
+      params.push(key, overlay.draftKey);
+    }
+    return { sql: `(${arms.join(" UNION ALL ")}) AS ${this.rowTable}`, params };
+  }
+
   private selectSql(summaryKey: string, select: SummaryTableSelect): { sql: string; params: SqliteValue[] } {
+    const overlay = this.overlays.get(summaryKey);
+    if (overlay && select.orderBy && select.limit !== undefined && select.limit >= 0 && !select.text && !select.summaryKeys) {
+      return this.overlayPageSql(summaryKey, overlay, select);
+    }
     const from = this.fromSql(summaryKey, select);
     let sql = `SELECT doc_id${select.text ? ", fts_score" : ""}${select.summaryKeys ? ", summary_key" : ""} ${from.sql}`;
     const params: SqliteValue[] = [...from.params];
@@ -617,9 +712,44 @@ END;
     return { sql, params };
   }
 
+  /**
+   * A sorted page of a draft's virtual summary: each side (live rows
+   * without the masked documents, draft rows) delivers its first
+   * `offset + limit` rows through its own index, and only those are merged
+   * and sorted. Without this SQLite would sort every matching row: it does
+   * not merge a `UNION ALL` subquery ordered by expressions.
+   */
+  private overlayPageSql(
+    summaryKey: string,
+    overlay: { baseKey: string; draftKey: string },
+    select: SummaryTableSelect,
+  ): { sql: string; params: SqliteValue[] } {
+    const columns = "doc_id, doc_key, change_seq, update_seq, last_modified, key_id, fields, sort_keys";
+    const offset = select.offset ?? 0;
+    const window = select.limit! + offset;
+    const where = select.where ? ` AND (${select.where})` : "";
+    const arm = (condition: string) =>
+      `SELECT * FROM (SELECT ? AS summary_key, ${columns} FROM ${this.rowTable} WHERE ${condition}${where} ORDER BY ${select.orderBy} LIMIT ?)`;
+    const sql =
+      `SELECT doc_id FROM (` +
+      arm(
+        `summary_key = ? AND NOT EXISTS (SELECT 1 FROM ${this.prefix}summary_mask AS mask ` +
+          `WHERE mask.summary_key = ? AND mask.doc_id = ${this.rowTable}.doc_id)`,
+      ) +
+      ` UNION ALL ` +
+      arm(`summary_key = ?`) +
+      `) AS ${this.rowTable} ORDER BY ${select.orderBy} LIMIT ? OFFSET ?`;
+    const params: SqliteValue[] = [
+      summaryKey, overlay.baseKey, overlay.draftKey, ...select.params, window,
+      summaryKey, overlay.draftKey, ...select.params, window,
+      select.limit!, offset,
+    ];
+    return { sql, params };
+  }
+
   async count(summaryKey: string, select: SummaryTableSelect): Promise<number> {
     await this.init();
-    if (!select.where && !select.text && !select.summaryKeys) {
+    if (!select.where && !select.text && !select.summaryKeys && !this.overlays.has(summaryKey)) {
       // Kept by triggers: no index scan for "all rows".
       const counted = await this.enqueue(() =>
         this.executor.get(`SELECT n FROM ${this.prefix}summary_count WHERE summary_key = ?`, [summaryKey]),
@@ -642,6 +772,7 @@ END;
     await this.enqueue(async () => {
       await this.executor.run(`DELETE FROM ${this.rowTable} WHERE summary_key = ?`, [summaryKey]);
       await this.executor.run(`DELETE FROM ${this.prefix}summary_meta WHERE summary_key = ?`, [summaryKey]);
+      await this.executor.run(`DELETE FROM ${this.prefix}summary_mask WHERE summary_key = ?`, [summaryKey]);
     });
   }
 
@@ -650,6 +781,7 @@ END;
     await this.enqueue(async () => {
       await this.executor.run(`DELETE FROM ${this.rowTable}`);
       await this.executor.run(`DELETE FROM ${this.prefix}summary_meta`);
+      await this.executor.run(`DELETE FROM ${this.prefix}summary_mask`);
     });
   }
 

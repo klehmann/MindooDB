@@ -195,12 +195,16 @@ export class DocumentSummaryStore implements ICacheable {
       : undefined;
   };
 
+  /** Only these documents are summarized (a draft's own summary, see DraftSummaryStore). */
+  private readonly docFilter: ((docId: string) => boolean) | undefined;
+
   constructor(
     db: MindooDB,
     config?: SummaryConfig,
-    options?: { minFlushIntervalDuringUpdateMs?: number },
+    options?: { minFlushIntervalDuringUpdateMs?: number; docFilter?: (docId: string) => boolean },
   ) {
     this.db = db;
+    this.docFilter = options?.docFilter;
     this.minFlushIntervalDuringUpdateMs = Math.max(
       0,
       options?.minFlushIntervalDuringUpdateMs ?? DEFAULT_MIN_FLUSH_INTERVAL_DURING_UPDATE_MS,
@@ -222,6 +226,11 @@ export class DocumentSummaryStore implements ICacheable {
     return this.configFingerprint;
   }
 
+  /** Whether the configuration came from code (else from the setup document). */
+  isConfigExplicit(): boolean {
+    return this.hasExplicitConfig;
+  }
+
   /**
    * The id-prefix scope of this summary (`SummaryConfig.idPrefixes`,
    * normalized), or `null` when every document is summarized.
@@ -237,9 +246,10 @@ export class DocumentSummaryStore implements ICacheable {
    */
   private scanOptions(): IterateChangesOptions {
     const scope = this.config.idPrefixes;
-    return scope
+    const options = scope
       ? { persistLoadedDocuments: false, idPrefix: [...scope, DB_SETUP_DOC_ID] }
       : SCAN;
+    return this.docFilter ? { ...options, docFilter: this.docFilter } : options;
   }
 
   /** Drop entries outside the current id-prefix scope (after a scope change). */

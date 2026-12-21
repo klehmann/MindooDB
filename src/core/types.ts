@@ -1225,6 +1225,27 @@ export interface MindooTenant {
   purgeTimeTravelCache?(dbId: string, timeTravelDate: number | Date | string): Promise<void>;
 
   /**
+   * Start a new draft of this tenant (docs/drafts.md). Databases opened
+   * through the draft write into a local overlay that no sync reads; the
+   * live databases stay unchanged until {@link MindooDraft.commit}. A tenant
+   * can have any number of drafts at once; each keeps its own overlay and
+   * caches.
+   */
+  createDraft?(options?: { label?: string }): Promise<MindooDraft>;
+
+  /** The drafts this device holds for this tenant, oldest first. */
+  listDrafts?(): Promise<MindooDraftInfo[]>;
+
+  /** A draft by id, or `null` when it ended (committed or discarded) or never existed here. */
+  openDraft?(draftId: string): Promise<MindooDraft | null>;
+
+  /** The newest draft of this tenant, or a new one when there is none. */
+  startDraft?(options?: { label?: string }): Promise<MindooDraft>;
+
+  /** The newest draft of this tenant, or `null` (see {@link listDrafts}). */
+  getActiveDraft?(): Promise<MindooDraft | null>;
+
+  /**
    * Replay any pending local KeyBag mutations and refresh open live
    * databases so document visibility matches the current key set.
    *
@@ -2603,6 +2624,13 @@ export interface IterateChangesOptions {
    * documents whose attachments an extractor would read are loaded as usual.
    */
   bulkFulltext?: unknown;
+
+  /**
+   * @internal In-process consumers only (not serializable). Only documents
+   * this accepts are yielded (and counted), checked before any body load.
+   * Used by a draft's summary, which holds the documents the draft changed.
+   */
+  docFilter?: (docId: string) => boolean;
 }
 
 /**
@@ -5188,6 +5216,97 @@ export interface ChangeRevisionResult {
 /**
  * Options for opening a database
  */
+/** What {@link MindooTenant.getActiveDraft} knows about a draft. */
+export interface MindooDraftInfo {
+  /** ObjectId of the draft (sortable by creation time). */
+  id: string;
+  createdAt: number;
+  label?: string;
+  /** Databases opened in the draft so far. */
+  databases: string[];
+}
+
+/** A changed document of a draft (see {@link MindooDraft.listChanges}). */
+export interface MindooDraftDocChange {
+  docId: string;
+  /**
+   * `created`: not in the live database; `deleted`: deleted in the draft;
+   * `changed`: otherwise.
+   */
+  kind: "created" | "changed" | "deleted";
+  /** Number of draft entries of the document. */
+  entries: number;
+  /** Bytes of those entries (encrypted). */
+  bytes: number;
+  /** When the draft first and last changed it. */
+  firstChangedAt: number;
+  lastChangedAt: number;
+}
+
+/** The changes of a draft in one database. */
+export interface MindooDraftDatabaseChanges {
+  dbId: string;
+  docs: MindooDraftDocChange[];
+  created: number;
+  changed: number;
+  deleted: number;
+  /** Draft entries of the database, attachments included. */
+  entries: number;
+  bytes: number;
+}
+
+/** One field that differs between the live document and the draft (see {@link MindooDraft.diff}). */
+export interface MindooDraftFieldDiff {
+  /** Top-level field name. */
+  field: string;
+  kind: "added" | "removed" | "changed";
+  before?: unknown;
+  after?: unknown;
+}
+
+export interface MindooDraftDocDiff {
+  dbId: string;
+  docId: string;
+  kind: "created" | "changed" | "deleted" | "unchanged";
+  fields: MindooDraftFieldDiff[];
+}
+
+export interface MindooDraftCommitResult {
+  /** Per database: the documents and entries written to the live database. */
+  databases: Array<{ dbId: string; docIds: string[]; entries: number }>;
+  /** Whether the draft is gone (everything committed). */
+  finished: boolean;
+}
+
+/**
+ * A draft of a tenant (docs/drafts.md): changes made through
+ * {@link openDB} stay on this device, in an overlay over the live
+ * databases, until they are committed or discarded. Changes arriving by
+ * sync are visible in the draft at once.
+ */
+export interface MindooDraft {
+  readonly id: string;
+  getInfo(): MindooDraftInfo;
+  /**
+   * The database as the draft sees it: the live entries plus the draft's.
+   * Writes go into the draft. Not available for the directory, the user
+   * directory and admin-only databases.
+   */
+  openDB(dbId: string): Promise<MindooDB>;
+  /** What the draft changed, per database (all databases of the draft, or `dbId`). */
+  listChanges(dbId?: string): Promise<MindooDraftDatabaseChanges[]>;
+  /** Top-level field differences of one document: live state against the draft. */
+  diff(dbId: string, docId: string): Promise<MindooDraftDocDiff>;
+  /**
+   * Write the draft's entries into the live databases (all, one database,
+   * or some documents of one) and remove them from the draft. A sync then
+   * sends them like any local change. When nothing is left, the draft ends.
+   */
+  commit(options?: { dbId?: string; docIds?: readonly string[] }): Promise<MindooDraftCommitResult>;
+  /** Drop the draft's changes (all, one database, or some documents of one). Nothing reaches the live databases. */
+  discard(options?: { dbId?: string; docIds?: readonly string[] }): Promise<void>;
+}
+
 /** Options for {@link MindooTenant.closeDB}. */
 export interface CloseDBOptions {
   /** Close the ephemeral instance of the database, not the live one. */
@@ -5200,9 +5319,16 @@ export interface CloseDBOptions {
   timeTravelDate?: number | Date | string;
   /** With {@link timeTravelDate}: the instance's clock (default `"author"`). */
   timeBasis?: TimeBasis;
+  /** @internal Close the instance of this draft (see {@link MindooDraft}). */
+  draftId?: string;
 }
 
 export interface OpenDBOptions extends OpenStoreOptions {
+  /**
+   * @internal Open the database in this draft (use {@link MindooDraft.openDB}).
+   */
+  draftId?: string;
+
   /**
    * If true, only entries signed by the administration key will be loaded.
    * All other entries will be silently ignored.
@@ -5896,6 +6022,9 @@ export interface MindooDB {
    * True when this database was opened with a timeTravelDate cutoff.
    */
   isTimeTravelMode(): boolean;
+
+  /** The draft this instance belongs to (see {@link MindooDraft.openDB}), or `null` for the live database. */
+  getDraftId?(): string | null;
 
   /**
    * True when mutating APIs are disabled for this database instance.
