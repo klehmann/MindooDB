@@ -2538,9 +2538,10 @@ export class BaseMindooTenant implements MindooTenant {
 
   /** Overlay stores of drafts, by `<draftId>/<dbId>` (one instance each, also for in-memory factories). */
   private readonly draftOverlayStores = new Map<string, CreateStoreResult>();
-  private activeDraft: TenantDraft | null = null;
-  private activeDraftLoaded = false;
-  private draftInfoInMemory: MindooDraftInfo | null = null;
+  /** The drafts of this tenant on this device (loaded on first use), oldest first. */
+  private draftInfos: MindooDraftInfo[] | null = null;
+  /** One object per draft id, so every caller shares its state. */
+  private readonly draftObjects = new Map<string, TenantDraft>();
 
   /**
    * Store id of a draft's overlay of a database: a valid database id of
@@ -2598,32 +2599,79 @@ export class BaseMindooTenant implements MindooTenant {
     };
   }
 
-  private draftInfoCacheId(): string {
+  /** Cache record of the tenant's drafts (a list); `active` held the single draft of earlier versions. */
+  private draftRegistryId(): string {
+    return `${this.tenantId}/drafts`;
+  }
+
+  private legacyDraftRegistryId(): string {
     return `${this.tenantId}/active`;
   }
 
-  private async loadDraftInfo(): Promise<MindooDraftInfo | null> {
-    const store = this.cacheManager?.getStore();
-    if (!store) return this.draftInfoInMemory;
-    const bytes = await store.get("draft", this.draftInfoCacheId());
-    if (!bytes) return null;
-    try {
-      const info = JSON.parse(new TextDecoder().decode(bytes)) as MindooDraftInfo;
-      return typeof info?.id === "string" ? info : null;
-    } catch {
-      return null;
-    }
+  private static parseDraftInfo(value: unknown): MindooDraftInfo | null {
+    const info = value as Partial<MindooDraftInfo> | null;
+    if (!info || typeof info.id !== "string" || typeof info.createdAt !== "number") return null;
+    return {
+      id: info.id,
+      createdAt: info.createdAt,
+      ...(typeof info.label === "string" ? { label: info.label } : {}),
+      databases: Array.isArray(info.databases) ? info.databases.filter((db): db is string => typeof db === "string") : [],
+    };
   }
 
-  private async saveDraftInfo(info: MindooDraftInfo | null): Promise<void> {
-    this.draftInfoInMemory = info;
+  private async loadDraftInfos(): Promise<MindooDraftInfo[]> {
+    if (this.draftInfos) return this.draftInfos;
     const store = this.cacheManager?.getStore();
-    if (info === null) {
-      this.activeDraft = null;
-      if (store) await store.delete("draft", this.draftInfoCacheId());
-      return;
+    const infos: MindooDraftInfo[] = [];
+    if (store) {
+      const read = async (id: string): Promise<unknown> => {
+        const bytes = await store.get("draft", id);
+        if (!bytes) return null;
+        try {
+          return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+        } catch {
+          return null;
+        }
+      };
+      const list = await read(this.draftRegistryId());
+      for (const entry of Array.isArray(list) ? list : []) {
+        const info = BaseMindooTenant.parseDraftInfo(entry);
+        if (info) infos.push(info);
+      }
+      // A draft of a version that kept one draft per tenant.
+      const legacy = BaseMindooTenant.parseDraftInfo(await read(this.legacyDraftRegistryId()));
+      if (legacy && !infos.some((info) => info.id === legacy.id)) infos.push(legacy);
     }
-    if (store) await store.put("draft", this.draftInfoCacheId(), new TextEncoder().encode(JSON.stringify(info)));
+    infos.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+    this.draftInfos = infos;
+    return infos;
+  }
+
+  private async persistDraftInfos(): Promise<void> {
+    const store = this.cacheManager?.getStore();
+    if (!store || !this.draftInfos) return;
+    if (this.draftInfos.length === 0) {
+      await store.delete("draft", this.draftRegistryId());
+    } else {
+      await store.put("draft", this.draftRegistryId(), new TextEncoder().encode(JSON.stringify(this.draftInfos)));
+    }
+    await store.delete("draft", this.legacyDraftRegistryId());
+  }
+
+  /** Record a draft's info, or forget the draft (`null`: it ended). */
+  private async saveDraftInfo(draftId: string, info: MindooDraftInfo | null): Promise<void> {
+    const infos = [...(await this.loadDraftInfos())];
+    const index = infos.findIndex((entry) => entry.id === draftId);
+    if (info === null) {
+      if (index >= 0) infos.splice(index, 1);
+      this.draftObjects.delete(draftId);
+    } else if (index >= 0) {
+      infos[index] = info;
+    } else {
+      infos.push(info);
+    }
+    this.draftInfos = infos;
+    await this.persistDraftInfos();
   }
 
   private draftHost(): DraftTenantHost {
@@ -2632,32 +2680,47 @@ export class BaseMindooTenant implements MindooTenant {
       openDraftDB: (draftId, dbId) => this.openDB(dbId, { draftId }),
       overlayStores: (draftId, dbId) => this.draftOverlay(draftId, dbId),
       dropDraftDB: (draftId, dbId) => this.dropDraftDB(draftId, dbId),
-      saveDraftInfo: (info) => this.saveDraftInfo(info),
+      saveDraftInfo: (draftId, info) => this.saveDraftInfo(draftId, info),
     };
   }
 
-  async getActiveDraft(): Promise<MindooDraft | null> {
-    if (!this.activeDraftLoaded) {
-      this.activeDraftLoaded = true;
-      const info = await this.loadDraftInfo();
-      if (info) this.activeDraft = new TenantDraft(this.draftHost(), info);
+  private draftObject(info: MindooDraftInfo): TenantDraft {
+    let draft = this.draftObjects.get(info.id);
+    if (!draft) {
+      draft = new TenantDraft(this.draftHost(), info);
+      this.draftObjects.set(info.id, draft);
     }
-    if (this.activeDraft?.isFinished()) this.activeDraft = null;
-    return this.activeDraft;
+    return draft;
   }
 
-  async startDraft(options?: { label?: string }): Promise<MindooDraft> {
-    const existing = await this.getActiveDraft();
-    if (existing) return existing;
+  async listDrafts(): Promise<MindooDraftInfo[]> {
+    return (await this.loadDraftInfos()).map((info) => ({ ...info, databases: [...info.databases] }));
+  }
+
+  async openDraft(draftId: string): Promise<MindooDraft | null> {
+    const info = (await this.loadDraftInfos()).find((entry) => entry.id === draftId);
+    return info ? this.draftObject(info) : null;
+  }
+
+  async createDraft(options?: { label?: string }): Promise<MindooDraft> {
     const info: MindooDraftInfo = {
       id: generateObjectId(),
       createdAt: Date.now(),
       ...(options?.label ? { label: options.label } : {}),
       databases: [],
     };
-    await this.saveDraftInfo(info);
-    this.activeDraft = new TenantDraft(this.draftHost(), info);
-    return this.activeDraft;
+    await this.saveDraftInfo(info.id, info);
+    return this.draftObject(info);
+  }
+
+  async getActiveDraft(): Promise<MindooDraft | null> {
+    const infos = await this.loadDraftInfos();
+    const newest = infos[infos.length - 1];
+    return newest ? this.draftObject(newest) : null;
+  }
+
+  async startDraft(options?: { label?: string }): Promise<MindooDraft> {
+    return (await this.getActiveDraft()) ?? this.createDraft(options);
   }
 
   /**
@@ -2879,9 +2942,9 @@ export class BaseMindooTenant implements MindooTenant {
         await (db as BaseMindooDB).forgetPurgedDocument(docId);
       }
     }
-    // A purge also removes the document's draft entries (docs/drafts.md).
-    const draft = await this.loadDraftInfo();
-    if (draft && draft.databases.includes(dbId)) {
+    // A purge also removes the document's draft entries, in every draft (docs/drafts.md).
+    for (const draft of await this.loadDraftInfos()) {
+      if (!draft.databases.includes(dbId)) continue;
       const overlay = this.draftOverlay(draft.id, dbId);
       await overlay.docStore.purgeDocHistory(docId);
       await overlay.attachmentStore.purgeDocHistory(docId);

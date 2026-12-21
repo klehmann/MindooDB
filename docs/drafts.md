@@ -25,8 +25,7 @@ leaving the device.
 ## Using a draft
 
 ```typescript
-// One draft per tenant and device: returns the existing one if there is one.
-const draft = await tenant.startDraft({ label: "Agent: clean up deals" });
+const draft = await tenant.createDraft({ label: "Agent: clean up deals" });
 
 // The database as the draft sees it. Same MindooDB API; writes go into the draft.
 const crm = await draft.openDB("crm");
@@ -45,11 +44,22 @@ await draft.commit();                                     // everything that is 
 // or: await draft.discard();                             // drop everything; ends the draft
 ```
 
-- `tenant.getActiveDraft()` returns the draft this device holds for the
-  tenant, or `null`. It survives restarts (see [Persistence](#persistence)).
-- A draft covers the whole tenant (decision D1 of the concept): every
-  database opened through `draft.openDB()` belongs to it, so a change that
-  spans several databases is tried and dropped as a whole.
+- A draft covers the whole tenant: every database opened through
+  `draft.openDB()` belongs to it, so a change that spans several databases
+  is tried and dropped as a whole.
+- A tenant can have **several drafts at once**, for example one per agent
+  task. Each has its own overlay stores, caches, summary rows and full-text
+  rows (all keyed by its id), so they never see each other's changes.
+  `tenant.listDrafts()` lists them (oldest first), `tenant.openDraft(id)`
+  returns one, `tenant.createDraft()` starts another. They survive restarts
+  (see [Persistence](#persistence)).
+- `tenant.startDraft()` returns the newest draft or creates one,
+  `tenant.getActiveDraft()` the newest draft or `null`: shortcuts for hosts
+  that work with one draft at a time.
+- Drafts are committed one after the other. Two drafts that changed the
+  same document merge like two replicas: committing the first puts its
+  changes into the live database, where the second sees them at once; the
+  second commit adds its own. There is no technical conflict.
 - `commit()` and `discard()` without options work on every database of the
   draft and end it. With `dbId` they work on one database, with `dbId` and
   `docIds` on some of its documents. The draft ends when nothing is left in
@@ -183,7 +193,7 @@ longer in the draft.
 ## What a draft cannot do
 
 These operations reach beyond the draft and throw `DraftNotAllowedError`
-(decision D7 of the concept: blocked, not queued for the commit):
+(blocked, not queued for the commit):
 
 - opening the `directory`, the `userdirectory` and admin-only databases in
   a draft;
@@ -195,7 +205,7 @@ These operations reach beyond the draft and throw `DraftNotAllowedError`
 - purges: `purgeDocumentHistory`, `requestPurgeOfDeletedDocuments`,
   `applyPurgeRequests`;
 - sync: `pushChangesTo`, `pullChangesFrom`;
-- `copyDocumentTo` / `copyDocumentsTo` into a database outside the draft;
+- `copyDocumentTo` / `copyDocumentsTo` into a database outside the draft.
 
 Invitations, rights and new databases are tenant and directory actions:
 they are done outside the draft.
@@ -208,11 +218,12 @@ A draft survives app restarts and browser reloads:
   IndexedDB, OPFS).
 - The draft instance's caches persist under its cache prefix, its summary
   rows and mask in the summary table.
-- The draft's info (id, label, databases) is a record of type `draft` in the
-  tenant's local cache store. `getActiveDraft()` reads it. Without a cache
-  store (tests, in-memory setups) it lives as long as the tenant object.
+- The drafts' info (id, label, databases per draft) is one record of type
+  `draft` in the tenant's local cache store, read by `listDrafts()`. Without
+  a cache store (tests, in-memory setups) it lives as long as the tenant
+  object.
 
-Discarding or committing everything deletes all of it.
+Discarding or committing everything of a draft deletes all of its data.
 
 ## Costs
 

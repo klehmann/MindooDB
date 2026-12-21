@@ -1225,14 +1225,24 @@ export interface MindooTenant {
   purgeTimeTravelCache?(dbId: string, timeTravelDate: number | Date | string): Promise<void>;
 
   /**
-   * Start a draft of this tenant (docs/drafts.md), or return the one this
-   * device already has (one per tenant and device). Databases opened
+   * Start a new draft of this tenant (docs/drafts.md). Databases opened
    * through the draft write into a local overlay that no sync reads; the
-   * live databases stay unchanged until {@link MindooDraft.commit}.
+   * live databases stay unchanged until {@link MindooDraft.commit}. A tenant
+   * can have any number of drafts at once; each keeps its own overlay and
+   * caches.
    */
+  createDraft?(options?: { label?: string }): Promise<MindooDraft>;
+
+  /** The drafts this device holds for this tenant, oldest first. */
+  listDrafts?(): Promise<MindooDraftInfo[]>;
+
+  /** A draft by id, or `null` when it ended (committed or discarded) or never existed here. */
+  openDraft?(draftId: string): Promise<MindooDraft | null>;
+
+  /** The newest draft of this tenant, or a new one when there is none. */
   startDraft?(options?: { label?: string }): Promise<MindooDraft>;
 
-  /** The draft this device holds for this tenant, or `null` (see {@link startDraft}). */
+  /** The newest draft of this tenant, or `null` (see {@link listDrafts}). */
   getActiveDraft?(): Promise<MindooDraft | null>;
 
   /**
