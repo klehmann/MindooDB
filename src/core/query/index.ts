@@ -22,6 +22,7 @@ export {
   type MindooAggregateResult,
   type TimeBasis,
   type MindooTimePoint,
+  type TimeRounding,
 } from "./types";
 export {
   diffQueryResults,

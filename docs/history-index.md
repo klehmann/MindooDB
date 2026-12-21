@@ -34,7 +34,8 @@ await db.setHistorySetup({
   enabled: true,
   fields: ["stage", "amount", "owner"],  // dot paths allowed; omitted: summarySetup.include
   timeBasis: "trusted",                  // default; or "author" (see timetravel.md)
-  coalesceSeconds: 60,                   // default; 0 = every point in time
+  coalesceSeconds: 0,                    // default: every point in time
+  coalesceAgentRuns: true,               // one version per AI-agent run (default false)
   retentionDays: 730,                    // omit to keep everything
   idPrefixes: ["deal"],                  // like SummaryConfig.idPrefixes
 });
@@ -45,7 +46,8 @@ await db.setHistorySetup({
 | `enabled` | `false` | Nothing is built without it. Setting `null` (or `enabled: false`) drops the index on every device. |
 | `fields` | `summarySetup.include` | Field paths to track, at most 32. Fields starting with `_` are internal and cannot be tracked. |
 | `timeBasis` | `"trusted"` | Clock of the spans: witness time (stable past) or the author's clock. See [Which clock](timetravel.md#which-clock-timebasis). |
-| `coalesceSeconds` | `60` | Changes of the same author within this many seconds of each other become one version, stamped with the time of the last of them, so a typing session does not create a version per keystroke. With `0` every answer equals the time-travel instance exactly. |
+| `coalesceSeconds` | `0` | Changes of the same author (signing key) within this many seconds of each other become one version, stamped with the time of the last of them. Only worth it for data that is saved very often; an AI agent signs with its user's key, so its changes and the user's merge too. Deletions and undeletions are never merged. |
+| `coalesceAgentRuns` | `false` | Consecutive changes of one AI-agent run (the same `runId` in their [change attribution](change-attribution.md), same signing key) become one version, stamped with the time of the last of them. An agent that sets stage, amount and owner in three tool calls is one change for `changeStats`, `transitions` and `durations`. Changes without a run id are never merged; deletions and undeletions end a run. |
 | `retentionDays` | none | Spans that *ended* longer ago are dropped from the index (never from the store). Values still valid are always kept. |
 | `idPrefixes` | all | Only documents whose id matches a prefix. The `dbsetup` document itself is never indexed. |
 
@@ -252,12 +254,28 @@ const busy = await db.changeStats({ fields: ["price"], range: [jan1, now], group
 ### `asOf` and `compareAt` from the index
 
 `db.aggregate({ asOf })` and `db.compareAt({ fields })` are answered from
-the history index, without opening time-travel instances, when the index
-gives the exact answer: `historySetup` enabled with the same `timeBasis` as
-the request and `coalesceSeconds: 0`, every grouped, totalled, compared and
-filtered field tracked, and the point in time inside the covered period
-(after an update). Otherwise they use time-travel instances as before. Rows
-from the index carry the start of their version as `lastModified`.
+the history index, without opening time-travel instances, when
+`historySetup` is enabled with the same `timeBasis` as the request (a
+request without `timeBasis` takes the index's), every grouped, totalled,
+compared and filtered field is tracked, and the point in time lies inside
+the covered period (after an update). Otherwise they use time-travel
+instances as before. Rows from the index carry the start of their version
+as `lastModified`.
+
+**Merged changes stay exact.** A version made of merged changes (an agent
+run, `coalesceSeconds`) remembers where the merge began (`runFrom`). For a
+point in time inside such a run the index does not hold the state, so the
+few documents whose run spans the point are replayed for it, in the
+materialization workers, exactly like the index is built; all other
+documents come from the index. The answer therefore equals the
+time-travel instance, with or without merging (tested at points inside
+runs). In the 50,000-deal benchmark with agent runs, see
+[Sizes and speed](#sizes-and-speed).
+
+**`roundTo`.** `asOf` and `compareAt` take `roundTo: "minute" | "hour" |
+"day"` and round the points in time down (UTC). Relative points ("7 days
+ago") then repeat exactly, so a request that falls back to a time-travel
+instance reuses it instead of opening a new one per millisecond.
 
 ### SQL and JavaScript paths
 
@@ -307,6 +325,22 @@ up to date before each query as always):
 
 For comparison: one time-travel instance (open + `aggregate()`) takes 1.6 to
 9.8 s per point in time, a weekly series over a year therefore minutes.
+
+**With agent runs** (`BENCH_AGENT_RUNS=1`: 30 % of the stage steps are
+agent runs of two tool calls 3–8 s apart, 43,167 runs, 297,144 entries):
+
+| | `coalesceAgentRuns: false` | `coalesceAgentRuns: true` |
+|---|---|---|
+| Versions | 279,545 | 236,378 |
+| Build | 16.6 s | 20.6 s |
+| `aggregate({ asOf })`, 12 points spread over the year | 18 ms | 20 ms (no document replayed) |
+| `aggregate({ asOf })`, 12 points inside agent runs | 18 ms | 130 ms (26 documents replayed, 0.05 %)¹ |
+| `compareAt`, 6 pairs, stage + amount | 318 ms | 377 ms |
+| `compareAt` ending inside an agent run | | 277 ms |
+
+¹ The benchmark's generator (the prototype's) starts many deals at the same
+millisecond, so several runs overlap at one point in time; with real data
+a point inside a run usually replays one document.
 
 How the SQL paths stay fast:
 

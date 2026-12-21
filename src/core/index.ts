@@ -753,6 +753,7 @@ export {
   type MindooQueryResult,
   type TimeBasis,
   type MindooTimePoint,
+  type TimeRounding,
   type MindooCompareAtRequest,
   type MindooCompareAtChange,
   type MindooCompareAtResult,
