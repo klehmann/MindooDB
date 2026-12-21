@@ -726,6 +726,9 @@ decrypt; none of them is synced or seen by a server:
 | Full-text | tokens of the current text | `fulltextSetup` | [fulltext-search.md](fulltext-search.md) |
 | History | every past value of selected fields with its time span | `historySetup` (opt-in) | [history-index.md](history-index.md) |
 
+In a [draft](drafts.md) the summary keeps rows only for the documents the
+draft changed and reads the others from the live database's summary.
+
 All three follow the database through the changefeed or the store cursor,
 drop a document's rows when it is purged or its key is revoked, and live in
 the device's encrypted cache (SQLite tables or encrypted records). The

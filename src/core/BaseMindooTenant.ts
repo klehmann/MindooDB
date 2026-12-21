@@ -36,6 +36,14 @@ import { CryptoAdapter } from "./crypto/CryptoAdapter";
 import { authChallengeSigningBytes } from "./crypto/AuthChallenge";
 import { KeyBag, type KeyBagChangeCursor } from "./keys/KeyBag";
 import { BaseMindooDB } from "./BaseMindooDB";
+import { LayeredContentAddressedStore } from "./appendonlystores/LayeredContentAddressedStore";
+import { DraftNotAllowedError, TouchedDocSet, scanAllMetadata, type DraftDatabaseContext } from "./drafts/DraftDatabaseContext";
+import type { CreateStoreResult } from "./appendonlystores/types";
+import type { MindooDraft, MindooDraftInfo } from "./types";
+import { TenantDraft, type DraftTenantHost } from "./drafts/TenantDraft";
+import { DraftSummaryStore } from "./drafts/DraftSummaryStore";
+import { getDocStateTable } from "./cache/DocStateTable";
+import { generateObjectId } from "./utils/idGeneration";
 import { BaseMindooTenantDirectory } from "./BaseMindooTenantDirectory";
 import { extractRevokedKeyPairs, extractWipeRequestedSigningKeys } from "./accesscontrol/grantKeys";
 import { PaperRescueManager } from "./recovery/PaperRescueDevice";
@@ -2349,13 +2357,24 @@ export class BaseMindooTenant implements MindooTenant {
     if (ephemeral && (normalizedTimeTravelDate != null || validDbId === DIRECTORY_DB_ID)) {
       throw new Error("ephemeral opens are not available for time travel or the directory");
     }
+    const draftId = effectiveOptions.draftId;
+    if (draftId !== undefined) {
+      if (ephemeral || normalizedTimeTravelDate != null) {
+        throw new Error("A draft opens the live state of a database, not an ephemeral or time-travel one");
+      }
+      if (validDbId === DIRECTORY_DB_ID || validDbId === USER_DIRECTORY_DB_ID || effectiveOptions.adminOnlyDb) {
+        throw new DraftNotAllowedError(`Opening the database "${validDbId}"`);
+      }
+    }
     // An ephemeral instance never shares the live one: it has its own
     // (in-memory) stores and is closed on its own (closeDB with ephemeral).
-    const databaseCacheKey = ephemeral
-      ? BaseMindooTenant.ephemeralCacheKey(validDbId)
-      : normalizedTimeTravelDate == null
-        ? validDbId
-        : BaseMindooTenant.timeTravelCacheKey(validDbId, normalizedTimeTravelDate, timeBasis);
+    const databaseCacheKey = draftId !== undefined
+      ? BaseMindooTenant.draftCacheKey(validDbId, draftId)
+      : ephemeral
+        ? BaseMindooTenant.ephemeralCacheKey(validDbId)
+        : normalizedTimeTravelDate == null
+          ? validDbId
+          : BaseMindooTenant.timeTravelCacheKey(validDbId, normalizedTimeTravelDate, timeBasis);
 
     await this.assertCurrentUserCanOpenDB(validDbId);
 
@@ -2425,6 +2444,7 @@ export class BaseMindooTenant implements MindooTenant {
     // Extract store options and DB-specific options
     const {
       adminOnlyDb,
+      draftId,
       timeTravelDate: _timeTravelDate,
       timeBasis: _timeBasis,
       persistTimeTravelCache,
@@ -2441,12 +2461,15 @@ export class BaseMindooTenant implements MindooTenant {
     const liveDbForSnapshot = normalizedTimeTravelDate == null || storeOptions.ephemeral === true
       ? null
       : this.databaseCache.get(validDbId);
-    const { docStore, attachmentStore } = liveDbForSnapshot
-      ? {
-          docStore: liveDbForSnapshot.getStore(),
-          attachmentStore: liveDbForSnapshot.getAttachmentStore(),
-        }
-      : this.storeFactory.createStore(validDbId, storeOptions);
+    const draft = draftId !== undefined ? await this.prepareDraftStores(draftId, validDbId) : null;
+    const { docStore, attachmentStore } = draft
+      ? { docStore: draft.docStore, attachmentStore: draft.attachmentStore }
+      : liveDbForSnapshot
+        ? {
+            docStore: liveDbForSnapshot.getStore(),
+            attachmentStore: liveDbForSnapshot.getAttachmentStore(),
+          }
+        : this.storeFactory.createStore(validDbId, storeOptions);
     
     const dbLogger = this.logger.createChild("BaseMindooDB");
     const db = new BaseMindooDB(
@@ -2462,6 +2485,9 @@ export class BaseMindooTenant implements MindooTenant {
       normalizedTimeTravelDate,
       normalizedTimeTravelDate == null ? "author" : timeBasis,
     );
+    if (draft) {
+      db.setDraftContext(draft.context);
+    }
     // Live databases always persist through the tenant CacheManager. A
     // time-travel snapshot only does so when the caller opted in via
     // `persistTimeTravelCache` — the snapshot then writes under a
@@ -2500,6 +2526,180 @@ export class BaseMindooTenant implements MindooTenant {
     return `${dbId}::ephemeral`;
   }
 
+  private static draftCacheKey(dbId: string, draftId: string): string {
+    return `${dbId}::draft:${draftId}`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Drafts (docs/drafts.md)
+  // ---------------------------------------------------------------------------
+
+  /** Overlay stores of drafts, by `<draftId>/<dbId>` (one instance each, also for in-memory factories). */
+  private readonly draftOverlayStores = new Map<string, CreateStoreResult>();
+  private activeDraft: TenantDraft | null = null;
+  private activeDraftLoaded = false;
+  private draftInfoInMemory: MindooDraftInfo | null = null;
+
+  /**
+   * Store id of a draft's overlay of a database: a valid database id of
+   * its own, so every store factory keeps it apart from the live stores.
+   */
+  static draftOverlayStoreId(draftId: string, dbId: string): string {
+    const plain = `draft.${draftId}.${dbId}`;
+    if (plain.length <= 64 && /^[a-z0-9][a-z0-9._-]*$/.test(plain)) return plain;
+    // FNV-1a over the database id: long or mixed-case ids.
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < dbId.length; i++) {
+      const c = dbId.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ c, 0x5bd1e995) >>> 0;
+    }
+    return `draft.${draftId}.h${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+  }
+
+  private draftOverlay(draftId: string, dbId: string): CreateStoreResult {
+    const key = `${draftId}/${dbId}`;
+    let stores = this.draftOverlayStores.get(key);
+    if (!stores) {
+      stores = this.storeFactory.createStore(BaseMindooTenant.draftOverlayStoreId(draftId, dbId));
+      this.draftOverlayStores.set(key, stores);
+    }
+    return stores;
+  }
+
+  /** The layered stores and context of a database opened in a draft. */
+  private async prepareDraftStores(draftId: string, dbId: string): Promise<{
+    docStore: ContentAddressedStore;
+    attachmentStore: ContentAddressedStore;
+    context: DraftDatabaseContext;
+  }> {
+    const live = (await this.openDB(dbId)) as BaseMindooDB;
+    const overlay = this.draftOverlay(draftId, dbId);
+    const touched = new TouchedDocSet();
+    touched.add((await scanAllMetadata(overlay.docStore)).map((entry) => entry.docId));
+    const suffix = `draft/${draftId}`;
+    const docStore = new LayeredContentAddressedStore(live.getStore(), overlay.docStore, suffix, (entries) =>
+      touched.add(entries.map((entry) => entry.docId)),
+    );
+    const attachmentStore = new LayeredContentAddressedStore(live.getAttachmentStore(), overlay.attachmentStore, suffix);
+    return {
+      docStore,
+      attachmentStore,
+      context: {
+        draftId,
+        liveDb: live,
+        overlayDocStore: overlay.docStore,
+        overlayAttachmentStore: overlay.attachmentStore,
+        touched,
+      },
+    };
+  }
+
+  private draftInfoCacheId(): string {
+    return `${this.tenantId}/active`;
+  }
+
+  private async loadDraftInfo(): Promise<MindooDraftInfo | null> {
+    const store = this.cacheManager?.getStore();
+    if (!store) return this.draftInfoInMemory;
+    const bytes = await store.get("draft", this.draftInfoCacheId());
+    if (!bytes) return null;
+    try {
+      const info = JSON.parse(new TextDecoder().decode(bytes)) as MindooDraftInfo;
+      return typeof info?.id === "string" ? info : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async saveDraftInfo(info: MindooDraftInfo | null): Promise<void> {
+    this.draftInfoInMemory = info;
+    const store = this.cacheManager?.getStore();
+    if (info === null) {
+      this.activeDraft = null;
+      if (store) await store.delete("draft", this.draftInfoCacheId());
+      return;
+    }
+    if (store) await store.put("draft", this.draftInfoCacheId(), new TextEncoder().encode(JSON.stringify(info)));
+  }
+
+  private draftHost(): DraftTenantHost {
+    return {
+      openLiveDB: (dbId) => this.openDB(dbId),
+      openDraftDB: (draftId, dbId) => this.openDB(dbId, { draftId }),
+      overlayStores: (draftId, dbId) => this.draftOverlay(draftId, dbId),
+      dropDraftDB: (draftId, dbId) => this.dropDraftDB(draftId, dbId),
+      saveDraftInfo: (info) => this.saveDraftInfo(info),
+    };
+  }
+
+  async getActiveDraft(): Promise<MindooDraft | null> {
+    if (!this.activeDraftLoaded) {
+      this.activeDraftLoaded = true;
+      const info = await this.loadDraftInfo();
+      if (info) this.activeDraft = new TenantDraft(this.draftHost(), info);
+    }
+    if (this.activeDraft?.isFinished()) this.activeDraft = null;
+    return this.activeDraft;
+  }
+
+  async startDraft(options?: { label?: string }): Promise<MindooDraft> {
+    const existing = await this.getActiveDraft();
+    if (existing) return existing;
+    const info: MindooDraftInfo = {
+      id: generateObjectId(),
+      createdAt: Date.now(),
+      ...(options?.label ? { label: options.label } : {}),
+      databases: [],
+    };
+    await this.saveDraftInfo(info);
+    this.activeDraft = new TenantDraft(this.draftHost(), info);
+    return this.activeDraft;
+  }
+
+  /**
+   * Close a database's draft instance without flushing it and delete what
+   * it persisted (metadata, documents, summary rows and mask).
+   */
+  private async dropDraftDB(draftId: string, dbId: string): Promise<void> {
+    const key = BaseMindooTenant.draftCacheKey(dbId, draftId);
+    const inFlight = this.databaseOpenInFlight.get(key);
+    if (inFlight) await inFlight.catch(() => undefined);
+    const open = this.databaseCache.get(key) as BaseMindooDB | undefined;
+    let prefix: string;
+    if (open) {
+      prefix = open.getCachePrefix();
+      await open.whenBackgroundIdle?.();
+      open.detachCacheManagerForPurge();
+      this.databaseCache.delete(key);
+    } else {
+      prefix = `${this.resolveDbCachePrefixBase(dbId)}/draft/${draftId}`;
+    }
+    const cacheStore = this.cacheManager?.getStore();
+    if (!cacheStore) return;
+    for (const type of BaseMindooTenant.DB_CACHE_RECORD_TYPES) {
+      let ids: string[];
+      try {
+        ids = await cacheStore.list(type);
+      } catch {
+        continue;
+      }
+      for (const id of ids) {
+        if (id === prefix || id.startsWith(`${prefix}/`)) {
+          await cacheStore.delete(type, id).catch(() => undefined);
+        }
+      }
+    }
+    await getDocStateTable(cacheStore)?.clear(prefix).catch(() => undefined);
+    const summaryTable = getSummaryTable(cacheStore);
+    for (const summaryKey of (await summaryTable?.listKeys?.(`${prefix}/`).catch(() => [])) ?? []) {
+      await summaryTable!.clear(summaryKey).catch(() => undefined);
+    }
+    // A mask without rows has no meta record: clear the summary key itself too.
+    await summaryTable?.clear(`${prefix}/summary`).catch(() => undefined);
+  }
+
   /**
    * Database-cache key of a time-travel instance. The author clock keeps the
    * historical `<db>::tt:<ms>` form; other clocks append their name, so every
@@ -2522,11 +2722,13 @@ export class BaseMindooTenant implements MindooTenant {
     if (!ephemeral && timeTravelDate == null && validDbId === DIRECTORY_DB_ID) {
       throw new Error("The directory database cannot be closed");
     }
-    const key = ephemeral
-      ? BaseMindooTenant.ephemeralCacheKey(validDbId)
-      : timeTravelDate != null
-        ? BaseMindooTenant.timeTravelCacheKey(validDbId, timeTravelDate, BaseMindooTenant.normalizeTimeBasis(options?.timeBasis))
-        : validDbId;
+    const key = options?.draftId !== undefined
+      ? BaseMindooTenant.draftCacheKey(validDbId, options.draftId)
+      : ephemeral
+        ? BaseMindooTenant.ephemeralCacheKey(validDbId)
+        : timeTravelDate != null
+          ? BaseMindooTenant.timeTravelCacheKey(validDbId, timeTravelDate, BaseMindooTenant.normalizeTimeBasis(options?.timeBasis))
+          : validDbId;
     const inFlight = this.databaseOpenInFlight.get(key);
     if (inFlight) {
       await inFlight.catch(() => undefined);
@@ -2672,6 +2874,21 @@ export class BaseMindooTenant implements MindooTenant {
     for (const [key, db] of this.databaseCache) {
       if (key.startsWith(snapshotKeyPrefix)) {
         await (db as BaseMindooDB).forgetPurgedDocument(docId);
+      }
+    }
+    // A purge also removes the document's draft entries (docs/drafts.md).
+    const draft = await this.loadDraftInfo();
+    if (draft && draft.databases.includes(dbId)) {
+      const overlay = this.draftOverlay(draft.id, dbId);
+      await overlay.docStore.purgeDocHistory(docId);
+      await overlay.attachmentStore.purgeDocHistory(docId);
+      const open = this.databaseCache.get(BaseMindooTenant.draftCacheKey(dbId, draft.id)) as BaseMindooDB | undefined;
+      const context = open?.getDraftContext();
+      if (open && context) {
+        context.touched.remove([docId]);
+        const summary = open.summaryStoreIfOpen() as unknown;
+        if (summary instanceof DraftSummaryStore) await summary.forget([docId]);
+        await open.forgetPurgedDocument(docId);
       }
     }
     for (const cutoff of await this.listTimeTravelCacheDates(dbId)) {

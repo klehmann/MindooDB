@@ -557,6 +557,12 @@ export {
   InMemoryContentAddressedStore,
   InMemoryContentAddressedStoreFactory,
 } from "./appendonlystores/InMemoryContentAddressedStore";
+// Drafts (docs/drafts.md)
+export {
+  LayeredContentAddressedStore,
+  type LayeredScanCursor,
+} from "./appendonlystores/LayeredContentAddressedStore";
+export { DraftNotAllowedError } from "./drafts/DraftDatabaseContext";
 export {
   RpcContentAddressedStore,
   RpcContentAddressedStoreFactory,

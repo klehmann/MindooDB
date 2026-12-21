@@ -83,6 +83,13 @@ for await (const entry of db.iterateDocumentHistory(docId)) {
 
 Entries written before attribution existed, ordinary user changes and snapshot entries have no `attribution`.
 
+## In a draft
+
+Agent changes can be collected in a [draft](drafts.md) first: they stay on
+the device until a person commits or discards them. The attribution is part
+of each entry and survives the commit unchanged, so the history index shows
+the agent runs once they are committed.
+
 ## In the history index
 
 The [history index](history-index.md) can merge the changes of one agent run

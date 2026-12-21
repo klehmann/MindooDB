@@ -287,6 +287,8 @@ import { listCacheIds, type LocalCacheStore } from "./cache/LocalCacheStore";
 import type { ICacheable } from "./cache/CacheManager";
 import type { CacheManager } from "./cache/CacheManager";
 import { DocumentSummaryStore } from "./indexing/summary/DocumentSummaryStore";
+import { DraftSummaryStore } from "./drafts/DraftSummaryStore";
+import { DraftNotAllowedError, type DraftDatabaseContext } from "./drafts/DraftDatabaseContext";
 import type { SummaryConfig } from "./indexing/summary/types";
 import {
   sanitizeSummaryConfig,
@@ -1938,6 +1940,50 @@ export class BaseMindooDB implements MindooDB {
     return this.timeTravelDate !== null;
   }
 
+  /** The draft this instance belongs to (docs/drafts.md), or `null`. */
+  private draft: DraftDatabaseContext | null = null;
+
+  /**
+   * Make this instance a draft's (before initialize). Its store is a
+   * LayeredContentAddressedStore over the live database's.
+   * @internal Used by MindooTenant.startDraft / MindooDraft.openDB.
+   */
+  setDraftContext(context: DraftDatabaseContext): void {
+    this.draft = context;
+    // Full-text search over a draft comes with the overlay index (docs/drafts.md).
+    this.fulltextAutoUpdateEnabled = false;
+  }
+
+  /** @internal */
+  getDraftContext(): DraftDatabaseContext | null {
+    return this.draft;
+  }
+
+  getDraftId(): string | null {
+    return this.draft?.draftId ?? null;
+  }
+
+  /** Throws when this instance belongs to a draft: `operation` would reach beyond it. */
+  private assertNotDraft(operation: string): void {
+    if (this.draft) {
+      throw new DraftNotAllowedError(operation);
+    }
+  }
+
+  /** A draft copies only into databases of the same draft (else its documents would leave it). */
+  private assertDraftCopyTarget(target: MindooDB, operation: string): void {
+    if (this.draft && target.getDraftId?.() !== this.draft.draftId) {
+      throw new DraftNotAllowedError(`${operation} into a database outside the draft`);
+    }
+  }
+
+  /** The setup document configures indexes on every replica: drafts do not change it. */
+  private assertDraftMayWrite(docId: string | undefined): void {
+    if (this.draft && docId === DB_SETUP_DOC_ID) {
+      throw new DraftNotAllowedError("Changing the setup document (dbsetup)");
+    }
+  }
+
   isReadOnly(): boolean {
     return this.isTimeTravelMode();
   }
@@ -2104,9 +2150,10 @@ export class BaseMindooDB implements MindooDB {
     if (!cacheManager) {
       return;
     }
+    const summaryCacheable = this.summaryCacheable();
     const cacheables: ICacheable[] = [
       this as unknown as ICacheable,
-      ...(this.summaryStore ? [this.summaryStore] : []),
+      ...(summaryCacheable ? [summaryCacheable] : []),
       ...(this.fulltextIndex ? [this.fulltextIndex] : []),
       ...this.filingIndexes,
     ];
@@ -2138,8 +2185,9 @@ export class BaseMindooDB implements MindooDB {
       void cacheManager.deregister(index);
     }
     void cacheManager.deregister(this as unknown as ICacheable);
-    if (this.summaryStore) {
-      void cacheManager.deregister(this.summaryStore);
+    const summaryCacheable = this.summaryCacheable();
+    if (summaryCacheable) {
+      void cacheManager.deregister(summaryCacheable);
     }
     if (this.fulltextIndex) {
       void cacheManager.deregister(this.fulltextIndex);
@@ -2177,10 +2225,9 @@ export class BaseMindooDB implements MindooDB {
    */
   getSummaryStore(config?: SummaryConfig): DocumentSummaryStore {
     if (!this.summaryStore) {
-      this.summaryStore = new DocumentSummaryStore(
-        this as unknown as MindooDB,
-        config,
-      );
+      this.summaryStore = this.draft
+        ? (this.createDraftSummaryStore(config) as unknown as DocumentSummaryStore)
+        : new DocumentSummaryStore(this as unknown as MindooDB, config);
       if (this.cacheManager) {
         this.summaryStore.attachCache(
           this.cacheManager,
@@ -2192,6 +2239,37 @@ export class BaseMindooDB implements MindooDB {
       this.summaryStore.setConfig(config);
     }
     return this.summaryStore;
+  }
+
+  /**
+   * A draft's summary: the live database's for the documents the draft did
+   * not change, its own (persisted under this instance's cache prefix) for
+   * those it changed (see DraftSummaryStore).
+   */
+  private createDraftSummaryStore(config?: SummaryConfig): DraftSummaryStore {
+    const draft = this.draft!;
+    const live = draft.liveDb as BaseMindooDB;
+    const base = live.getSummaryStore(config);
+    const inner = new DocumentSummaryStore(
+      this as unknown as MindooDB,
+      // The same configuration as the live summary: a code-provided one is
+      // taken over, a setup-document one is read from the same document.
+      config ?? (base.isConfigExplicit() ? { ...base.getConfig(), idPrefixes: base.getConfig().idPrefixes ?? undefined } : undefined),
+      { docFilter: (docId) => draft.touched.has(docId) },
+    );
+    return new DraftSummaryStore(base, inner, draft.touched);
+  }
+
+  /** The summary store if one was created (without creating one). @internal */
+  summaryStoreIfOpen(): DocumentSummaryStore | null {
+    return this.summaryStore;
+  }
+
+  /** The cacheable of the summary (a draft's own summary, see DraftSummaryStore). */
+  private summaryCacheable(): ICacheable | null {
+    const store = this.summaryStore as unknown;
+    if (!store) return null;
+    return store instanceof DraftSummaryStore ? store.getInnerStore() : (store as ICacheable);
   }
 
   /**
@@ -2228,6 +2306,7 @@ export class BaseMindooDB implements MindooDB {
    * backfill — locally and, after sync, on every other replica.
    */
   async setSummarySetup(config: SummaryConfig | null): Promise<void> {
+    this.assertNotDraft("setSummarySetup");
     const doc = await this.createDocument({ id: DB_SETUP_DOC_ID });
     await this.changeDoc(doc, (d) => {
       const data = d.getData();
@@ -2348,6 +2427,8 @@ export class BaseMindooDB implements MindooDB {
   private historyIndexAllowed(): boolean {
     return (
       this.timeTravelDate === null &&
+      // A draft's history is the live database's (drafts never enter the index).
+      this.draft === null &&
       !this._isAdminOnlyDb &&
       this.bulkMaterializationAllowed()
     );
@@ -2426,6 +2507,7 @@ export class BaseMindooDB implements MindooDB {
    * Idempotent: an unchanged configuration writes nothing.
    */
   async setHistorySetup(config: HistoryConfig | null): Promise<void> {
+    this.assertNotDraft("setHistorySetup");
     const sanitized = config === null ? null : (sanitizeHistoryConfig(config) ?? {});
     const current = await this.getHistorySetup();
     if (JSON.stringify(current) === JSON.stringify(sanitized)) {
@@ -2468,6 +2550,7 @@ export class BaseMindooDB implements MindooDB {
    * current batch and continues with the next update.
    */
   async updateHistoryIndex(options?: HistoryIndexUpdateOptions): Promise<HistoryIndexStatus> {
+    this.assertNotDraft("updateHistoryIndex");
     if (await this.isAclEnforced()) {
       throw new Error("The history index is not available for databases with access control lists yet.");
     }
@@ -2539,6 +2622,7 @@ export class BaseMindooDB implements MindooDB {
    * {@link searchText} throws.
    */
   getFullTextIndex(config?: FulltextConfig): DocumentFullTextIndex {
+    this.assertNotDraft("getFullTextIndex");
     if (!this.fulltextIndex) {
       this.fulltextIndex = new DocumentFullTextIndex(
         this as unknown as MindooDB,
@@ -2596,6 +2680,7 @@ export class BaseMindooDB implements MindooDB {
    * resumable backfill — locally and, after sync, on every other replica.
    */
   async setFulltextSetup(config: FulltextConfig | null): Promise<void> {
+    this.assertNotDraft("setFulltextSetup");
     const sanitized =
       config === null ? null : (sanitizeFulltextConfig(config) ?? {});
     const current = await this.getFulltextSetup();
@@ -2648,6 +2733,7 @@ export class BaseMindooDB implements MindooDB {
    * without producing changefeed/sync churn.
    */
   async setExtractionSetup(config: ExtractionConfig | null): Promise<void> {
+    this.assertNotDraft("setExtractionSetup");
     const sanitized =
       config === null ? null : (sanitizeExtractionConfig(config) ?? {});
     const current = await this.getExtractionSetup();
@@ -2700,6 +2786,7 @@ export class BaseMindooDB implements MindooDB {
     query: string,
     options?: FulltextSearchOptions,
   ): Promise<FulltextSearchResult> {
+    this.assertNotDraft("searchText");
     return this.getFullTextIndex().search(query, options);
   }
 
@@ -3177,6 +3264,10 @@ export class BaseMindooDB implements MindooDB {
 
   /** The history index brought up to date, as a query source; throws when it is not enabled. */
   private async historyQuerySource(): Promise<HistoryQuerySource> {
+    if (this.draft) {
+      // History shows what reached the live database (docs/drafts.md).
+      return (this.draft.liveDb as BaseMindooDB).historyQuerySource();
+    }
     await this.updateHistoryIndex();
     const source = this.getHistoryIndex().querySource();
     if (!source) {
@@ -5691,6 +5782,7 @@ export class BaseMindooDB implements MindooDB {
    * {@link MindooDB.purgeDocumentHistory}).
    */
   public async purgeDocumentHistory(docId: string): Promise<DocumentHistoryPurgeOutcome> {
+    this.assertNotDraft("purgeDocumentHistory");
     this.assertWritable("purgeDocumentHistory");
     const outcome = await purgeDocumentHistoryFromStores(
       { docsStore: this.store, attachmentStore: this.attachmentStore },
@@ -5750,6 +5842,7 @@ export class BaseMindooDB implements MindooDB {
    * @returns The id of the purge request document.
    */
   public async requestPurgeOfDeletedDocuments(docIds: string[]): Promise<string> {
+    this.assertNotDraft("requestPurgeOfDeletedDocuments");
     this.assertWritable("requestPurgeOfDeletedDocuments");
     const dbId = this.store.getId();
     if (!(await this.personalDatabaseOwnerWithPolicy())) {
@@ -5808,6 +5901,7 @@ export class BaseMindooDB implements MindooDB {
    * @returns How many documents were removed in this run.
    */
   public async applyPurgeRequests(): Promise<number> {
+    this.assertNotDraft("applyPurgeRequests");
     this.assertWritable("applyPurgeRequests");
     let removed = 0;
     for (const docId of await this.getPurgeRequestedDocIds({ onlyAccepted: true })) {
@@ -5827,6 +5921,34 @@ export class BaseMindooDB implements MindooDB {
    *
    * @internal Called by {@link purgeDocumentHistory} and the tenant.
    */
+  /**
+   * Drop what this instance holds of a document and read it again from the
+   * store (a draft after some of its documents were discarded: the store no
+   * longer has their draft entries). A document the store does not have
+   * anymore becomes a tombstone, like after a purge.
+   * @internal Used by MindooDraft.discard.
+   */
+  async refreshDocumentFromStore(docId: string): Promise<void> {
+    await this.purgeMaterializedDocument(docId);
+    const doc = await this.loadDocumentInternal(docId);
+    if (doc) {
+      this.updateIndex(
+        docId,
+        doc.lastModified,
+        doc.isDeleted,
+        doc.decryptionKeyId,
+        "visible",
+        doc.awaitingWitness ?? false,
+        doc.witnessed ?? false,
+        true,
+      );
+      this.cacheMetaDirty = true;
+      this.cacheManager?.markDirty();
+      return;
+    }
+    await this.forgetPurgedDocument(docId);
+  }
+
   async forgetPurgedDocument(docId: string): Promise<void> {
     await this.purgeMaterializedDocument(docId);
     const existing = this.index.get(docId);
@@ -7588,6 +7710,7 @@ export class BaseMindooDB implements MindooDB {
    */
   async createDocuments(inputs: CreateOptions[]): Promise<MindooDoc[]> {
     this.assertWritable("createDocuments");
+    for (const input of inputs) this.assertDraftMayWrite(input.id);
     if (inputs.length === 0) {
       return [];
     }
@@ -7801,6 +7924,7 @@ export class BaseMindooDB implements MindooDB {
   private async createDocumentInternal(
     options: CreateOptions,
   ): Promise<MindooDoc> {
+    this.assertDraftMayWrite(options.id);
     this.assertWritable("createDocument");
     const { signingKeyPair, signingKeyPassword } = options;
     if ((signingKeyPair !== undefined) !== (signingKeyPassword !== undefined)) {
@@ -13840,6 +13964,7 @@ export class BaseMindooDB implements MindooDB {
     internalMutation?: (automergeDoc: MindooDocPayload) => void,
     attribution?: ChangeAttributionInput,
   ): Promise<void> {
+    this.assertDraftMayWrite(doc.getId());
     this.assertWritable("changeDoc");
     const changeMessage = encodeChangeAttribution(attribution);
     const docId = doc.getId();
@@ -16378,6 +16503,7 @@ export class BaseMindooDB implements MindooDB {
     persist: boolean = true,
     preparedDocument?: (docId: string, changeSeq: number) => unknown,
     bulk?: BulkExtraction,
+    docFilter?: (docId: string) => boolean,
   ): Promise<number> {
     const windowSize =
       bulk && this.iteratePrefetchWindowDocs > 0
@@ -16415,6 +16541,9 @@ export class BaseMindooDB implements MindooDB {
       }
       // Don't prefetch bodies the prefix-filtered iteration will never yield.
       if (idPrefix && !matchesAnyDocIdPrefix(entry.docId, idPrefix)) {
+        continue;
+      }
+      if (docFilter && !docFilter(entry.docId)) {
         continue;
       }
       const docId = entry.docId;
@@ -16990,7 +17119,8 @@ export class BaseMindooDB implements MindooDB {
     };
     const startPosition = this.changefeedPositionForCursor(actualCursor);
     const idPrefix = this.normalizeIdPrefixFilter(options?.idPrefix);
-    if (!idPrefix) {
+    const docFilter = options?.docFilter;
+    if (!idPrefix && !docFilter) {
       return this.index.countAfter(startPosition);
     }
     // Prefix-filtered count must walk the tail: the index is ordered by
@@ -16998,7 +17128,7 @@ export class BaseMindooDB implements MindooDB {
     let count = 0;
     const reader = this.index.reader(startPosition);
     for (let entry = reader.next(); entry; entry = reader.next()) {
-      if (matchesAnyDocIdPrefix(entry.docId, idPrefix)) count++;
+      if ((!idPrefix || matchesAnyDocIdPrefix(entry.docId, idPrefix)) && (!docFilter || docFilter(entry.docId))) count++;
     }
     return count;
   }
@@ -17016,6 +17146,7 @@ export class BaseMindooDB implements MindooDB {
       docId: "",
     };
     const idPrefix = this.normalizeIdPrefixFilter(options?.idPrefix);
+    const docFilter = options?.docFilter;
     const persistLoaded = options?.persistLoadedDocuments !== false;
     const preparedDocument = options?.preparedDocument;
     const pool = this.tenant.getMaterializationPool();
@@ -17060,6 +17191,7 @@ export class BaseMindooDB implements MindooDB {
         persistLoaded,
         preparedDocument,
         bulk,
+        docFilter,
       );
     };
     await prefetchAhead();
@@ -17072,6 +17204,7 @@ export class BaseMindooDB implements MindooDB {
         // Skip entries outside the requested id prefix before any body load,
         // so prefix-filtered iteration never decrypts/materializes unrelated docs.
         if (idPrefix && !matchesAnyDocIdPrefix(entry.docId, idPrefix)) continue;
+        if (docFilter && !docFilter(entry.docId)) continue;
         if (entry.accessState !== "visible") {
           // The document was readable before but the current KeyBag can no
           // longer decrypt it (e.g. a revoked key, §13). Emit a tombstone so
@@ -18364,6 +18497,7 @@ export class BaseMindooDB implements MindooDB {
     recipients: RecipientSpec[],
     options?: RecipientChangeOptions,
   ): Promise<RecipientChangeResult> {
+    this.assertNotDraft("addRecipients");
     return this.mutateRecipients(doc, "add", recipients, options);
   }
 
@@ -18372,6 +18506,7 @@ export class BaseMindooDB implements MindooDB {
     recipients: RecipientSpec[],
     options?: RecipientChangeOptions,
   ): Promise<RecipientChangeResult> {
+    this.assertNotDraft("removeRecipients");
     return this.mutateRecipients(doc, "remove", recipients, options);
   }
 
@@ -18380,10 +18515,12 @@ export class BaseMindooDB implements MindooDB {
     recipients: RecipientSpec[],
     options?: RecipientChangeOptions,
   ): Promise<RecipientChangeResult> {
+    this.assertNotDraft("setRecipients");
     return this.mutateRecipients(doc, "set", recipients, options);
   }
 
   async createDepositKey(groupDocId: string): Promise<DepositKeyInfo> {
+    this.assertNotDraft("createDepositKey");
     const { info, fields } = await generateDepositKey(this.tenant.getCryptoAdapter(), groupDocId, Date.now());
     await this.createDocument({
       id: info.docId,
@@ -18424,6 +18561,7 @@ export class BaseMindooDB implements MindooDB {
     recipients: RecipientSpec[],
     options?: RecipientChangeOptions,
   ): Promise<RecipientChangeResult> {
+    this.assertNotDraft("revealHistory");
     return this.mutateRecipients(doc, "reveal", recipients, options);
   }
 
@@ -18488,6 +18626,7 @@ export class BaseMindooDB implements MindooDB {
   }
 
   async repairRecipients(doc: MindooDoc, options?: RecipientChangeOptions): Promise<RecipientChangeResult> {
+    this.assertNotDraft("repairRecipients");
     return this.mutateRecipients(doc, "repair", [], options);
   }
 
@@ -21544,6 +21683,7 @@ export class BaseMindooDB implements MindooDB {
   ): Promise<CopyDocumentResult> {
     const targetHost = this.resolveCopyHost(target, "target");
     this.assertWritable("copyDocumentTo");
+    this.assertDraftCopyTarget(target, "copyDocumentTo");
     return copyDocument(this.getCopyEngineHost(), targetHost, docId, options);
   }
 
@@ -21570,6 +21710,7 @@ export class BaseMindooDB implements MindooDB {
   ): Promise<CopyDocumentsResult> {
     const targetHost = this.resolveCopyHost(target, "target");
     this.assertWritable("copyDocumentsTo");
+    this.assertDraftCopyTarget(target, "copyDocumentsTo");
     return copyDocuments(
       this.getCopyEngineHost(),
       targetHost,
@@ -21627,6 +21768,7 @@ export class BaseMindooDB implements MindooDB {
     remote: ContentAddressedStore | MindooDB,
     options?: SyncOptions,
   ): Promise<SyncResult> {
+    this.assertNotDraft("pullChangesFrom");
     this.assertWritable("pullChangesFrom");
     const storeKind = options?.storeKind ?? StoreKind.docs;
     const remoteStore = this.resolveStore(remote, storeKind);
@@ -21861,6 +22003,7 @@ export class BaseMindooDB implements MindooDB {
     remote: ContentAddressedStore | MindooDB,
     options?: SyncOptions,
   ): Promise<SyncResult> {
+    this.assertNotDraft("pushChangesTo");
     this.assertWritable("pushChangesTo");
     const storeKind = options?.storeKind ?? StoreKind.docs;
     const localStore = this.getStoreForKind(storeKind);
