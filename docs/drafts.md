@@ -149,14 +149,41 @@ summary with an own summary of the touched documents:
   the combined changes: entries of either summary, removals, and documents
   that entered or left the draft.
 
+### Full-text search
+
+The draft's full-text index (`DraftFullTextIndex`) works like its summary:
+the live index for untouched documents, an own index of the touched ones.
+
+- **FTS5**: the live index's matches without the documents in the table
+  `fts_mask` (the touched set), plus the draft index's matches. Both arms
+  are one SQL source, so `query({ text })` joins it with the summary rows as
+  usual.
+- **In memory (MiniSearch)**: both engines are searched, hits of touched
+  documents come from the draft's engine only.
+- Scores come from the index that found a document (bm25 or MiniSearch over
+  its own documents): the order of a few draft hits among many live ones can
+  differ slightly from one index over everything.
+
+### Activity feed
+
+`createMindooDBActivitySource(db)` on a draft instance reads the draft's own
+entries (the overlay), so an [activity feed](activity-feed.md) over it lists
+what the draft changed, classified with the app's rules against the draft's
+summary. Business events (`when: { from, to }`) compare against the live
+values of a document (`ActivitySource.baselineFields`), so "Agent set *Deal
+Müller* to *won*" shows up as in the live feed.
+
+Use a feed key of its own for the draft (for example
+`<tenantId>/<dbId>/draft/<draftId>`) and clear that feed after a commit or a
+discard (`table.clear(feedKey)`): its events point at entries that are no
+longer in the draft.
+
 ### What is not overlaid yet
 
-- **Full-text search** (`searchText`, `query({ text })`, `getFullTextIndex`)
-  throws `DraftNotAllowedError` in a draft. The overlay for FTS5 and
-  MiniSearch follows.
-- **VirtualViews kept in SQLite** (`SqlViewIndex`) follow as
-  well (rows per document with category deltas); views fed from the
-  summary already work.
+- **VirtualViews kept in SQLite** (`SqlViewIndex`): a view kept in SQLite
+  over a draft instance is built under its own view id from the draft's
+  summary. Views fed from the summary in memory (`queryView`, VirtualViews
+  without `useSqlStorage`) work incrementally.
 - The **history index** shows the live database: drafts never enter it.
   `queryHistory`, `trend` and the other history queries of a draft instance
   answer from the live database; after a commit the entries are indexed
@@ -178,8 +205,7 @@ These operations reach beyond the draft and throw `DraftNotAllowedError`
 - purges: `purgeDocumentHistory`, `requestPurgeOfDeletedDocuments`,
   `applyPurgeRequests`;
 - sync: `pushChangesTo`, `pullChangesFrom`;
-- `copyDocumentTo` / `copyDocumentsTo` into a database outside the draft;
-- full-text search (until its overlay exists, see above).
+- `copyDocumentTo` / `copyDocumentsTo` into a database outside the draft.
 
 Invitations, rights and new databases are tenant and directory actions:
 they are done outside the draft.
@@ -213,6 +239,8 @@ Mac, Node 22, in-memory stores, summary table in SQLite, 4 workers):
 | aggregate (group by stage, sum) | 80 ms | 248 ms | 293 ms |
 | sorted page (filter, 50 rows) | 0.8 ms | 9 ms | 16 ms |
 | count with a filter | 78 ms | 87 ms | 92 ms |
+| full-text search (20 hits) | 2.5 ms | 2.6 ms | 3.0 ms |
+| query with a text clause and a filter | 80 ms | 117 ms | 188 ms |
 | `listChanges()` | – | 3 ms | 1.5 s |
 | `commit()` | – | – | 1.8 s (10,000 entries) |
 

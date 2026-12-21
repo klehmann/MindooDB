@@ -112,12 +112,16 @@ export class DocumentFullTextIndex implements ICacheable {
   // --- single-flight update ---
   private updatePromise: Promise<void> | null = null;
 
+  /** Only these documents are indexed (a draft's own index, see DraftFullTextIndex). */
+  private readonly docFilter: ((docId: string) => boolean) | undefined;
+
   constructor(
     db: MindooDB,
     config?: FulltextConfig,
-    options?: { getAttachmentExtractors?: () => AttachmentTextExtractor[] }
+    options?: { getAttachmentExtractors?: () => AttachmentTextExtractor[]; docFilter?: (docId: string) => boolean }
   ) {
     this.db = db;
+    this.docFilter = options?.docFilter;
     this.hasExplicitConfig = config !== undefined;
     this.config = resolveFulltextConfig(config);
     this.configFingerprint = computeFulltextConfigFingerprint(this.config);
@@ -152,6 +156,16 @@ export class DocumentFullTextIndex implements ICacheable {
 
   getConfigFingerprint(): string {
     return this.configFingerprint;
+  }
+
+  /** Whether the configuration came from code (else from the setup document). */
+  isConfigExplicit(): boolean {
+    return this.hasExplicitConfig;
+  }
+
+  /** The SQLite table the index is kept in, or `null` (in memory). @internal */
+  getTable(): FulltextTable | null {
+    return this.table;
   }
 
   isEnabled(): boolean {
@@ -374,7 +388,7 @@ export class DocumentFullTextIndex implements ICacheable {
     if (!this.restored || this.needsBackfill || !this.config.enabled) {
       return false;
     }
-    const remaining = this.db.countChangesSince?.(this.cursor);
+    const remaining = this.db.countChangesSince?.(this.cursor, this.docFilter ? { docFilter: this.docFilter } : undefined);
     return remaining !== undefined && remaining === 0;
   }
 
@@ -398,7 +412,7 @@ export class DocumentFullTextIndex implements ICacheable {
     const signal = options?.signal;
 
     const countAfter = (cursor: ProcessChangesCursor | null): number =>
-      this.db.countChangesSince?.(cursor) ?? 0;
+      this.db.countChangesSince?.(cursor, this.docFilter ? { docFilter: this.docFilter } : undefined) ?? 0;
 
     const total = onProgress
       ? countAfter(this.cursor) + (this.needsBackfill ? countAfter(this.backfillCursor) : 0)
@@ -488,6 +502,7 @@ export class DocumentFullTextIndex implements ICacheable {
   private scanOptions() {
     return {
       ...SCAN,
+      ...(this.docFilter ? { docFilter: this.docFilter } : {}),
       bulkFulltext: {
         config: this.config,
         extractors: this.config.attachments && this.getAttachmentExtractors().length > 0,

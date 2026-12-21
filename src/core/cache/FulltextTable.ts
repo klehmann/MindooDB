@@ -55,6 +55,16 @@ export interface FulltextTable {
   count(indexKey: string): Promise<number>;
   clear(indexKey: string): Promise<void>;
   clearAll(): Promise<void>;
+  /** Hide these documents of the base index behind the draft index `draftKey` (docs/drafts.md). */
+  addMask?(draftKey: string, docIds: readonly string[]): Promise<void>;
+  /** Show them again (`null`: every document of `draftKey`). */
+  removeMask?(draftKey: string, docIds: readonly string[] | null): Promise<void>;
+  /**
+   * The matches of the base index's source without the documents masked
+   * for `draftKey`, plus the draft index's source: a draft's search in SQL.
+   * Scores come from each index (bm25 over its own documents).
+   */
+  overlaySqlSource?(base: FulltextSqlSource | null, draft: FulltextSqlSource | null, draftKey: string): FulltextSqlSource;
 }
 
 /** A {@link LocalCacheStore} that also offers a {@link FulltextTable}. */
@@ -160,7 +170,7 @@ export class SqliteFulltextTable implements FulltextTable {
             }
           }
           for (const table of tables) {
-            if (own(table.name) && (table.name.endsWith("_doc") || table.name === `${p}fts_meta`)) {
+            if (own(table.name) && (table.name.endsWith("_doc") || table.name === `${p}fts_meta` || table.name === `${p}fts_mask`)) {
               await executor.exec(`DROP TABLE IF EXISTS ${table.name}`);
             }
           }
@@ -177,6 +187,14 @@ CREATE TABLE IF NOT EXISTS ${p}fts_meta (
   fields TEXT NOT NULL
 );
 `),
+          },
+          {
+            version: 2,
+            // Documents a draft changed: their base rows are hidden (overlaySqlSource).
+            run: (executor) =>
+              executor.exec(
+                `CREATE TABLE IF NOT EXISTS ${p}fts_mask (index_key TEXT NOT NULL, doc_id TEXT NOT NULL, PRIMARY KEY (index_key, doc_id)) WITHOUT ROWID`,
+              ),
           },
         ],
       });
@@ -295,6 +313,60 @@ CREATE TABLE IF NOT EXISTS ${p}fts_meta (
     };
   }
 
+  async addMask(draftKey: string, docIds: readonly string[]): Promise<void> {
+    if (docIds.length === 0) return;
+    await this.init();
+    await this.enqueue(async () => {
+      for (let i = 0; i < docIds.length; i += 400) {
+        const chunk = docIds.slice(i, i + 400);
+        await this.executor.run(
+          `INSERT OR IGNORE INTO ${this.prefix}fts_mask (index_key, doc_id) VALUES ${chunk.map(() => "(?, ?)").join(", ")}`,
+          chunk.flatMap((docId) => [draftKey, docId]),
+        );
+      }
+    });
+  }
+
+  async removeMask(draftKey: string, docIds: readonly string[] | null): Promise<void> {
+    await this.init();
+    await this.enqueue(async () => {
+      if (docIds === null) {
+        await this.executor.run(`DELETE FROM ${this.prefix}fts_mask WHERE index_key = ?`, [draftKey]);
+        return;
+      }
+      for (let i = 0; i < docIds.length; i += 400) {
+        const chunk = docIds.slice(i, i + 400);
+        await this.executor.run(
+          `DELETE FROM ${this.prefix}fts_mask WHERE index_key = ? AND doc_id IN (${chunk.map(() => "?").join(", ")})`,
+          [draftKey, ...chunk],
+        );
+      }
+    });
+  }
+
+  overlaySqlSource(base: FulltextSqlSource | null, draft: FulltextSqlSource | null, draftKey: string): FulltextSqlSource {
+    const arms: string[] = [];
+    const params: SqliteValue[] = [];
+    const tables = [`${this.prefix}fts_mask`];
+    if (base) {
+      arms.push(
+        `SELECT fts_doc_id, fts_score FROM (${base.sql}) WHERE fts_doc_id NOT IN ` +
+          `(SELECT doc_id FROM ${this.prefix}fts_mask WHERE index_key = ?)`,
+      );
+      params.push(...base.params, draftKey);
+      tables.push(...base.tables);
+    }
+    if (draft) {
+      arms.push(`SELECT fts_doc_id, fts_score FROM (${draft.sql})`);
+      params.push(...draft.params);
+      tables.push(...draft.tables);
+    }
+    if (arms.length === 0) {
+      return { sql: `SELECT NULL AS fts_doc_id, NULL AS fts_score WHERE 0`, params: [], tables };
+    }
+    return { sql: arms.join(" UNION ALL "), params, tables };
+  }
+
   async count(indexKey: string): Promise<number> {
     await this.init();
     return this.enqueue(async () => {
@@ -311,6 +383,7 @@ CREATE TABLE IF NOT EXISTS ${p}fts_meta (
       await this.executor.run(`DELETE FROM ${names.text}`);
       await this.executor.run(`DELETE FROM ${names.docs}`);
       await this.executor.run(`DELETE FROM ${this.prefix}fts_meta WHERE index_key = ?`, [indexKey]);
+      await this.executor.run(`DELETE FROM ${this.prefix}fts_mask WHERE index_key = ?`, [indexKey]);
     });
   }
 
@@ -324,6 +397,7 @@ CREATE TABLE IF NOT EXISTS ${p}fts_meta (
         await this.executor.run(`DELETE FROM ${names.docs}`);
       }
       await this.executor.run(`DELETE FROM ${this.prefix}fts_meta`);
+      await this.executor.run(`DELETE FROM ${this.prefix}fts_mask`);
     });
   }
 }

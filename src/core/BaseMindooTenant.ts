@@ -42,6 +42,8 @@ import type { CreateStoreResult } from "./appendonlystores/types";
 import type { MindooDraft, MindooDraftInfo } from "./types";
 import { TenantDraft, type DraftTenantHost } from "./drafts/TenantDraft";
 import { DraftSummaryStore } from "./drafts/DraftSummaryStore";
+import { DraftFullTextIndex } from "./drafts/DraftFullTextIndex";
+import { getFulltextTable } from "./cache/FulltextTable";
 import { getDocStateTable } from "./cache/DocStateTable";
 import { generateObjectId } from "./utils/idGeneration";
 import { BaseMindooTenantDirectory } from "./BaseMindooTenantDirectory";
@@ -2761,6 +2763,7 @@ export class BaseMindooTenant implements MindooTenant {
     }
     // A mask without rows has no meta record: clear the summary key itself too.
     await summaryTable?.clear(`${prefix}/summary`).catch(() => undefined);
+    await getFulltextTable(cacheStore)?.clear(`${prefix}/fulltext`).catch(() => undefined);
   }
 
   /**
@@ -2951,6 +2954,8 @@ export class BaseMindooTenant implements MindooTenant {
         context.touched.remove([docId]);
         const summary = open.summaryStoreIfOpen() as unknown;
         if (summary instanceof DraftSummaryStore) await summary.forget([docId]);
+        const fulltext = open.fulltextIndexIfOpen() as unknown;
+        if (fulltext instanceof DraftFullTextIndex) await fulltext.forget([docId]);
         await open.forgetPurgedDocument(docId);
       }
     }

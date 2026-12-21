@@ -15,6 +15,7 @@ import { InMemoryContentAddressedStore } from "../core/appendonlystores/InMemory
 import { InMemoryLocalCacheStore, type LocalCacheStore } from "../core/cache/LocalCacheStore";
 import { CacheManager } from "../core/cache/CacheManager";
 import { SqliteSummaryTable, type SummaryTable } from "../core/cache/SummaryTable";
+import { SqliteFulltextTable, type FulltextTable } from "../core/cache/FulltextTable";
 import {
   StoreKind,
   type ContentAddressedStoreFactory,
@@ -28,6 +29,15 @@ import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 import { createNodeSqliteExecutor } from "../node/appendonlystores/sqlite/NodeSqliteStore";
 import { setSummarySqlMinEntries } from "../core/query/executeQuery";
 import { DraftNotAllowedError } from "../core/drafts/DraftDatabaseContext";
+import {
+  ActivityIndex,
+  MemoryActivityTable,
+  createMindooDBActivitySource,
+  createSummaryFieldReader,
+  createSummaryRuleClassifier,
+  summaryPrepare,
+  type ActivityRules,
+} from "../core/activity";
 import { createViewLanguage } from "../core/expressions";
 import type { MindooQuery } from "../core/query/types";
 import { VirtualViewFactory } from "../core/indexing/virtualviews/VirtualViewFactory";
@@ -82,7 +92,8 @@ describe.each([
     const plain = new InMemoryLocalCacheStore();
     sqlite = new DatabaseSync(":memory:");
     const table = new SqliteSummaryTable(createNodeSqliteExecutor(sqlite), { collation: "root" });
-    const cacheStore: LocalCacheStore & { getSummaryTable(): SummaryTable | null } = {
+    const fulltextTable = new SqliteFulltextTable(createNodeSqliteExecutor(sqlite));
+    const cacheStore: LocalCacheStore & { getSummaryTable(): SummaryTable | null; getFulltextTable(): FulltextTable | null } = {
       get: (type, id) => plain.get(type, id),
       getMany: (type, ids) => plain.getMany(type, ids),
       put: (type, id, value) => plain.put(type, id, value),
@@ -90,6 +101,7 @@ describe.each([
       list: (type) => plain.list(type),
       clear: () => plain.clear(),
       getSummaryTable: () => (sql ? table : null),
+      getFulltextTable: () => (sql ? fulltextTable : null),
     };
     const factory = new BaseMindooTenantFactory(stores, crypto, undefined, cacheStore);
     const result = await factory.createTenant({
@@ -500,9 +512,87 @@ describe.each([
     await expect(inDraft.addRecipients(await inDraft.getDocument(ids[0]), [])).rejects.toBeInstanceOf(DraftNotAllowedError);
     await expect(inDraft.purgeDocumentHistory(ids[0])).rejects.toBeInstanceOf(DraftNotAllowedError);
     await expect(inDraft.copyDocumentTo(ids[0], live)).rejects.toBeInstanceOf(DraftNotAllowedError);
-    await expect(inDraft.searchText!("deal")).rejects.toBeInstanceOf(DraftNotAllowedError);
     // History is the live database's.
     expect((await inDraft.getHistoryIndexStatus!()).state).toBe("disabled");
+  }, 30000);
+
+  it("searches the draft's text: live documents plus the draft's changes", async () => {
+    const live = await openLive();
+    await live.setFulltextSetup!({ enabled: true });
+    const ids = await seed(live, 20, random(8));
+    const titleOf = async (db: MindooDB, id: string) => String((await db.getDocument(id)).getData().title);
+    const draft = await tenant.startDraft!();
+    const inDraft = await draft.openDB("crm");
+    await inDraft.changeDoc(await inDraft.getDocument(ids[0]), (d) => {
+      d.getData().title = "Zebra crossing";
+    });
+    const created = await inDraft.createDocument({ initialValues: { title: "Zebra stripes", stage: "lead", amount: 1, owner: "anna" } });
+    const gone = ids[1];
+    const goneWord = (await titleOf(live, gone)).split(" ")[1];
+    await inDraft.deleteDocument(gone);
+
+    const hits = async (db: MindooDB, text: string) => (await db.searchText!(text)).hits.map((hit) => hit.docId).sort();
+    expect(await hits(inDraft, "zebra")).toEqual([created.getId(), ids[0]].sort());
+    expect(await hits(live, "zebra")).toEqual([]);
+    // The old title of the changed document and the deleted one are gone from the draft only.
+    expect(await hits(inDraft, goneWord)).not.toContain(gone);
+    expect(await hits(live, goneWord)).toContain(gone);
+    expect(await hits(inDraft, "Deal")).not.toContain(ids[0]);
+    expect(await hits(live, "Deal")).toContain(ids[0]);
+    // A query with a text clause (SQL: FTS5 joined with the summary rows).
+    const zebraLeads = await inDraft.query!({ text: { query: "zebra" }, filter: v.eq(v.field("stage"), "lead") } as MindooQuery);
+    expect(zebraLeads.rows.map((row) => row.docId)).toContain(created.getId());
+    // A live change to a document the draft did not touch is found in the draft too.
+    await live.changeDoc(await live.getDocument(ids[2]), (d) => {
+      d.getData().title = "Zebra from sync";
+    });
+    await inDraft.syncStoreChanges();
+    expect(await hits(inDraft, "zebra")).toEqual([created.getId(), ids[0], ids[2]].sort());
+    const limited = await inDraft.searchText!("zebra", { limit: 2 });
+    expect(limited.hits).toHaveLength(2);
+
+    // After the commit the live index answers like the draft did.
+    const expected = await hits(inDraft, "zebra");
+    await draft.commit();
+    expect(await hits(live, "zebra")).toEqual(expected);
+    expect(await hits(live, goneWord)).not.toContain(gone);
+  }, 30000);
+
+  it("lists the draft's changes as an activity feed with the app's rules", async () => {
+    const live = await openLive();
+    const ids = (
+      await live.createDocuments(
+        Array.from({ length: 6 }, (_, i) => ({ initialValues: { type: "deal", title: `Deal ${i}`, stage: "lead", amount: 10 * i, owner: "anna" } })),
+      )
+    ).map((doc) => doc.getId());
+    const draft = await tenant.startDraft!();
+    const inDraft = await draft.openDB("crm");
+    for (const id of ids.slice(0, 2)) {
+      await inDraft.changeDoc(await inDraft.getDocument(id), (d) => {
+        d.getData().stage = "won";
+      });
+    }
+    const created = await inDraft.createDocument({ initialValues: { type: "deal", title: "Draft deal", stage: "lead", amount: 1, owner: "ben" } });
+    const rules: ActivityRules = {
+      subjects: [{ id: "deal", match: { type: "deal" }, fields: ["title", "stage"], events: [{ id: "won", when: { field: "stage", to: "won" }, highlight: true }] }],
+    };
+    const table = new MemoryActivityTable();
+    const feed = new ActivityIndex({
+      feedKey: `draft-tenant/crm/draft/${draft.id}`,
+      source: createMindooDBActivitySource(inDraft),
+      table,
+      classifier: createSummaryRuleClassifier(rules, createSummaryFieldReader(inDraft), { prepare: summaryPrepare(inDraft) }),
+    });
+    await feed.update();
+    const page = await table.query({ feedKeys: [`draft-tenant/crm/draft/${draft.id}`] });
+    const subjects = new Set(page.events.map((event) => event.subjectDocId));
+    // Only what the draft changed, none of the live documents' history.
+    expect([...subjects].sort()).toEqual([created.getId(), ids[0], ids[1]].sort());
+    const won = page.events.filter((event) => event.verb === "won");
+    expect(won.map((event) => event.subjectDocId).sort()).toEqual([ids[0], ids[1]].sort());
+    expect(won.every((event) => event.highlight && event.fields?.stage === "won")).toBe(true);
+    const create = page.events.find((event) => event.subjectDocId === created.getId());
+    expect(create?.verb).toBe("create");
   }, 30000);
 
   it("drops a document purged in the live database from the draft too", async () => {

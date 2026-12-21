@@ -132,7 +132,7 @@ INSERT INTO doc_state VALUES ('db', 'a', 1, 1, 0, 'default', NULL, 0);
     expect(rows).toEqual([
       { component: "cache_record", version: 1, min_reader: 1 },
       { component: "doc_state", version: 2, min_reader: 1 },
-      { component: "fulltext", version: 1, min_reader: 1 },
+      { component: "fulltext", version: 2, min_reader: 1 },
       { component: "store", version: 1, min_reader: 1 },
       { component: "summary", version: 3, min_reader: 1 },
     ]);
@@ -145,7 +145,7 @@ INSERT INTO doc_state VALUES ('db', 'a', 1, 1, 0, 'default', NULL, 0);
     db.exec("UPDATE mindoodb_schema SET version = 9, min_reader = 9 WHERE component = 'fulltext'");
     const reopened = new SqliteFulltextTable(executor);
     expect(await reopened.readMeta("idx")).toBeNull();
-    expect((db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'fts%'").all() as Array<{ name: string }>).map((r) => r.name)).toEqual(["fts_meta"]);
-    expect(schemaRow(db, "fulltext")).toEqual({ version: 1, min_reader: 1 });
+    expect((db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'fts%' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name)).toEqual(["fts_mask", "fts_meta"]);
+    expect(schemaRow(db, "fulltext")).toEqual({ version: 2, min_reader: 1 });
   });
 });
