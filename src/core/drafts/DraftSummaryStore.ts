@@ -182,6 +182,15 @@ export class DraftSummaryStore implements ICacheable {
   } | null {
     if (!position) return null;
     const parts = position.generation.split(SEP);
+    if (parts.length === 1) {
+      // A position of the live summary (a view copied from the live one, see
+      // SqlViewIndex.copyFrom): everything the draft changed comes on top.
+      return {
+        base: position,
+        inner: { generation: this.inner.getPosition().generation, seq: 0 },
+        touch: -1,
+      };
+    }
     if (parts.length !== 4) return null;
     const baseSeq = Number(parts[1]);
     const touch = Number(parts[3]);

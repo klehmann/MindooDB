@@ -452,9 +452,23 @@ export class VirtualView {
     executor: SqliteExecutor,
     viewId: string,
     version: string,
-    options: { collation?: CollationName } = {},
+    options: {
+      collation?: CollationName;
+      /**
+       * A stored view of the same definition to start from when this one
+       * holds nothing yet: copied in SQL, then kept up to date
+       * incrementally (a draft's view starting from the live one, see
+       * SqlViewIndex.draftViewId). Ignored when that view has another version.
+       */
+      copyFrom?: string;
+    } = {},
   ): Promise<this> {
     const index = new SqlViewIndex(executor, viewId, viewRowLayout(this.columns, options.collation ?? "root"));
+    if (options.copyFrom) {
+      const source = new SqlViewIndex(executor, options.copyFrom, viewRowLayout(this.columns, options.collation ?? "root"));
+      const sourceState = (await source.readState()) as { version?: string } | null;
+      if (sourceState?.version === version && !(await index.readState())) await index.copyFrom(options.copyFrom);
+    }
     const state = (await index.readState()) as { version?: string } | null;
     if (state && state.version !== version) await index.clear();
     this.sqlVersion = version;

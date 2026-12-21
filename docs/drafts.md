@@ -178,12 +178,39 @@ Use a feed key of its own for the draft (for example
 discard (`table.clear(feedKey)`): its events point at entries that are no
 longer in the draft.
 
-### What is not overlaid yet
+### Views kept in SQLite
 
-- **VirtualViews kept in SQLite** (`SqlViewIndex`): a view kept in SQLite
-  over a draft instance is built under its own view id from the draft's
-  summary. Views fed from the summary in memory (`queryView`, VirtualViews
-  without `useSqlStorage`) work incrementally.
+A summary-fed VirtualView kept in SQLite (`useSqlStorage`) over a draft
+instance starts as a **copy of the live view**, then follows the draft
+incrementally:
+
+```typescript
+const view = buildView(await draft.openDB("crm"));   // same definition as the live view
+await view.useSqlStorage(sql, SqlViewIndex.draftViewId("deals", draft.id), version, {
+  copyFrom: "deals",                                   // the live view's id
+});
+await view.update();   // applies only what the draft changed (and live changes since)
+```
+
+- `copyFrom` copies the live view's rows, categories, counts, totals and
+  provider state in SQL (`SqlViewIndex.copyFrom`), when the draft's view is
+  still empty and the live view has the same version. Without a live view
+  (or with another version) the draft's view is built from scratch.
+- The copied state is a position of the live summary. The draft's summary
+  answers it with the live changes since then plus everything the draft
+  changed, so the first update reads only those.
+- Navigation, counts, totals and positions are those of an ordinary stored
+  view: exact, with no overlay at read time. The price is a second set of
+  rows per draft and view, and live changes are applied to both views (from
+  the summary, without decrypting documents).
+- When a draft ends, its copies are not needed any more:
+  `SqlViewIndex.dropDraftViews(sql, draftId)` drops every view whose id ends
+  in the draft's suffix.
+- Views fed from the summary in memory (`queryView`, VirtualViews without
+  `useSqlStorage`) work incrementally without a copy.
+
+### History
+
 - The **history index** shows the live database: drafts never enter it.
   `queryHistory`, `trend` and the other history queries of a draft instance
   answer from the live database; after a commit the entries are indexed
@@ -241,6 +268,7 @@ Mac, Node 22, in-memory stores, summary table in SQLite, 4 workers):
 | count with a filter | 78 ms | 87 ms | 92 ms |
 | full-text search (20 hits) | 2.5 ms | 2.6 ms | 3.0 ms |
 | query with a text clause and a filter | 80 ms | 117 ms | 188 ms |
+| SQL view (category, sort, total): built / copied into the draft | 1.7 s | 232 ms + 8 ms update | 215 ms + 647 ms update |
 | `listChanges()` | – | 3 ms | 1.5 s |
 | `commit()` | – | – | 1.8 s (10,000 entries) |
 
