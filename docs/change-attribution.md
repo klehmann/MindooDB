@@ -83,6 +83,28 @@ for await (const entry of db.iterateDocumentHistory(docId)) {
 
 Entries written before attribution existed, ordinary user changes and snapshot entries have no `attribution`.
 
+## In the history index
+
+The [history index](history-index.md) can merge the changes of one agent run
+into a single version (`historySetup.coalesceAgentRuns: true`):
+
+- Consecutive changes of a document with the same `runId` and the same
+  signing key become one version, stamped with the time of the last change.
+  An agent that sets stage, amount and owner in three tool calls then counts
+  as one change in `changeStats`, `transitions` and `durations`.
+- Changes without a `runId` (ordinary user changes, agents that set none)
+  are never merged, and a deletion or undeletion ends a run. Merging by time
+  (`coalesceSeconds`) would not separate agent and user: both sign with the
+  user's key.
+- The run id is read in the materialization worker from the decrypted
+  change, so it never appears in plaintext metadata or index rows.
+- `asOf` and `compareAt` stay exact: a version remembers where its run
+  began, and documents whose run spans the requested point in time are
+  replayed for that point.
+
+Write one `runId` per agent request (all tool calls of one assistant
+answer), so a run is what a person would call one change.
+
 ## Trust model
 
 The signature proves which user key wrote a change. The attribution is that user's runtime stating how the change came about. It is reliable against outsiders (they cannot forge or strip it), but it is a self-declaration of the writer: a modified client could leave it out or set it. Treat it as an honest-runtime label for transparency, not as proof that no agent was involved.
