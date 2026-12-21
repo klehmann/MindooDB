@@ -343,6 +343,9 @@ import {
 import { InlineMaterializationPool } from "./materialize/pool";
 import {
   aggregateAtSql as historyAggregateAtSql,
+  agentRuns as historyAgentRuns,
+  type MindooAgentRunsRequest,
+  type MindooAgentRunsResult,
   docsWithRunAt as historyDocsWithRunAt,
   changeStats as historyChangeStats,
   durations as historyDurations,
@@ -3214,6 +3217,15 @@ export class BaseMindooDB implements MindooDB {
     options?: HistoryQueryOptions,
   ): Promise<{ stats: MindooChangeStat[]; coverage: HistoryCoverage }> {
     return historyChangeStats(await this.historyQuerySource(), request, options);
+  }
+
+  /**
+   * The AI-agent runs in this database, newest first, from the history
+   * index's run index: every agent change on every document (any field),
+   * grouped by `runId` (docs/history-index.md#agent-activity).
+   */
+  async agentRuns(request?: MindooAgentRunsRequest, options?: HistoryQueryOptions): Promise<MindooAgentRunsResult> {
+    return historyAgentRuns(await this.historyQuerySource(), request, options);
   }
 
   /**

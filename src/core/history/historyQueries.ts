@@ -27,8 +27,8 @@ import {
 } from "../query/types";
 import { matchesAnyDocIdPrefix, normalizeDocIdPrefixes } from "../utils/idGeneration";
 import type { SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
-import { FIELD_ID_STRIDE, SqliteHistoryTable, versionsToSpans, type HistorySpan, type HistoryTable } from "./HistoryTable";
-import type { HistoryDocument, HistoryIndexStatus, HistoryVersion, ResolvedHistoryConfig } from "./types";
+import { decodeAgent, decodeRunInfo, FIELD_ID_STRIDE, SqliteHistoryTable, versionsToSpans, type HistorySpan, type HistoryTable } from "./HistoryTable";
+import type { HistoryAgent, HistoryDocument, HistoryIndexStatus, HistoryRunRecord, HistoryVersion, ResolvedHistoryConfig } from "./types";
 
 // ---------------------------------------------------------------------------
 // Public request/result types
@@ -61,6 +61,8 @@ export interface MindooHistoryQuery {
   idPrefix?: string | string[];
   /** Only this document. */
   docId?: string;
+  /** `true`: only values an AI agent set; `false`: only values the user set. */
+  agent?: boolean;
   /** Order by `validFrom` (then document and field). Default ascending. */
   direction?: "ascending" | "descending";
   limit?: number;
@@ -78,6 +80,8 @@ export interface MindooHistoryRow {
   validTo: number | null;
   /** Signing key (PEM) of the author who set the value. */
   author: string | null;
+  /** The AI agent that set the value for the author, if one did. */
+  agent?: HistoryAgent;
 }
 
 export interface MindooHistoryQueryResult {
@@ -176,8 +180,13 @@ export interface MindooChangeStatsRequest {
   fields?: string[];
   /** Value sets whose time lies in [a, b). */
   range: [MindooTimePoint, MindooTimePoint];
-  /** Count per author, per document or per field. */
-  groupBy: "_author" | "docId" | "field";
+  /**
+   * Count per author, document or field, or by the AI agent behind the
+   * change: `"_agent"` (`"agent"` or `"user"`), `"_app"`, `"_tool"`,
+   * `"_runId"` (key `""` for changes without that label, user changes
+   * included).
+   */
+  groupBy: "_author" | "docId" | "field" | "_agent" | "_app" | "_tool" | "_runId";
   filter?: MindooQuery["filter"];
   idPrefix?: string | string[];
   /** The groups with the most changes first; at most this many. */
@@ -413,6 +422,89 @@ function versionAt(versions: HistoryVersion[], from: number): HistoryVersion | u
   return versions.find((version) => version.from === from) ?? versions.find((version) => version.from <= from && (version.to === null || version.to > from));
 }
 
+/** The span condition of a time selection in SQL (columns `valid_from`, `valid_to`). */
+function timeConditionSql(time: HistoryTime): { sql: string; params: SqliteValue[] } {
+  if ("asOf" in time) {
+    const t = normalizeTimePoint(time.asOf, "asOf");
+    return { sql: "s.valid_from < ? AND (s.valid_to IS NULL OR s.valid_to >= ?)", params: [t, t] };
+  }
+  if ("fromTo" in time) {
+    const [a, b] = range(time.fromTo, "fromTo");
+    return { sql: "s.valid_from < ? AND (s.valid_to IS NULL OR s.valid_to > ?)", params: [b, a] };
+  }
+  if ("between" in time) {
+    const [a, b] = range(time.between, "between");
+    return { sql: "s.valid_from <= ? AND (s.valid_to IS NULL OR s.valid_to > ?)", params: [b, a] };
+  }
+  if ("containedIn" in time) {
+    const [a, b] = range(time.containedIn, "containedIn");
+    return { sql: "s.valid_from >= ? AND s.valid_to IS NOT NULL AND s.valid_to <= ?", params: [a, b] };
+  }
+  return { sql: "1", params: [] };
+}
+
+/**
+ * queryHistory in SQL (no filter, no id prefixes): count and one page of the
+ * field spans, in the order of the JavaScript path (validFrom, document id,
+ * field name).
+ */
+async function queryHistorySql(
+  source: HistoryQuerySource,
+  sql: { table: SqliteHistoryTable; n: number },
+  request: MindooHistoryQuery,
+  predicate: { a: number | null; b: number | null },
+  indexes: number[],
+): Promise<MindooHistoryQueryResult> {
+  const t = sql.table.tables;
+  const time = timeConditionSql(request.time);
+  const conditions = [`s.f IN (${indexes.map(() => "?").join(", ")})`, time.sql];
+  const params: SqliteValue[] = [...indexes.map((i) => sql.n * FIELD_ID_STRIDE + i), ...time.params];
+  if (request.agent !== undefined) conditions.push(request.agent ? "s.agent IS NOT NULL" : "s.agent IS NULL");
+  if (request.docId !== undefined) {
+    conditions.push(`s.d = (SELECT n FROM ${t.doc} WHERE k = ? AND doc_id = ?)`);
+    params.push(sql.n, request.docId);
+  }
+  const where = conditions.join(" AND ");
+  const total = Number(
+    (await sql.table.executor.get(`SELECT count(*) AS c FROM ${t.field} s WHERE ${where}`, params))?.c ?? 0,
+  );
+  // Field order by name, as the JavaScript path sorts.
+  const byName = source.config.fields
+    .map((field, i) => ({ field, f: sql.n * FIELD_ID_STRIDE + i }))
+    .sort((x, y) => (x.field < y.field ? -1 : x.field > y.field ? 1 : 0));
+  const fieldRank = `CASE s.f ${byName.map((entry, rank) => `WHEN ${entry.f} THEN ${rank}`).join(" ")} END`;
+  const direction = request.direction === "descending" ? "DESC" : "ASC";
+  const offset = Math.max(0, request.offset ?? 0);
+  const limit = request.limit === undefined ? -1 : Math.max(0, request.limit);
+  const rows = await sql.table.executor.all(
+    `SELECT doc.doc_id, s.f, s.valid_from, s.valid_to, s.v, s.num, s.author, s.agent, s.agent_run
+       FROM ${t.field} s JOIN ${t.doc} doc ON doc.n = s.d
+      WHERE ${where}
+      ORDER BY s.valid_from ${direction}, doc.doc_id, ${fieldRank}
+      LIMIT ? OFFSET ?`,
+    [...params, limit, offset],
+  );
+  const ids = new Set<number>();
+  for (const row of rows) for (const column of ["v", "author", "agent", "agent_run"]) if (row[column] !== null && row[column] !== undefined) ids.add(Number(row[column]));
+  const dict = await sql.table.dictLookup(ids);
+  return {
+    rows: rows.map((row) => {
+      const agent = decodeAgent(row.agent, row.agent_run, dict);
+      return {
+        docId: String(row.doc_id),
+        field: source.config.fields[Number(row.f) - sql.n * FIELD_ID_STRIDE],
+        value: sql.table.decode(row.num, row.v, dict),
+        validFrom: Number(row.valid_from),
+        validTo: row.valid_to === null ? null : Number(row.valid_to),
+        author: row.author === null ? null : (dict.get(Number(row.author)) ?? "a:").slice(2),
+        ...(agent ? { agent } : {}),
+      };
+    }),
+    total,
+    coverage: coverageOf(source, predicate.a, predicate.b),
+  };
+}
+
 export async function queryHistory(
   source: HistoryQuerySource,
   request: MindooHistoryQuery,
@@ -422,6 +514,8 @@ export async function queryHistory(
   const fields = request.fields ?? source.config.fields;
   const indexes = fields.map((field) => fieldIndex(source, field));
   const filter = compileFilter(request.filter, source.config.fields);
+  const sql = await fieldSql(source, request.filter, request.idPrefix, options);
+  if (sql) return queryHistorySql(source, sql, request, predicate, indexes);
   const rows: MindooHistoryRow[] = [];
   const docs: AsyncIterable<HistoryDocument> = request.docId
     ? (async function* () {
@@ -432,11 +526,20 @@ export async function queryHistory(
   for await (const doc of docs) {
     for (const span of versionsToSpans(source.config.fields.length, doc.versions)) {
       if (!indexes.includes(span.field) || !predicate.test(span.from, span.to)) continue;
+      if (request.agent !== undefined && request.agent !== (span.agent !== undefined)) continue;
       if (filter) {
         const version = versionAt(doc.versions, span.from);
         if (!version || !filter.matches(version.values, doc.docId, span.from)) continue;
       }
-      rows.push({ docId: doc.docId, field: source.config.fields[span.field], value: span.value, validFrom: span.from, validTo: span.to, author: span.author });
+      rows.push({
+        docId: doc.docId,
+        field: source.config.fields[span.field],
+        value: span.value,
+        validFrom: span.from,
+        validTo: span.to,
+        author: span.author,
+        ...(span.agent ? { agent: span.agent } : {}),
+      });
     }
   }
   void options;
@@ -658,14 +761,14 @@ async function fieldSpans(
     const t = sql.tables;
     const fieldIds = fields.map((f) => info.n * FIELD_ID_STRIDE + f);
     const rows = await sql.executor.all(
-      `SELECT doc.doc_id, b.f, b.valid_from, b.valid_to, b.v, b.num, b.author, b.pv, b.pnum, b.pdur
+      `SELECT doc.doc_id, b.f, b.valid_from, b.valid_to, b.v, b.num, b.author, b.pv, b.pnum, b.pdur, b.agent, b.agent_run
          FROM ${t.field} b
          JOIN ${t.doc} doc ON doc.n = b.d
         WHERE b.f IN (${fieldIds.map(() => "?").join(", ")}) AND b.valid_from < ? AND (b.valid_to IS NULL OR b.valid_to > ?)`,
       [...fieldIds, hi, lo],
     );
     const ids = new Set<number>();
-    for (const row of rows) for (const column of ["v", "pv", "author"]) if (row[column] !== null && row[column] !== undefined) ids.add(Number(row[column]));
+    for (const row of rows) for (const column of ["v", "pv", "author", "agent", "agent_run"]) if (row[column] !== null && row[column] !== undefined) ids.add(Number(row[column]));
     const dict = await sql.dictLookup(ids);
     const author = (id: unknown) => (id === null || id === undefined ? null : (dict.get(Number(id)) ?? "a:").slice(2));
     const out: FieldSpan[] = [];
@@ -684,6 +787,7 @@ async function fieldSpans(
           row.pdur === null || row.pdur === undefined
             ? null
             : { from: Number(row.valid_from) - Number(row.pdur), value: sql.decode(row.pnum, row.pv, dict) },
+        ...(row.agent === null || row.agent === undefined ? {} : { agent: decodeAgent(row.agent, row.agent_run, dict)! }),
       };
       out.push(span);
     }
@@ -919,31 +1023,47 @@ export async function transitions(
   return { transitions: out, coverage: coverageOf(source, a, b) };
 }
 
+/** Keys of the agent groupings of changeStats. */
+const AGENT_GROUPS = {
+  _agent: (agent: HistoryAgent | undefined) => (agent ? "agent" : "user"),
+  _app: (agent: HistoryAgent | undefined) => agent?.app ?? "",
+  _tool: (agent: HistoryAgent | undefined) => agent?.tool ?? "",
+  _runId: (agent: HistoryAgent | undefined) => agent?.runId ?? "",
+} as const;
+
 export async function changeStats(
   source: HistoryQuerySource,
   request: MindooChangeStatsRequest,
   options: HistoryQueryOptions = {},
 ): Promise<{ stats: MindooChangeStat[]; coverage: HistoryCoverage }> {
   const [a, b] = range(request.range, "changeStats");
-  if (request.groupBy !== "_author" && request.groupBy !== "docId" && request.groupBy !== "field") {
-    throw new MindooQueryError('changeStats groups by "_author", "docId" or "field".');
+  const agentGroup: ((agent: HistoryAgent | undefined) => string) | undefined = Object.prototype.hasOwnProperty.call(AGENT_GROUPS, request.groupBy)
+    ? AGENT_GROUPS[request.groupBy as keyof typeof AGENT_GROUPS]
+    : undefined;
+  if (request.groupBy !== "_author" && request.groupBy !== "docId" && request.groupBy !== "field" && !agentGroup) {
+    throw new MindooQueryError('changeStats groups by "_author", "docId", "field", "_agent", "_app", "_tool" or "_runId".');
   }
   const fields = (request.fields ?? source.config.fields).map((field) => fieldIndex(source, field));
   const sql = await fieldSql(source, request.filter, request.idPrefix, options);
   if (sql) {
     const t = sql.table.tables;
-    const group = request.groupBy === "_author" ? "author" : request.groupBy === "docId" ? "d" : "f";
+    // Agent groupings read the label and the run id (two dictionary
+    // numbers); several of those map to one key, regrouped below.
+    const group = agentGroup ? "agent, agent_run" : request.groupBy === "_author" ? "author" : request.groupBy === "docId" ? "d" : "f";
     const rows = await sql.table.executor.all(
-      `SELECT ${group} AS g, COUNT(*) AS sets, COUNT(pdur) AS changes
+      `SELECT ${agentGroup ? "agent AS g, agent_run AS gr" : `${group} AS g`}, COUNT(*) AS sets, COUNT(pdur) AS changes
          FROM ${t.field}
         WHERE f IN (${fields.map(() => "?").join(", ")}) AND valid_from >= ? AND valid_from < ?
         GROUP BY ${group}`,
       [...fields.map((f) => sql.n * FIELD_ID_STRIDE + f), a, b],
     );
-    let names: (g: unknown) => string;
-    if (request.groupBy === "_author") {
+    let keyOf: (row: Record<string, unknown>) => string;
+    if (agentGroup) {
+      const dict = await sql.table.dictLookup(rows.flatMap((row) => [row.g, row.gr].filter((x) => x !== null && x !== undefined).map(Number)));
+      keyOf = (row) => agentGroup(decodeAgent(row.g, row.gr, dict));
+    } else if (request.groupBy === "_author") {
       const dict = await sql.table.dictLookup(rows.filter((row) => row.g !== null).map((row) => Number(row.g)));
-      names = (g) => (g === null || g === undefined ? "" : (dict.get(Number(g)) ?? "a:").slice(2));
+      keyOf = (row) => (row.g === null || row.g === undefined ? "" : (dict.get(Number(row.g)) ?? "a:").slice(2));
     } else if (request.groupBy === "docId") {
       const ids = new Map<number, string>();
       const numbers = rows.map((row) => Number(row.g));
@@ -953,12 +1073,20 @@ export async function changeStats(
           ids.set(Number(doc.n), String(doc.doc_id));
         }
       }
-      names = (g) => ids.get(Number(g)) ?? "";
+      keyOf = (row) => ids.get(Number(row.g)) ?? "";
     } else {
-      names = (g) => source.config.fields[Number(g) - sql.n * FIELD_ID_STRIDE];
+      keyOf = (row) => source.config.fields[Number(row.g) - sql.n * FIELD_ID_STRIDE];
     }
-    let stats = rows
-      .map((row) => ({ key: names(row.g), changes: Number(row.changes), sets: Number(row.sets) }))
+    // Several stored values can map to one key (e.g. one app, different tools).
+    const merged = new Map<string, MindooChangeStat>();
+    for (const row of rows) {
+      const key = keyOf(row);
+      const stat = merged.get(key) ?? { key, changes: 0, sets: 0 };
+      stat.changes += Number(row.changes);
+      stat.sets += Number(row.sets);
+      merged.set(key, stat);
+    }
+    let stats = [...merged.values()]
       .sort((x, y) => y.changes - x.changes || y.sets - x.sets || (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
     if (request.limit !== undefined) stats = stats.slice(0, Math.max(0, request.limit));
     return { stats, coverage: coverageOf(source, a, b) };
@@ -968,8 +1096,13 @@ export async function changeStats(
   );
   const groups = new Map<string, MindooChangeStat>();
   for (const span of spans) {
-    const key =
-      request.groupBy === "_author" ? span.author ?? "" : request.groupBy === "docId" ? span.docId : source.config.fields[span.field];
+    const key = agentGroup
+      ? agentGroup(span.agent)
+      : request.groupBy === "_author"
+        ? span.author ?? ""
+        : request.groupBy === "docId"
+          ? span.docId
+          : source.config.fields[span.field];
     let group = groups.get(key);
     if (!group) groups.set(key, (group = { key, changes: 0, sets: 0 }));
     group.sets++;
@@ -978,6 +1111,196 @@ export async function changeStats(
   let stats = [...groups.values()].sort((x, y) => y.changes - x.changes || y.sets - x.sets || (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
   if (request.limit !== undefined) stats = stats.slice(0, Math.max(0, request.limit));
   return { stats, coverage: coverageOf(source, a, b) };
+}
+
+// ---------------------------------------------------------------------------
+// Agent runs (the run index)
+// ---------------------------------------------------------------------------
+
+export interface MindooAgentRunsRequest {
+  /** Runs overlapping [a, b) (first change before b, last change at or after a). Default: all. */
+  range?: [MindooTimePoint, MindooTimePoint];
+  /** Only runs that changed this document. */
+  docId?: string;
+  /** Only runs on documents with these id prefixes. */
+  idPrefix?: string | string[];
+  /** Only runs through this channel (`ChangeAttribution.via`) or of this app. */
+  via?: string;
+  app?: string;
+  /** Runs per page, newest first (default 100, at most 1000). */
+  limit?: number;
+  /** `nextCursor` of the previous page. */
+  after?: string;
+}
+
+/** One agent run: every change it made, on every document (any field). */
+export interface MindooAgentRun {
+  /** The `runId`, or `~<entry id>` for a single change without one. */
+  run: string;
+  runId: string | null;
+  /** First and last change of the run. */
+  from: number;
+  to: number;
+  /** Signing key (PEM) of the user the agent acted for. */
+  author: string | null;
+  via: string;
+  app?: string;
+  model?: string;
+  /** Tools the run used, in order of first use. */
+  tools: string[];
+  /** Number of changes. */
+  entries: number;
+  /** Every change was confirmed by the user before it ran. */
+  confirmed: boolean;
+  /** The documents the run changed, with their top-level fields. */
+  docs: Array<{ docId: string; from: number; to: number; fields: string[]; tools: string[]; entries: number }>;
+}
+
+export interface MindooAgentRunsResult {
+  runs: MindooAgentRun[];
+  /** Pass as `after` for the next page; absent on the last page. */
+  nextCursor?: string;
+  coverage: HistoryCoverage;
+}
+
+const MAX_RUNS_PAGE = 1000;
+
+function encodeRunCursor(cursor: { e: number; r: string | number }): string {
+  return encodeURIComponent(JSON.stringify(cursor));
+}
+
+function decodeRunCursor(value: string | undefined): { e: number; r: string | number } | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(decodeURIComponent(value)) as { e: unknown; r: unknown };
+    if (typeof parsed.e === "number" && (typeof parsed.r === "number" || typeof parsed.r === "string")) return { e: parsed.e, r: parsed.r };
+  } catch {
+    // invalid
+  }
+  throw new MindooQueryError("Invalid agentRuns cursor.");
+}
+
+/** Records of one run (one per document) combined. */
+function combineRun(records: Array<HistoryRunRecord & { docId: string }>): MindooAgentRun {
+  // In order of the run's changes, so "first use" is the same on every path.
+  records = records.slice().sort((a, b) => a.from - b.from || (a.docId < b.docId ? -1 : a.docId > b.docId ? 1 : 0));
+  const first = records[0];
+  const tools: string[] = [];
+  const docs = records
+    .map((record) => {
+      for (const tool of record.tools) if (!tools.includes(tool)) tools.push(tool);
+      return { docId: record.docId, from: record.from, to: record.to, fields: record.fields, tools: record.tools, entries: record.entries };
+    })
+    .sort((a, b) => a.from - b.from || (a.docId < b.docId ? -1 : a.docId > b.docId ? 1 : 0));
+  return {
+    run: first.run,
+    runId: first.runId,
+    from: Math.min(...records.map((r) => r.from)),
+    to: Math.max(...records.map((r) => r.to)),
+    author: first.author,
+    via: first.via,
+    ...(first.app ? { app: first.app } : {}),
+    ...(first.model ? { model: first.model } : {}),
+    tools,
+    entries: records.reduce((sum, r) => sum + r.entries, 0),
+    confirmed: records.every((r) => r.confirmed),
+    docs,
+  };
+}
+
+/**
+ * The agent runs of the database, newest first, from the run index: every
+ * agent change on every document, whatever field it touched.
+ */
+export async function agentRuns(
+  source: HistoryQuerySource,
+  request: MindooAgentRunsRequest = {},
+  options: HistoryQueryOptions = {},
+): Promise<MindooAgentRunsResult> {
+  const [a, b] = request.range ? range(request.range, "agentRuns") : [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER];
+  const limit = Math.max(1, Math.min(MAX_RUNS_PAGE, Math.floor(request.limit ?? 100)));
+  const cursor = decodeRunCursor(request.after);
+  const prefixes = normalizeDocIdPrefixes(request.idPrefix);
+  const keep = (record: HistoryRunRecord) =>
+    record.from < b && record.to >= a && (request.via === undefined || record.via === request.via) && (request.app === undefined || record.app === request.app);
+  const coverage = coverageOf(source, request.range ? a : null, request.range ? b : null);
+
+  if (source.table instanceof SqliteHistoryTable && options.useSql !== false && !prefixes) {
+    const table = source.table;
+    await table.init();
+    const info = await table.keyInfo(source.historyKey);
+    if (!info) return { runs: [], coverage };
+    const t = table.tables;
+    const conditions = ["r.k = ?", "r.ended >= ?", "r.started < ?"];
+    const params: SqliteValue[] = [info.n, a, b];
+    if (request.via !== undefined) {
+      conditions.push("json_extract(r.info, '$.v') = ?");
+      params.push(request.via);
+    }
+    if (request.app !== undefined) {
+      conditions.push("json_extract(r.info, '$.a') = ?");
+      params.push(request.app);
+    }
+    if (request.docId !== undefined) {
+      conditions.push(`r.d = (SELECT n FROM ${t.doc} WHERE k = ? AND doc_id = ?)`);
+      params.push(info.n, request.docId);
+    }
+    // One page of runs, newest last change first; then all their rows.
+    const having = cursor ? "HAVING e < ? OR (e = ? AND run < ?)" : "";
+    const page = await table.executor.all(
+      `SELECT run, MAX(ended) AS e FROM ${t.run} r WHERE ${conditions.join(" AND ")} GROUP BY run ${having} ORDER BY e DESC, run DESC LIMIT ?`,
+      [...params, ...(cursor ? [cursor.e, cursor.e, Number(cursor.r)] : []), limit + 1],
+    );
+    const more = page.length > limit;
+    const runNumbers = page.slice(0, limit).map((row) => Number(row.run));
+    if (runNumbers.length === 0) return { runs: [], coverage };
+    const rows = await table.executor.all(
+      `SELECT r.run, doc.doc_id, r.started, r.ended, r.author, r.info FROM ${t.run} r JOIN ${t.doc} doc ON doc.n = r.d
+        WHERE ${conditions.join(" AND ")} AND r.run IN (${runNumbers.map(() => "?").join(", ")})`,
+      [...params, ...runNumbers],
+    );
+    const dict = await table.dictLookup([...runNumbers, ...rows.filter((row) => row.author !== null).map((row) => Number(row.author))]);
+    const byRun = new Map<number, Array<HistoryRunRecord & { docId: string }>>();
+    for (const row of rows) {
+      const run = Number(row.run);
+      const record = decodeRunInfo(
+        (dict.get(run) ?? "r:").slice(2),
+        Number(row.started),
+        Number(row.ended),
+        row.author === null ? null : (dict.get(Number(row.author)) ?? "a:").slice(2),
+        String(row.info),
+      );
+      let list = byRun.get(run);
+      if (!list) byRun.set(run, (list = []));
+      list.push({ ...record, docId: String(row.doc_id) });
+    }
+    const runs = runNumbers.filter((run) => byRun.has(run)).map((run) => combineRun(byRun.get(run)!));
+    const last = page[limit - 1];
+    return { runs, ...(more && last ? { nextCursor: encodeRunCursor({ e: Number(last.e), r: Number(last.run) }) } : {}), coverage };
+  }
+
+  // JavaScript: every run record of every document.
+  const byRun = new Map<string, Array<HistoryRunRecord & { docId: string }>>();
+  const docs: AsyncIterable<HistoryDocument> = request.docId
+    ? (async function* () {
+        const doc = await source.table.readDocument(source.historyKey, request.docId!);
+        if (doc) yield doc;
+      })()
+    : allDocuments(source, request.idPrefix);
+  for await (const doc of docs) {
+    for (const record of doc.runs ?? []) {
+      if (!keep(record)) continue;
+      let list = byRun.get(record.run);
+      if (!list) byRun.set(record.run, (list = []));
+      list.push({ ...record, docId: doc.docId });
+    }
+  }
+  let runs = [...byRun.values()].map(combineRun).sort((x, y) => y.to - x.to || (x.run < y.run ? 1 : x.run > y.run ? -1 : 0));
+  if (cursor) runs = runs.filter((run) => run.to < cursor.e || (run.to === cursor.e && run.run < String(cursor.r)));
+  const more = runs.length > limit;
+  runs = runs.slice(0, limit);
+  const last = runs[runs.length - 1];
+  return { runs, ...(more && last ? { nextCursor: encodeRunCursor({ e: last.to, r: last.run }) } : {}), coverage };
 }
 
 // ---------------------------------------------------------------------------

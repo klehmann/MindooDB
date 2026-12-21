@@ -689,6 +689,7 @@ export {
   type HistoryIndexState,
   type HistoryIndexStatus,
   type HistoryIndexUpdateOptions,
+  type HistoryAgent,
 } from "./history/types";
 export {
   MemoryHistoryTable,
@@ -718,6 +719,9 @@ export {
   type MindooTransition,
   type MindooChangeStatsRequest,
   type MindooChangeStat,
+  type MindooAgentRunsRequest,
+  type MindooAgentRun,
+  type MindooAgentRunsResult,
 } from "./history/historyQueries";
 
 // Ad-hoc query engine over the document summary buffer

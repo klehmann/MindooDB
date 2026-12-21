@@ -207,6 +207,9 @@ export async function buildHistoryBench(setup: HistoryBenchSetup, label: string)
       `field spans incl. dictionaries ${(fieldBytes / Math.max(1, status.rows)).toFixed(0)} B/row; ` +
       `version table ${(versionBytes / Math.max(1, status.versions)).toFixed(0)} B/version`,
   );
+  const runBytes = sizes.filter((r) => /hist_run/.test(r.name)).reduce((sum, r) => sum + Number(r.bytes), 0);
+  const runRows = Number((sqlite.prepare("SELECT count(*) AS c FROM hist_run").get() as { c: number }).c);
+  log(`SIZE run index ${(runBytes / 1e6).toFixed(1)} MB, ${runRows} rows, ${(runBytes / Math.max(1, runRows)).toFixed(0)} B/row`);
   log("SIZE detail", JSON.stringify(Object.fromEntries(sizes.filter((r) => r.name.includes("hist")).map((r) => [r.name, r.bytes]))));
 }
 
@@ -300,6 +303,25 @@ export async function queryHistoryBench(setup: HistoryBenchSetup, label: string)
   log(`Q durations per stage + median, p90: ${ms(await median(() => db.durations!({ field: "stage", range: year, stats: ["median", "p90"] })))}`);
   log(`Q transitions stage -> stage: ${ms(await median(() => db.transitions!({ field: "stage", range: year })))}`);
   log(`Q change stats per author: ${ms(await median(() => db.changeStats!({ range: year, groupBy: "_author" })))}`);
+  if (AGENT_RUNS) {
+    log(`Q agentRuns, first page of 100: ${ms(await median(() => db.agentRuns!({ limit: 100 })))}`);
+    log(`Q agentRuns, last 30 days, first page of 100: ${ms(await median(() => db.agentRuns!({ range: [YEAR_END - 30 * DAY, YEAR_END + DAY], limit: 100 })))}`);
+    const allPages = async () => {
+      let after: string | undefined;
+      let count = 0;
+      do {
+        const page = await db.agentRuns!({ limit: 1000, ...(after ? { after } : {}) });
+        count += page.runs.length;
+        after = page.nextCursor;
+      } while (after);
+      return count;
+    };
+    const started = performance.now();
+    const count = await allPages();
+    log(`Q agentRuns, all ${count} runs in pages of 1000: ${ms(performance.now() - started)}`);
+    log(`Q changeStats per tool: ${ms(await median(() => db.changeStats!({ range: year, groupBy: "_tool" })))}`);
+    log(`Q queryHistory agent values, first 500: ${ms(await median(() => db.queryHistory!({ time: { all: true }, agent: true, limit: 500 })))}`);
+  }
   const docId = (await db.queryHistory!({ time: { all: true }, fields: ["stage"], limit: 1 })).rows[0].docId;
   log(`Q one document's full field history: ${ms(await median(() => db.queryHistory!({ time: { all: true }, docId })))}`);
 }

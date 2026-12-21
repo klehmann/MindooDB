@@ -24,7 +24,7 @@ import type { ResolvedFulltextConfig } from "../indexing/fulltext/types";
 import type { StoreEntryMetadata } from "../types";
 import { automergeDocToJs, automergeValueToJs } from "./automergeToJs";
 import { toSummaryValue } from "../indexing/summary/extractSummaryFields";
-import { decodeChangeAttribution } from "../changeAttribution";
+import { decodeChangeAttribution, type ChangeAttribution } from "../changeAttribution";
 
 /** One store entry to verify, decrypt and apply. */
 export interface MaterializeEntry {
@@ -62,10 +62,16 @@ export interface MaterializeTask {
   history?: {
     fields: string[];
     emitAfter: number[];
-    /** Also report each entry's agent-run id (`ChangeAttribution.runId`) in `historyRunIds`. */
-    runIds?: boolean;
+    /**
+     * Also report each entry's agent attribution (`ChangeAttribution`) in
+     * `historyAttributions`, with the top-level fields an agent change touched.
+     */
+    attribution?: boolean;
   };
 }
+
+/** The agent attribution of one entry, with the top-level fields its change touched. */
+export type HistoryEntryAttribution = ChangeAttribution & { fields: string[] };
 
 /** Field values after one entry of a history task. */
 export interface HistoryTaskState {
@@ -93,8 +99,8 @@ export type MaterializeResult =
       fulltextNeedsDocument?: boolean;
       /** History task: the values after each `emitAfter` entry. */
       historyStates?: HistoryTaskState[];
-      /** History task with `runIds`: the agent-run id per entry (`null`: none, or not applied). */
-      historyRunIds?: Array<string | null>;
+      /** History task with `attribution`: per entry (`null`: no agent, or not applied). */
+      historyAttributions?: Array<HistoryEntryAttribution | null>;
     }
   | { docId: string; ok: false; reason: string };
 
@@ -248,24 +254,39 @@ async function materializeHistory(task: MaterializeTask, deps: MaterializeDeps):
   let doc = Automerge.init() as unknown;
   const appliedEntryIds: string[] = [];
   const historyStates: HistoryTaskState[] = [];
-  const historyRunIds: Array<string | null> | undefined = history.runIds ? [] : undefined;
+  const historyAttributions: Array<HistoryEntryAttribution | null> | undefined = history.attribution ? [] : undefined;
   let emit = 0;
   for (let i = 0; i < task.entries.length; i++) {
     const plain = decrypted[i];
+    let attribution: ChangeAttribution | undefined;
+    if (plain && historyAttributions) {
+      try {
+        attribution = decodeChangeAttribution(Automerge.decodeChange(plain).message);
+      } catch {
+        attribution = undefined;
+      }
+    }
     if (plain) {
+      const before = attribution ? Automerge.getHeads(doc as never) : null;
       doc = Automerge.loadIncremental(doc as never, plain);
       appliedEntryIds.push(task.entries[i].meta.id);
-    }
-    if (historyRunIds) {
-      let runId: string | null = null;
-      if (plain) {
+      if (attribution && before) {
+        // The top-level fields the agent's change touched (internal `_` fields left out).
+        const fields = new Set<string>();
         try {
-          runId = decodeChangeAttribution(Automerge.decodeChange(plain).message)?.runId ?? null;
+          for (const patch of Automerge.diff(doc as never, before, Automerge.getHeads(doc as never))) {
+            const top = patch.path[0];
+            if (typeof top === "string" && !top.startsWith("_")) fields.add(top);
+          }
         } catch {
-          runId = null;
+          // no field list
         }
+        historyAttributions!.push({ ...attribution, fields: [...fields].sort() });
+      } else if (historyAttributions) {
+        historyAttributions.push(null);
       }
-      historyRunIds.push(runId);
+    } else if (historyAttributions) {
+      historyAttributions.push(null);
     }
     while (emit < history.emitAfter.length && history.emitAfter[emit] < i) emit++;
     if (history.emitAfter[emit] === i) {
@@ -273,7 +294,7 @@ async function materializeHistory(task: MaterializeTask, deps: MaterializeDeps):
       emit++;
     }
   }
-  return { docId, ok: true, appliedEntryIds, invalidEntryIds, historyStates, ...(historyRunIds ? { historyRunIds } : {}) };
+  return { docId, ok: true, appliedEntryIds, invalidEntryIds, historyStates, ...(historyAttributions ? { historyAttributions } : {}) };
 }
 
 export async function materializeDocument(task: MaterializeTask, deps: MaterializeDeps): Promise<MaterializeResult> {

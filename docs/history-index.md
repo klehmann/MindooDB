@@ -248,8 +248,48 @@ had lasted: the basis for funnels and Sankey diagrams.
 
 ```typescript
 const busy = await db.changeStats({ fields: ["price"], range: [jan1, now], groupBy: "docId", limit: 10 });
-// busy.stats: [{ key, changes, sets }]   // groupBy: "_author" | "docId" | "field"
+// busy.stats: [{ key, changes, sets }]   // groupBy: "_author" | "docId" | "field" | "_agent" | "_app" | "_tool" | "_runId"
 ```
+
+`"_agent"` counts per `"agent"` / `"user"`; `"_app"`, `"_tool"` and `"_runId"`
+per label of the [change attribution](change-attribution.md) (`""` for
+changes without that label, the user's own included). See also
+[Agent activity](#agent-activity).
+
+### Agent activity: `db.agentRuns()`
+
+The index keeps the [change attribution](change-attribution.md) of AI-agent
+changes: on every version and field span (who set this value, through which
+app and tool, in which run), and in a separate **run index** that records
+every agent change on every document, whatever field it touched, tracked or
+not:
+
+```typescript
+const page = await db.agentRuns({
+  range: [Date.parse("2026-12-14"), Date.now()],  // runs overlapping the range (optional)
+  app: "crm",                                      // optional: via, app, docId, idPrefix
+  limit: 100,                                      // newest first; nextCursor for the next page
+});
+// page.runs: [{ run, runId, from, to, author, via, app, model, tools, entries, confirmed,
+//               docs: [{ docId, from, to, fields, tools, entries }] }]
+
+const agentValues = await db.queryHistory({ time: { all: true }, agent: true });   // values agents set
+// rows[i].agent: { via, app, tool, model, runId, confirmed }
+```
+
+- A run is every change with the same `runId`, on any document. Agent
+  changes without a `runId` appear as a run of their own (`run: "~<entry id>"`,
+  `runId: null`).
+- `fields` are the top-level fields the run changed on that document, from an
+  Automerge diff of each agent change (internal `_` fields left out).
+- The attribution is read in the materialization workers from the decrypted
+  changes while the index is built: no extra decryption, and it never
+  appears in plaintext metadata. The run index lives in the same local
+  (SQLCipher) tables as the rest of the index.
+- A version's `agent` is the attribution of the last agent change among the
+  changes that started it.
+- The attribution is the writing runtime's statement, not a proof (see the
+  trust model in change-attribution.md).
 
 ### `asOf` and `compareAt` from the index
 
@@ -342,6 +382,18 @@ agent runs of two tool calls 3–8 s apart, 43,167 runs, 297,144 entries):
 millisecond, so several runs overlap at one point in time; with real data
 a point inside a run usually replays one document.
 
+**Agent activity** on the same data (29 % of all changes are agent
+changes, 43,167 runs):
+
+| | |
+|---|---|
+| Build with attribution and run index | 20.3 s (0.068 ms per entry; 16.6 s before, the agent changes are diffed for their fields) |
+| Whole index | 52.5 MB (43.0 MB before): 61 B per field row (two dictionary numbers per row, empty for user changes), run index 5.6 MB (129 B per run and document) |
+| `agentRuns`, first page of 100 | 8 ms (last 30 days: 3 ms) |
+| `agentRuns`, all 43,167 runs in pages of 1000 | 618 ms |
+| `changeStats` per tool | 259 ms |
+| `queryHistory({ agent: true, limit: 500 })` | 624 ms (SQL; 1.9 s in JavaScript) |
+
 How the SQL paths stay fast:
 
 - `aggregate({ asOf })` is one `GROUP BY` over the versions valid at t
@@ -370,7 +422,12 @@ derived indexes, and a few more:
   hook as for the summary and the full-text index). A document that becomes
   readable again is rebuilt by the next update; a purged one has no entries
   left to rebuild from.
-- **Retention** (`retentionDays`) bounds the index, never the store.
+- **Retention** (`retentionDays`) bounds the index, never the store. It also
+  drops run-index entries that ended before the limit.
+- **Agent activity** (`agentRuns`, the attribution per value) is built from
+  the same decrypted changes and stored only in the local index; purge and
+  key revocation remove a document's run-index entries together with its
+  other rows.
 - Text history (search through time) is a separate, later stage and not
   part of this index.
 

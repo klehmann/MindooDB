@@ -66,6 +66,8 @@ import type { HistoryConfig, HistoryIndexStatus, HistoryIndexUpdateOptions } fro
 import type {
   HistoryCoverage,
   HistoryQueryOptions,
+  MindooAgentRunsRequest,
+  MindooAgentRunsResult,
   MindooChangeStat,
   MindooChangeStatsRequest,
   MindooDurationStats,
@@ -7032,6 +7034,9 @@ export interface MindooDB {
 
   /** Value changes of a field (from → to), from the history index. */
   transitions?(request: MindooTransitionsRequest, options?: HistoryQueryOptions): Promise<{ transitions: MindooTransition[]; coverage: HistoryCoverage }>;
+
+  /** The AI-agent runs (every agent change, any field), newest first, from the history index's run index. */
+  agentRuns?(request?: MindooAgentRunsRequest, options?: HistoryQueryOptions): Promise<MindooAgentRunsResult>;
 
   /** How often values changed per author, document or field, from the history index. */
   changeStats?(request: MindooChangeStatsRequest, options?: HistoryQueryOptions): Promise<{ stats: MindooChangeStat[]; coverage: HistoryCoverage }>;
