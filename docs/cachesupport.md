@@ -350,7 +350,7 @@ const store = new SqliteLocalCacheStore(createNodeSqliteExecutor(db));
 
 ### The whole cache in SQLite — `createSqliteCacheStore`
 
-`createSqliteCacheStore(executor, options)` puts a tenant's whole cache into one SQLite database: cache records (`SqliteLocalCacheStore`) plus the doc-state, summary and full-text tables. `executor(connection)` returns the executor of each part (`"cache"`, `"doc_state"`, `"summary"`, `"fulltext"`); the parts may share a database file but need connections of their own, because each runs its own transactions.
+`createSqliteCacheStore(executor, options)` puts a tenant's whole cache into one SQLite database: cache records (`SqliteLocalCacheStore`) plus the doc-state, summary, full-text and history tables. `executor(connection)` returns the executor of each part (`"cache"`, `"doc_state"`, `"summary"`, `"fulltext"`, `"history"`); the parts may share a database file but need connections of their own, because each runs its own transactions. The history connection is used only by databases that enable their [history index](history-index.md).
 
 With `encryptedAtRest: true` (a SQLCipher database) the store says so (`LocalCacheStore.encryptedAtRest`), and the tenant uses it without its AES-GCM layer per value.
 
