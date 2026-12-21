@@ -5,9 +5,10 @@ import { SqliteDocStateTable, withDocStateTable } from "./DocStateTable";
 import { SqliteSummaryTable, withSummaryTable } from "./SummaryTable";
 import { SqliteFulltextTable, withFulltextTable } from "./FulltextTable";
 import type { LocalCacheStore } from "./LocalCacheStore";
+import { SqliteHistoryTable, withHistoryTable } from "../history/HistoryTable";
 
 /** The parts of a SQLite cache, each on a connection of its own (they run their own transactions). */
-export type SqliteCacheConnection = "cache" | "doc_state" | "summary" | "fulltext";
+export type SqliteCacheConnection = "cache" | "doc_state" | "summary" | "fulltext" | "history";
 
 export interface SqliteCacheStoreOptions {
   /** Collation of the summary sort keys (default: the device locale). */
@@ -22,7 +23,8 @@ export interface SqliteCacheStoreOptions {
 /**
  * A tenant's whole local cache in one SQLite database: cache records
  * ({@link SqliteLocalCacheStore}, L2 documents, views, …) plus the doc-state,
- * summary and full-text tables. `executor(connection)` gives the executor of
+ * summary, full-text and history tables (the history connection is opened
+ * only when a database enables its history index). `executor(connection)` gives the executor of
  * each part; they may share a database file, but each needs its own
  * connection (e.g. one `RpcSqliteExecutor` per connection name over a bridge).
  *
@@ -38,5 +40,6 @@ export function createSqliteCacheStore(
   store = withDocStateTable(store, new SqliteDocStateTable(executor("doc_state")));
   store = withSummaryTable(store, new SqliteSummaryTable(executor("summary"), { collation: options.collation }));
   store = withFulltextTable(store, new SqliteFulltextTable(executor("fulltext")));
+  store = withHistoryTable(store, new SqliteHistoryTable(executor("history")));
   return options.encryptedAtRest ? Object.assign(store, { encryptedAtRest: true as const }) : store;
 }

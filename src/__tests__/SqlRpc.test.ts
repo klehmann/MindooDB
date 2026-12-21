@@ -636,4 +636,39 @@ describe("a tenant's cache in SQLite over RPC", () => {
     expect(await tenant.listTimeTravelCacheDates("mail")).toEqual([]);
     await tenant.disposeCacheManager?.();
   }, 60000);
+
+  it("keeps the history index in its SQLite table (connection \"history\")", async () => {
+    const { transport } = inProcess();
+    const connections = new Set<string>();
+    const cacheStore = createSqliteCacheStore(
+      (connection) => {
+        connections.add(connection);
+        return new RpcSqliteExecutor(transport, { scope: "tenant-h", connection, key: "abcd" });
+      },
+      { encryptedAtRest: true },
+    );
+    expect(connections.has("history")).toBe(true);
+    const factory = new BaseMindooTenantFactory(new PersistentInMemoryStoreFactory(), new NodeCryptoAdapter(), undefined, cacheStore);
+    const tenant = (
+      await factory.createTenant({
+        tenantId: "rpc-tenant-h",
+        adminName: "CN=admin/O=test",
+        adminPassword: "adminpw",
+        userName: "CN=user/O=test",
+        userPassword: "userpw",
+      })
+    ).tenant as any;
+    const old = tenant.cacheManager;
+    if (old.timer) clearTimeout(old.timer);
+    old.disposed = true;
+    tenant.cacheManager = new CacheManager(old.getStore(), { flushIntervalMs: 60000 });
+    const db = await tenant.openDB("deals", { autoIndexing: false });
+    await db.createDocuments(Array.from({ length: 5 }, (_, i) => ({ id: `deal_${i}`, initialValues: { stage: "lead" } })));
+    await db.setHistorySetup({ enabled: true, fields: ["stage"], timeBasis: "author" });
+    const status = await db.updateHistoryIndex();
+    expect(status.state).toBe("ready");
+    expect(status.storage).toBe("sqlite");
+    expect(status.docs).toBe(5);
+    await tenant.disposeCacheManager?.();
+  });
 });
