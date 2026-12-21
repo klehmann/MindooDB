@@ -127,8 +127,8 @@ describe.each([
     const t = tenant as any;
     t.databaseCache.clear();
     t.draftOverlayStores.clear();
-    t.activeDraft = null;
-    t.activeDraftLoaded = false;
+    t.draftInfos = null;
+    t.draftObjects.clear();
   }
 
   async function openLive(dbId = "crm"): Promise<MindooDB> {
@@ -406,6 +406,87 @@ describe.each([
     await openLive();
     const reopened = await again!.openDB("crm");
     expect(await snapshot(reopened)).toEqual(expected);
+  }, 30000);
+
+  it("keeps parallel drafts apart and commits them one after the other", async () => {
+    const live = await openLive();
+    const ids = await seed(live, 6, random(9));
+    const a = await tenant.createDraft!({ label: "agent A" });
+    const b = await tenant.createDraft!({ label: "agent B" });
+    expect(a.id).not.toBe(b.id);
+    const inA = await a.openDB("crm");
+    const inB = await b.openDB("crm");
+    // Both change the same document (different fields) and one of their own.
+    await inA.changeDoc(await inA.getDocument(ids[0]), (d) => {
+      d.getData().stage = "won-in-a";
+    });
+    await inB.changeDoc(await inB.getDocument(ids[0]), (d) => {
+      d.getData().owner = "owner-from-b";
+    });
+    await inB.changeDoc(await inB.getDocument(ids[1]), (d) => {
+      d.getData().stage = "lost-in-b";
+    });
+    const onlyA = await inA.createDocument({ initialValues: { title: "Only A", stage: "lead", amount: 1, owner: "anna" } });
+
+    // Neither sees the other's changes, the live database sees none.
+    expect((await inA.getDocument(ids[0])).getData().owner).not.toBe("owner-from-b");
+    expect((await inB.getDocument(ids[0])).getData().stage).not.toBe("won-in-a");
+    await expect(inB.getDocument(onlyA.getId())).rejects.toThrow();
+    expect((await inA.query!({ filter: v.eq(v.field("stage"), "lost-in-b") })).rows).toEqual([]);
+    expect((await inB.query!({ filter: v.eq(v.field("stage"), "won-in-a") })).rows).toEqual([]);
+    expect((await live.getDocument(ids[0])).getData().stage).not.toBe("won-in-a");
+    expect((await tenant.listDrafts!()).map((info) => info.label)).toEqual(["agent A", "agent B"]);
+
+    // Commit A: the live database and draft B get A's changes.
+    expect((await a.commit()).finished).toBe(true);
+    expect(await tenant.openDraft!(a.id)).toBeNull();
+    await inB.syncStoreChanges();
+    const merged = (await inB.getDocument(ids[0])).getData();
+    expect([merged.stage, merged.owner]).toEqual(["won-in-a", "owner-from-b"]);
+    expect((await inB.getDocument(onlyA.getId())).getData().title).toBe("Only A");
+    expect((await inB.query!({ filter: v.eq(v.field("stage"), "won-in-a") })).rows.map((row) => row.docId)).toEqual([ids[0]]);
+
+    // Commit B on top: both drafts' changes are live.
+    expect((await b.commit()).finished).toBe(true);
+    const final = (await live.getDocument(ids[0])).getData();
+    expect([final.stage, final.owner]).toEqual(["won-in-a", "owner-from-b"]);
+    expect((await live.getDocument(ids[1])).getData().stage).toBe("lost-in-b");
+    expect(await tenant.listDrafts!()).toEqual([]);
+  }, 30000);
+
+  it("purges a document from every draft and keeps several drafts over a restart", async () => {
+    const live = await openLive();
+    const ids = await seed(live, 4, random(10));
+    const drafts = [await tenant.createDraft!({ label: "one" }), await tenant.createDraft!({ label: "two" })];
+    for (const draft of drafts) {
+      const db = await draft.openDB("crm");
+      await db.changeDoc(await db.getDocument(ids[0]), (d) => {
+        d.getData().stage = `stage-${draft.getInfo().label}`;
+      });
+      await db.changeDoc(await db.getDocument(ids[1]), (d) => {
+        d.getData().stage = `kept-${draft.getInfo().label}`;
+      });
+    }
+    await live.purgeDocumentHistory(ids[0]);
+    for (const draft of drafts) {
+      await expect((await draft.openDB("crm")).getDocument(ids[0])).rejects.toThrow();
+    }
+    await restart();
+    const listed = await tenant.listDrafts!();
+    expect(listed.map((info) => [info.id, info.label, info.databases])).toEqual(
+      drafts.map((draft) => [draft.id, draft.getInfo().label, ["crm"]]),
+    );
+    await openLive();
+    for (const draft of drafts) {
+      const reopened = await tenant.openDraft!(draft.id);
+      const db = await reopened!.openDB("crm");
+      expect((await db.getDocument(ids[1])).getData().stage).toBe(`kept-${draft.getInfo().label}`);
+      await expect(db.getDocument(ids[0])).rejects.toThrow();
+    }
+    // startDraft and getActiveDraft give the newest one.
+    expect((await tenant.getActiveDraft!())?.id).toBe(drafts[1].id);
+    await (await tenant.openDraft!(drafts[0].id))!.discard();
+    expect((await tenant.listDrafts!()).map((info) => info.id)).toEqual([drafts[1].id]);
   }, 30000);
 
   it("refuses what would reach beyond the draft", async () => {

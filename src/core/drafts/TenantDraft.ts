@@ -29,7 +29,7 @@ export interface DraftTenantHost {
    */
   dropDraftDB(draftId: string, dbId: string): Promise<void>;
   /** Persist the draft's info (`null`: the draft is gone). */
-  saveDraftInfo(info: MindooDraftInfo | null): Promise<void>;
+  saveDraftInfo(draftId: string, info: MindooDraftInfo | null): Promise<void>;
 }
 
 /** Draft entries of one database, by document. */
@@ -113,7 +113,7 @@ export class TenantDraft implements MindooDraft {
     const db = await this.host.openDraftDB(this.info.id, dbId);
     if (!this.info.databases.includes(dbId)) {
       this.info = { ...this.info, databases: [...this.info.databases, dbId] };
-      await this.host.saveDraftInfo(this.info);
+      await this.host.saveDraftInfo(this.info.id, this.info);
     }
     return db;
   }
@@ -335,6 +335,6 @@ export class TenantDraft implements MindooDraft {
 
   private async finish(): Promise<void> {
     this.finished = true;
-    await this.host.saveDraftInfo(null);
+    await this.host.saveDraftInfo(this.info.id, null);
   }
 }
