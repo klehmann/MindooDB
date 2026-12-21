@@ -156,6 +156,48 @@ export interface HistoryVersion {
    * intermediate states the index does not keep; absent when nothing was merged.
    */
   runFrom?: number;
+  /**
+   * The AI agent behind the version: the attribution of the last agent change
+   * among the changes that started it. Absent for changes made by the user.
+   */
+  agent?: HistoryAgent;
+}
+
+/** What an agent change said about itself (`ChangeAttribution`, without the format version). */
+export interface HistoryAgent {
+  via: string;
+  app?: string;
+  tool?: string;
+  model?: string;
+  runId?: string;
+  confirmed?: boolean;
+}
+
+/**
+ * The changes of one agent run on one document (the run index): every agent
+ * change, whatever field it touched. Without a `runId` each change is a run
+ * of its own.
+ */
+export interface HistoryRunRecord {
+  /** The run's key: its `runId`, or `~<entry id>` for a change without one. */
+  run: string;
+  runId: string | null;
+  /** Time of the first and the last change of the run on this document. */
+  from: number;
+  to: number;
+  /** Signing key (PEM) of the user the agent acted for. */
+  author: string | null;
+  via: string;
+  app?: string;
+  model?: string;
+  /** Tools of the run's changes, in order of first use. */
+  tools: string[];
+  /** Top-level fields the run changed on this document. */
+  fields: string[];
+  /** Number of changes. */
+  entries: number;
+  /** Every change was confirmed by the user before it ran. */
+  confirmed: boolean;
 }
 
 /** The versions of one document, as the index stores them. */
@@ -164,6 +206,8 @@ export interface HistoryDocument {
   /** Decryption key id of the document (purge on key removal). */
   keyId: string | null;
   versions: HistoryVersion[];
+  /** The agent runs on this document (the run index). */
+  runs?: HistoryRunRecord[];
 }
 
 export type HistoryIndexState =

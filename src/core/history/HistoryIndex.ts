@@ -14,7 +14,7 @@
  * time (author or trusted clock) lies before t.
  */
 import type { MaterializationPool } from "../materialize/pool";
-import type { MaterializeEntry, MaterializeResult, MaterializeTask } from "../materialize/materializeCore";
+import type { HistoryEntryAttribution, MaterializeEntry, MaterializeResult, MaterializeTask } from "../materialize/materializeCore";
 import type { ContentAddressedStore, StoreScanCursor } from "../appendonlystores/types";
 import type { StoreEntry, StoreEntryMetadata } from "../types";
 import type { Logger } from "../logging";
@@ -29,6 +29,8 @@ import {
   type HistoryDocument,
   type HistoryIndexStatus,
   type HistoryIndexUpdateOptions,
+  type HistoryAgent,
+  type HistoryRunRecord,
   type HistoryVersion,
   type ResolvedHistoryConfig,
 } from "./types";
@@ -518,8 +520,11 @@ export class HistoryIndex {
           docId: plan.docId,
           entries: inputs,
           keys,
-          history: { fields: this.config!.fields, emitAfter, ...(config.coalesceAgentRuns && until === undefined ? { runIds: true } : {}) },
+          history: { fields: this.config!.fields, emitAfter, ...(until === undefined ? { attribution: true } : {}) },
         },
+        times: inputMetas.map((meta) => this.entryTime(meta, config)),
+        authors: inputMetas.map((meta) => meta.createdByPublicKey),
+        entryIds: inputMetas.map((meta) => meta.id),
       });
     }
     return out;
@@ -565,7 +570,17 @@ export class HistoryIndex {
     }
     for (const id of result.invalidEntryIds) this.host.logger.warn(`History: invalid signature for entry ${id}, skipping`);
     const valuesByIndex = new Map(result.historyStates.map((state) => [state.index, state.values]));
-    const groups = result.historyRunIds ? this.mergeAgentRuns(item.groups, result.historyRunIds) : item.groups;
+    const attributions = result.historyAttributions;
+    const runIds = attributions?.map((attribution) => attribution?.runId ?? null);
+    const groups = runIds && this.config?.coalesceAgentRuns ? this.mergeAgentRuns(item.groups, runIds) : item.groups;
+    /** The agent of a point in time: the last agent change among its entries. */
+    const agentOf = (group: HistoryGroup): HistoryAgent | undefined => {
+      for (let i = group.index; i >= group.firstIndex; i--) {
+        const attribution = attributions?.[i];
+        if (attribution) return toHistoryAgent(attribution);
+      }
+      return undefined;
+    };
     const versions: HistoryVersion[] = [];
     let open: HistoryVersion | null = null;
     let openKey = "";
@@ -584,11 +599,12 @@ export class HistoryIndex {
         open.to = null;
         continue;
       }
-      open = { from: group.time, to: null, values, author: group.author, ...(merged ? { runFrom: group.start } : {}) };
+      const agent = agentOf(group);
+      open = { from: group.time, to: null, values, author: group.author, ...(merged ? { runFrom: group.start } : {}), ...(agent ? { agent } : {}) };
       openKey = key;
       versions.push(open);
     }
-    return { docId: item.plan.docId, keyId: item.plan.keyId, versions };
+    return { docId: item.plan.docId, keyId: item.plan.keyId, versions, runs: attributions ? runRecords(item, attributions) : [] };
   }
 
   /**
@@ -621,6 +637,51 @@ export class HistoryIndex {
   }
 }
 
+function toHistoryAgent(attribution: HistoryEntryAttribution): HistoryAgent {
+  const agent: HistoryAgent = { via: attribution.via };
+  if (attribution.app) agent.app = attribution.app;
+  if (attribution.tool) agent.tool = attribution.tool;
+  if (attribution.model) agent.model = attribution.model;
+  if (attribution.runId) agent.runId = attribution.runId;
+  if (attribution.confirmed) agent.confirmed = true;
+  return agent;
+}
+
+/** The run index records of one document: its agent changes grouped by run. */
+function runRecords(item: PreparedDoc, attributions: Array<HistoryEntryAttribution | null>): HistoryRunRecord[] {
+  const runs = new Map<string, HistoryRunRecord>();
+  attributions.forEach((attribution, i) => {
+    if (!attribution) return;
+    const key = attribution.runId ? attribution.runId : `~${item.entryIds[i]}`;
+    let run = runs.get(key);
+    if (!run) {
+      run = {
+        run: key,
+        runId: attribution.runId ?? null,
+        from: item.times[i],
+        to: item.times[i],
+        author: item.authors[i] ?? null,
+        via: attribution.via,
+        ...(attribution.app ? { app: attribution.app } : {}),
+        ...(attribution.model ? { model: attribution.model } : {}),
+        tools: [],
+        fields: [],
+        entries: 0,
+        confirmed: true,
+      };
+      runs.set(key, run);
+    }
+    run.from = Math.min(run.from, item.times[i]);
+    run.to = Math.max(run.to, item.times[i]);
+    run.entries++;
+    if (attribution.tool && !run.tools.includes(attribution.tool)) run.tools.push(attribution.tool);
+    for (const field of attribution.fields) if (!run.fields.includes(field)) run.fields.push(field);
+    if (!attribution.confirmed) run.confirmed = false;
+  });
+  for (const run of runs.values()) run.fields.sort();
+  return [...runs.values()];
+}
+
 /** A point in time of a document: the entries `firstIndex..index`, valid from `time`. */
 interface HistoryGroup {
   /** Time of the first entry (earlier than `time` when entries were merged). */
@@ -637,5 +698,9 @@ interface HistoryGroup {
 interface PreparedDoc {
   plan: DocPlan;
   task: MaterializeTask;
+  /** Per task entry: its time on the index's clock, author and id. */
+  times: number[];
+  authors: string[];
+  entryIds: string[];
   groups: HistoryGroup[];
 }

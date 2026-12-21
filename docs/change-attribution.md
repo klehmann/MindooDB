@@ -105,6 +105,23 @@ into a single version (`historySetup.coalesceAgentRuns: true`):
 Write one `runId` per agent request (all tool calls of one assistant
 answer), so a run is what a person would call one change.
 
+### Agent activity across a database
+
+The history index also keeps the attribution (see
+[Agent activity](history-index.md#agent-activity-dbagentruns)):
+
+- `db.agentRuns({ range, app, via, docId })`: every agent run, newest first,
+  with the documents, top-level fields and tools it changed, from a run
+  index that sees every agent change on every document (not only the
+  tracked fields).
+- `db.queryHistory({ agent: true })`: the values agents set, each row with
+  its `agent` (via, app, tool, model, runId, confirmed).
+- `db.changeStats({ groupBy: "_agent" | "_app" | "_tool" | "_runId" })`.
+
+It needs an enabled `historySetup` and covers what this device can decrypt.
+For a single document without the index, use `iterateDocumentHistory()` as
+above.
+
 ## Trust model
 
 The signature proves which user key wrote a change. The attribution is that user's runtime stating how the change came about. It is reliable against outsiders (they cannot forge or strip it), but it is a self-declaration of the writer: a modified client could leave it out or set it. Treat it as an honest-runtime label for transparency, not as proof that no agent was involved.

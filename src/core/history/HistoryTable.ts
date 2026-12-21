@@ -12,7 +12,7 @@ import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/Sql
 import { migrateSchema } from "../appendonlystores/sqlite/sqliteSchema";
 import { listCacheIds, type LocalCacheStore } from "../cache/LocalCacheStore";
 import { canonicalJson } from "../query/compareAt";
-import type { HistoryDocument, HistoryVersion } from "./types";
+import type { HistoryAgent, HistoryDocument, HistoryRunRecord, HistoryVersion } from "./types";
 
 /** One field's value over a time span (derived from adjacent versions). */
 export interface HistorySpan {
@@ -29,6 +29,8 @@ export interface HistorySpan {
    * counts read it without a self-join.
    */
   previous?: { from: number; value: unknown } | null;
+  /** The agent behind the change that set the value (from its version). */
+  agent?: HistoryAgent;
 }
 
 /** Sizes of one history key. */
@@ -85,7 +87,7 @@ export function versionsToSpans(fieldCount: number, versions: readonly HistoryVe
         open = null;
       }
       if (!open && value !== undefined) {
-        open = { field, from: version.from, to: null, value, author: version.author, previous: before };
+        open = { field, from: version.from, to: null, value, author: version.author, previous: before, ...(version.agent ? { agent: version.agent } : {}) };
         openKey = key;
         spans.push(open);
       }
@@ -94,6 +96,57 @@ export function versionsToSpans(fieldCount: number, versions: readonly HistoryVe
     if (open) open.to = previousTo ?? null;
   }
   return spans;
+}
+
+/**
+ * Dictionary text of an agent attribution without its run id (few distinct
+ * values: channel, app, tool, model, confirmed); the run id is stored as its
+ * own dictionary number (`r:<runId>`, shared with the run index).
+ */
+export function agentText(agent: HistoryAgent): string {
+  const { runId: _runId, ...label } = agent;
+  return `g:${canonicalJson(label)}`;
+}
+
+/** The agent of a row from its two dictionary numbers. */
+export function decodeAgent(label: unknown, run: unknown, dict: Map<number, string>): HistoryAgent | undefined {
+  if (label === null || label === undefined) return undefined;
+  const agent = JSON.parse((dict.get(Number(label)) ?? "g:{}").slice(2)) as HistoryAgent;
+  if (run !== null && run !== undefined) agent.runId = (dict.get(Number(run)) ?? "r:").slice(2);
+  return agent;
+}
+
+/** The run index row's details (everything but run key, document, times and author). */
+function encodeRunInfo(run: HistoryRunRecord): string {
+  return JSON.stringify({
+    v: run.via,
+    ...(run.app ? { a: run.app } : {}),
+    ...(run.model ? { m: run.model } : {}),
+    t: run.tools,
+    f: run.fields,
+    n: run.entries,
+    ...(run.confirmed ? { c: 1 } : {}),
+  });
+}
+
+/** A run index row back as a record. */
+export function decodeRunInfo(run: string, from: number, to: number, author: string | null, info: string): HistoryRunRecord {
+  const raw = JSON.parse(info) as { v: string; a?: string; m?: string; t: string[]; f: string[]; n: number; c?: number };
+  return {
+    run,
+    // Run keys of changes without a run id start with "~" (`~<entry id>`).
+    runId: run.startsWith("~") ? null : run,
+    from,
+    to,
+    author,
+    via: raw.v,
+    ...(raw.a ? { app: raw.a } : {}),
+    ...(raw.m ? { model: raw.m } : {}),
+    tools: raw.t ?? [],
+    fields: raw.f ?? [],
+    entries: raw.n ?? 0,
+    confirmed: raw.c === 1,
+  };
 }
 
 /** A {@link LocalCacheStore} that also offers a {@link HistoryTable}. */
@@ -161,15 +214,15 @@ export class MemoryHistoryTable implements HistoryTable {
     if (!entry) throw new Error(`History key ${historyKey} was not reset`);
     for (const docId of removeDocIds) entry.docs.delete(docId);
     for (const doc of docs) {
-      if (doc.versions.length === 0) entry.docs.delete(doc.docId);
-      else entry.docs.set(doc.docId, { docId: doc.docId, keyId: doc.keyId, versions: doc.versions.map((v) => ({ ...v, values: v.values.slice() })) });
+      if (doc.versions.length === 0 && (doc.runs?.length ?? 0) === 0) entry.docs.delete(doc.docId);
+      else entry.docs.set(doc.docId, { docId: doc.docId, keyId: doc.keyId, versions: doc.versions.map((v) => ({ ...v, values: v.values.slice() })), runs: (doc.runs ?? []).map((r) => ({ ...r })) });
     }
     entry.metaJson = metaJson;
   }
 
   async readDocument(historyKey: string, docId: string): Promise<HistoryDocument | null> {
     const doc = this.keys.get(historyKey)?.docs.get(docId);
-    return doc ? { docId, keyId: doc.keyId, versions: doc.versions.map((v) => ({ ...v, values: v.values.slice() })) } : null;
+    return doc ? { docId, keyId: doc.keyId, versions: doc.versions.map((v) => ({ ...v, values: v.values.slice() })), runs: (doc.runs ?? []).map((r) => ({ ...r })) } : null;
   }
 
   async readDocuments(historyKey: string, afterDocId: string | null, limit: number): Promise<HistoryDocument[]> {
@@ -184,7 +237,8 @@ export class MemoryHistoryTable implements HistoryTable {
     if (!entry) return;
     for (const [docId, doc] of entry.docs) {
       const kept = doc.versions.filter((version) => version.to === null || version.to > cutoff);
-      if (kept.length === 0) entry.docs.delete(docId);
+      doc.runs = (doc.runs ?? []).filter((run) => run.to > cutoff);
+      if (kept.length === 0 && doc.runs.length === 0) entry.docs.delete(docId);
       else doc.versions = kept;
     }
   }
@@ -273,9 +327,9 @@ export class SqliteHistoryTable implements HistoryTable {
   }
 
   /** Table names, for the SQL of the query path. */
-  get tables(): { field: string; doc: string; dict: string; key: string } {
+  get tables(): { field: string; doc: string; dict: string; key: string; run: string } {
     const p = this.prefix;
-    return { field: `${p}hist_field`, doc: `${p}hist_doc`, dict: `${p}hist_dict`, key: `${p}hist_key` };
+    return { field: `${p}hist_field`, doc: `${p}hist_doc`, dict: `${p}hist_dict`, key: `${p}hist_key`, run: `${p}hist_run` };
   }
 
   versionTable(keyNumber: number): string {
@@ -380,6 +434,51 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
             await executor.exec(`DELETE FROM ${p}hist_key; DELETE FROM ${p}hist_doc; DELETE FROM ${p}hist_field;`);
           },
         },
+        {
+          // Agent attribution per row (`agent`: a dictionary number, NULL for
+          // user changes) and the run index (`hist_run`): start over (a rebuild).
+          version: 4,
+          run: async (executor) => {
+            const tables = await executor.all(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE ?`, [`${p}hist_ver_%`]);
+            for (const row of tables) {
+              const name = String(row.name);
+              if (name.startsWith(`${p}hist_ver_`)) await executor.exec(`DROP TABLE IF EXISTS "${name}"`);
+            }
+            await executor.exec(`
+DELETE FROM ${p}hist_key;
+DELETE FROM ${p}hist_doc;
+DROP TABLE IF EXISTS ${p}hist_field;
+CREATE TABLE ${p}hist_field (
+  f INTEGER NOT NULL,
+  valid_from INTEGER NOT NULL,
+  d INTEGER NOT NULL,
+  valid_to INTEGER,
+  v INTEGER,
+  num REAL,
+  author INTEGER,
+  pv INTEGER,
+  pnum REAL,
+  pdur INTEGER,
+  agent INTEGER,
+  agent_run INTEGER,
+  PRIMARY KEY (f, valid_from, d)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_from);
+CREATE TABLE IF NOT EXISTS ${p}hist_run (
+  k INTEGER NOT NULL,
+  run INTEGER NOT NULL,
+  d INTEGER NOT NULL,
+  started INTEGER NOT NULL,
+  ended INTEGER NOT NULL,
+  author INTEGER,
+  info TEXT NOT NULL,
+  PRIMARY KEY (k, run, d)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ${p}hist_run_ended ON ${p}hist_run (k, ended);
+CREATE INDEX IF NOT EXISTS ${p}hist_run_doc ON ${p}hist_run (d);
+`);
+          },
+        },
       ],
     });
   }
@@ -442,7 +541,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
         const n = Number(row!.n);
         const columns = this.versionColumns(fields.length).map((c) => `${c} ${c.startsWith("n") ? "REAL" : "INTEGER"}`);
         await this.executor.exec(
-          `CREATE TABLE ${this.versionTable(n)} (d INTEGER NOT NULL, valid_from INTEGER NOT NULL, valid_to INTEGER, author INTEGER, run_from INTEGER` +
+          `CREATE TABLE ${this.versionTable(n)} (d INTEGER NOT NULL, valid_from INTEGER NOT NULL, valid_to INTEGER, author INTEGER, run_from INTEGER, agent INTEGER, agent_run INTEGER` +
             (columns.length > 0 ? `, ${columns.join(", ")}` : "") +
             `, PRIMARY KEY (d, valid_from)) WITHOUT ROWID`,
         );
@@ -463,6 +562,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
     const n = Number(row.n);
     await this.executor.run(`DELETE FROM ${p}hist_field WHERE f >= ? AND f < ?`, [n * FIELD_ID_STRIDE, (n + 1) * FIELD_ID_STRIDE]);
     await this.executor.run(`DELETE FROM ${p}hist_doc WHERE k = ?`, [n]);
+    await this.executor.run(`DELETE FROM ${p}hist_run WHERE k = ?`, [n]);
     await this.executor.exec(`DROP TABLE IF EXISTS ${this.versionTable(n)}`);
     await this.executor.run(`DELETE FROM ${p}hist_key WHERE n = ?`, [n]);
   }
@@ -543,7 +643,15 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
         }
         if (span.author) texts.add(`a:${span.author}`);
       }
+      for (const run of doc.runs ?? []) {
+        texts.add(`r:${run.run}`);
+        if (run.author) texts.add(`a:${run.author}`);
+      }
       for (const version of doc.versions) {
+        if (version.agent) {
+          texts.add(agentText(version.agent));
+          if (version.agent.runId) texts.add(`r:${version.agent.runId}`);
+        }
         if (version.author) texts.add(`a:${version.author}`);
         for (const value of version.values) {
           const [, text] = SqliteHistoryTable.encodeValue(value);
@@ -563,14 +671,18 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
           const list = chunk.map(() => "?").join(", ");
           await this.executor.run(`DELETE FROM ${p}hist_field WHERE d IN (${list})`, chunk);
           await this.executor.run(`DELETE FROM ${verTable} WHERE d IN (${list})`, chunk);
+          await this.executor.run(`DELETE FROM ${p}hist_run WHERE d IN (${list})`, chunk);
         }
         for (const docId of removeDocIds) {
-          if (docs.some((doc) => doc.docId === docId && doc.versions.length > 0)) continue;
+          if (docs.some((doc) => doc.docId === docId && (doc.versions.length > 0 || (doc.runs?.length ?? 0) > 0))) continue;
           await this.executor.run(`DELETE FROM ${p}hist_doc WHERE k = ? AND doc_id = ?`, [info.n, docId]);
         }
         const author = (pem: string | null) => (pem ? this.dictCache.get(`a:${pem}`)! : null);
         const fieldRows: SqliteValue[][] = [];
         const versionRows: SqliteValue[][] = [];
+        const runRows: SqliteValue[][] = [];
+        const agent = (value: HistoryAgent | undefined) => (value ? this.dictCache.get(agentText(value))! : null);
+        const agentRun = (value: HistoryAgent | undefined) => (value?.runId ? this.dictCache.get(`r:${value.runId}`)! : null);
         for (const { doc, spans } of prepared) {
           const d = docNumbers.get(doc.docId)!;
           for (const span of spans) {
@@ -588,19 +700,25 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
               ptext === null ? null : this.dictCache.get(ptext)!,
               pnum,
               before ? span.from - before.from : null,
+              agent(span.agent),
+              agentRun(span.agent),
             ]);
           }
           for (const version of doc.versions) {
-            const row: SqliteValue[] = [d, version.from, version.to, author(version.author), version.runFrom ?? null];
+            const row: SqliteValue[] = [d, version.from, version.to, author(version.author), version.runFrom ?? null, agent(version.agent), agentRun(version.agent)];
             for (let i = 0; i < fieldCount; i++) {
               const [num, text] = SqliteHistoryTable.encodeValue(version.values[i]);
               row.push(num, text === null ? null : this.dictCache.get(text)!);
             }
             versionRows.push(row);
           }
+          for (const run of doc.runs ?? []) {
+            runRows.push([info.n, this.dictCache.get(`r:${run.run}`)!, d, run.from, run.to, author(run.author), encodeRunInfo(run)]);
+          }
         }
-        await this.insertRows(`${p}hist_field (f, valid_from, d, valid_to, v, num, author, pv, pnum, pdur)`, 10, fieldRows);
-        const columns = ["d", "valid_from", "valid_to", "author", "run_from", ...this.versionColumns(fieldCount)];
+        await this.insertRows(`${p}hist_field (f, valid_from, d, valid_to, v, num, author, pv, pnum, pdur, agent, agent_run)`, 12, fieldRows);
+        await this.insertRows(`${p}hist_run (k, run, d, started, ended, author, info)`, 7, runRows);
+        const columns = ["d", "valid_from", "valid_to", "author", "run_from", "agent", "agent_run", ...this.versionColumns(fieldCount)];
         await this.insertRows(`${verTable} (${columns.join(", ")})`, columns.length, versionRows);
         await this.executor.run(`UPDATE ${p}hist_key SET meta_json = ? WHERE n = ?`, [metaJson, info.n]);
       }),
@@ -629,7 +747,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
       );
       for (const row of rows) out.set(String(row.doc_id), Number(row.n));
     }
-    const create = docs.filter((doc) => doc.versions.length > 0 && !out.has(doc.docId));
+    const create = docs.filter((doc) => (doc.versions.length > 0 || (doc.runs?.length ?? 0) > 0) && !out.has(doc.docId));
     for (let i = 0; i < create.length; i += 300) {
       const chunk = create.slice(i, i + 300);
       await this.executor.run(
@@ -644,7 +762,7 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
     }
     for (const doc of docs) {
       const n = out.get(doc.docId);
-      if (n !== undefined && doc.versions.length > 0) {
+      if (n !== undefined && (doc.versions.length > 0 || (doc.runs?.length ?? 0) > 0)) {
         await this.executor.run(`UPDATE ${p}hist_doc SET key_id = ? WHERE n = ?`, [doc.keyId, n]);
       }
     }
@@ -698,6 +816,8 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
     const ids = new Set<number>();
     for (const row of rows) {
       if (row.author !== null) ids.add(Number(row.author));
+      if (row.agent !== null && row.agent !== undefined) ids.add(Number(row.agent));
+      if (row.agent_run !== null && row.agent_run !== undefined) ids.add(Number(row.agent_run));
       for (let i = 0; i < info.fields.length; i++) if (row[`v${i}`] !== null) ids.add(Number(row[`v${i}`]));
     }
     const dict = await this.dictLookup(ids);
@@ -711,12 +831,40 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
         author: row.author === null ? null : (dict.get(Number(row.author)) ?? "a:").slice(2),
         values: info.fields.map((_, i) => this.decode(row[`n${i}`], row[`v${i}`], dict)),
         ...(row.run_from === null || row.run_from === undefined ? {} : { runFrom: Number(row.run_from) }),
+        ...(row.agent === null || row.agent === undefined ? {} : { agent: decodeAgent(row.agent, row.agent_run, dict)! }),
       });
+    }
+    // The documents' agent runs (run index).
+    const runRows: Record<string, unknown>[] = [];
+    for (let i = 0; i < numbers.length; i += 400) {
+      const chunk = numbers.slice(i, i + 400);
+      runRows.push(
+        ...(await this.executor.all(
+          `SELECT run, d, started, ended, author, info FROM ${this.prefix}hist_run WHERE k = ? AND d IN (${chunk.map(() => "?").join(", ")}) ORDER BY started`,
+          [info.n, ...chunk],
+        )),
+      );
+    }
+    const runDict = await this.dictLookup(runRows.flatMap((row) => [Number(row.run), ...(row.author === null ? [] : [Number(row.author)])]));
+    const runsByDoc = new Map<number, HistoryRunRecord[]>();
+    for (const row of runRows) {
+      let list = runsByDoc.get(Number(row.d));
+      if (!list) runsByDoc.set(Number(row.d), (list = []));
+      list.push(
+        decodeRunInfo(
+          (runDict.get(Number(row.run)) ?? "r:").slice(2),
+          Number(row.started),
+          Number(row.ended),
+          row.author === null ? null : (runDict.get(Number(row.author)) ?? "a:").slice(2),
+          String(row.info),
+        ),
+      );
     }
     return docs.map((doc) => ({
       docId: String(doc.doc_id),
       keyId: doc.key_id === null ? null : String(doc.key_id),
       versions: byDoc.get(Number(doc.n)) ?? [],
+      runs: runsByDoc.get(Number(doc.n)) ?? [],
     }));
   }
 
@@ -753,8 +901,10 @@ CREATE INDEX IF NOT EXISTS ${p}hist_field_doc ON ${p}hist_field (d, f, valid_fro
           [info.n * FIELD_ID_STRIDE, (info.n + 1) * FIELD_ID_STRIDE, cutoff],
         );
         await this.executor.run(`DELETE FROM ${this.versionTable(info.n)} WHERE valid_to IS NOT NULL AND valid_to <= ?`, [cutoff]);
+        await this.executor.run(`DELETE FROM ${this.prefix}hist_run WHERE k = ? AND ended <= ?`, [info.n, cutoff]);
         await this.executor.run(
-          `DELETE FROM ${this.prefix}hist_doc WHERE k = ? AND NOT EXISTS (SELECT 1 FROM ${this.versionTable(info.n)} v WHERE v.d = ${this.prefix}hist_doc.n)`,
+          `DELETE FROM ${this.prefix}hist_doc WHERE k = ? AND NOT EXISTS (SELECT 1 FROM ${this.versionTable(info.n)} v WHERE v.d = ${this.prefix}hist_doc.n)
+             AND NOT EXISTS (SELECT 1 FROM ${this.prefix}hist_run r WHERE r.d = ${this.prefix}hist_doc.n)`,
           [info.n],
         );
       }),
