@@ -40,6 +40,9 @@ const rules: ActivityRules = {
 - When several rules match, the first one wins. `mergeActivityRules(owner, ...components)` puts the rules of the app that owns the database first.
 - The summary must contain the fields the rules use (`activityRuleFields(rules)`). Top-level scalars are in it by default. A nested path such as `deal.status` is only there when the database's summary setup includes it (`setSummarySetup({ include: ["deal.status"] })`), and the rules use the same dotted name.
 
+In a [draft](drafts.md), `createMindooDBActivitySource(draftDb)` reads only
+the draft's own entries: the feed then lists what the draft changed.
+
 ## Storage
 
 `ActivityTable` has two implementations:

@@ -21,6 +21,7 @@ import { InMemoryContentAddressedStore } from "../core/appendonlystores/InMemory
 import { InMemoryLocalCacheStore } from "../core/cache/LocalCacheStore";
 import { CacheManager } from "../core/cache/CacheManager";
 import { SqliteSummaryTable, withSummaryTable } from "../core/cache/SummaryTable";
+import { SqliteFulltextTable, withFulltextTable } from "../core/cache/FulltextTable";
 import { StoreKind, type ContentAddressedStoreFactory, type CreateStoreResult, type MindooDB, type OpenStoreOptions } from "../core/types";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 import { NodeMaterializationPool } from "../node/materialize/NodeMaterializationPool";
@@ -102,7 +103,10 @@ async function median(runs: number, work: () => Promise<unknown>): Promise<numbe
       new PersistentInMemoryStoreFactory(),
       crypto,
       new MindooLogger(LogLevel.ERROR, "bench", true),
-      withSummaryTable(new InMemoryLocalCacheStore(), new SqliteSummaryTable(recording(createNodeSqliteExecutor(sqlite)))),
+      withFulltextTable(
+        withSummaryTable(new InMemoryLocalCacheStore(), new SqliteSummaryTable(recording(createNodeSqliteExecutor(sqlite)))),
+        new SqliteFulltextTable(createNodeSqliteExecutor(sqlite)),
+      ),
     );
     const { tenant } = await factory.createTenant({
       tenantId: "draft-bench",
@@ -145,17 +149,25 @@ async function median(runs: number, work: () => Promise<unknown>): Promise<numbe
       started = performance.now();
       await live.query!({ limit: 1 });
       log(`live: summary built in ${((performance.now() - started) / 1000).toFixed(1)} s`);
+      await live.setFulltextSetup!({ enabled: true, include: ["title"] } as any);
+      started = performance.now();
+      await live.searchText!("deal");
+      log(`live: full-text index built in ${((performance.now() - started) / 1000).toFixed(1)} s`);
       const ids = [...(await live.getAllDocumentIds())];
 
       const queries = {
         aggregate: (db: MindooDB) => db.aggregate!({ groupBy: ["stage"], totals: { sum: { field: "amount", op: "sum" } } } as any),
         page: (db: MindooDB) => db.query!({ filter: v.eq(v.field("stage"), "won"), sortBy: [{ field: "amount", direction: "descending" }], limit: 50 }),
         count: (db: MindooDB) => db.query!({ filter: v.gt(v.field("amount"), 50000), limit: 0 }),
+        search: (db: MindooDB) => db.searchText!("deal 4711", { limit: 20 }),
+        textQuery: (db: MindooDB) => db.query!({ text: { query: "deal" }, filter: v.eq(v.field("stage"), "won"), limit: 50 } as any),
       };
       const liveTimes = {
         aggregate: await median(7, () => queries.aggregate(live)),
         page: await median(7, () => queries.page(live)),
         count: await median(7, () => queries.count(live)),
+        search: await median(7, () => queries.search(live)),
+        textQuery: await median(7, () => queries.textQuery(live)),
       };
       log(`live queries (ms): ${JSON.stringify(liveTimes)}`);
 
@@ -174,7 +186,7 @@ async function median(runs: number, work: () => Promise<unknown>): Promise<numbe
         let changed = 0;
         for (let i = 0; i < ids.length && changed < n; i += step, changed++) {
           const doc = await inDraft.getDocument(ids[i]);
-          await inDraft.applyDocumentUpdate!(doc, { set: { stage: "won", amount: 100 + changed } }, {
+          await inDraft.applyDocumentUpdate!(doc, { set: { stage: "won", amount: 100 + changed, title: `Deal ${4711 + changed} renamed` } }, {
             attribution: { kind: "agent", via: "webmcp", tool: "deal_update", runId: "bench" },
           });
         }
@@ -186,6 +198,8 @@ async function median(runs: number, work: () => Promise<unknown>): Promise<numbe
           aggregate: await median(7, () => queries.aggregate(inDraft)),
           page: await median(7, () => queries.page(inDraft)),
           count: await median(7, () => queries.count(inDraft)),
+          search: await median(7, () => queries.search(inDraft)),
+          textQuery: await median(7, () => queries.textQuery(inDraft)),
         };
         const rows = Number((sqlite.prepare("SELECT count(*) AS n FROM summary_row WHERE summary_key LIKE ?").get(`%/draft/${draft.id}/summary`) as { n: number }).n);
         log(
