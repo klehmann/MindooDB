@@ -4,10 +4,15 @@ import type { ActivityFieldReader } from "./summaryRuleClassifier";
 
 /**
  * The store of `db` as an {@link ActivitySource}: metadata scan in receipt
- * order, and the tenant's KeyBag for what the reader may see.
+ * order, and the tenant's KeyBag for what the reader may see. For a
+ * database opened in a draft, the draft's entries only (a feed of what the
+ * draft changed; classified against the draft's summary).
  */
 export function createMindooDBActivitySource(db: MindooDB): ActivitySource {
-  const store = db.getStore();
+  // A draft's instance (docs/drafts.md): its feed shows what the draft changed,
+  // so it reads the draft's own entries (the overlay), not the live ones.
+  const draft = (db as { getDraftContext?: () => { overlayDocStore: ReturnType<MindooDB["getStore"]>; liveDb: unknown } | null }).getDraftContext?.();
+  const store = draft ? draft.overlayDocStore : db.getStore();
   const tenant = db.getTenant();
   if (typeof store.scanEntriesSince !== "function") {
     throw new Error(`The store of database "${store.getId()}" cannot scan its entries.`);
@@ -16,6 +21,8 @@ export function createMindooDBActivitySource(db: MindooDB): ActivitySource {
     scan: (cursor, limit) => store.scanEntriesSince!(cursor, limit),
     epoch: async () => (store.getStoreHead ? (await store.getStoreHead()).epoch : null),
     hasKey: async (keyId) => (tenant.hasDecryptionKey ? tenant.hasDecryptionKey(keyId) : keyId === "default"),
+    // Before the draft changed a document, it had the live values.
+    ...(draft ? { baselineFields: createSummaryFieldReader(draft.liveDb as MindooDB) } : {}),
   };
 }
 

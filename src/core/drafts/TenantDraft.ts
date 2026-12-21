@@ -14,6 +14,7 @@ import type {
 import { DocumentDeletedError, DocumentNotFoundError } from "../errors";
 import { scanAllMetadata } from "./DraftDatabaseContext";
 import { DraftSummaryStore } from "./DraftSummaryStore";
+import { DraftFullTextIndex } from "./DraftFullTextIndex";
 
 /** What a draft needs from its tenant (BaseMindooTenant implements it). */
 export interface DraftTenantHost {
@@ -270,6 +271,10 @@ export class TenantDraft implements MindooDraft {
     const summary = (draftDb as { summaryStoreIfOpen?: () => unknown }).summaryStoreIfOpen?.();
     if (summary instanceof DraftSummaryStore) {
       await summary.forget(docIds);
+    }
+    const fulltext = (draftDb as { fulltextIndexIfOpen?: () => unknown }).fulltextIndexIfOpen?.();
+    if (fulltext instanceof DraftFullTextIndex) {
+      await fulltext.forget(docIds);
     }
     if (refresh) {
       for (const docId of docIds) await draftDb.refreshDocumentFromStore(docId);

@@ -288,6 +288,7 @@ import type { ICacheable } from "./cache/CacheManager";
 import type { CacheManager } from "./cache/CacheManager";
 import { DocumentSummaryStore } from "./indexing/summary/DocumentSummaryStore";
 import { DraftSummaryStore } from "./drafts/DraftSummaryStore";
+import { DraftFullTextIndex } from "./drafts/DraftFullTextIndex";
 import { DraftNotAllowedError, type DraftDatabaseContext } from "./drafts/DraftDatabaseContext";
 import type { SummaryConfig } from "./indexing/summary/types";
 import {
@@ -2154,7 +2155,7 @@ export class BaseMindooDB implements MindooDB {
     const cacheables: ICacheable[] = [
       this as unknown as ICacheable,
       ...(summaryCacheable ? [summaryCacheable] : []),
-      ...(this.fulltextIndex ? [this.fulltextIndex] : []),
+      ...(this.fulltextCacheable() ? [this.fulltextCacheable()!] : []),
       ...this.filingIndexes,
     ];
     for (const cacheable of cacheables) {
@@ -2189,8 +2190,9 @@ export class BaseMindooDB implements MindooDB {
     if (summaryCacheable) {
       void cacheManager.deregister(summaryCacheable);
     }
-    if (this.fulltextIndex) {
-      void cacheManager.deregister(this.fulltextIndex);
+    const fulltextCacheable = this.fulltextCacheable();
+    if (fulltextCacheable) {
+      void cacheManager.deregister(fulltextCacheable);
     }
     this.cacheManager = null;
   }
@@ -2263,6 +2265,37 @@ export class BaseMindooDB implements MindooDB {
   /** The summary store if one was created (without creating one). @internal */
   summaryStoreIfOpen(): DocumentSummaryStore | null {
     return this.summaryStore;
+  }
+
+  /**
+   * A draft's full-text index: the live database's for the documents the
+   * draft did not change, its own for those it changed (see DraftFullTextIndex).
+   */
+  private createDraftFullTextIndex(config?: FulltextConfig): DraftFullTextIndex {
+    const draft = this.draft!;
+    const live = draft.liveDb as BaseMindooDB;
+    const base = live.getFullTextIndex(config);
+    const inner = new DocumentFullTextIndex(
+      this as unknown as MindooDB,
+      config ?? (base.isConfigExplicit() ? base.getConfig() : undefined),
+      {
+        getAttachmentExtractors: () => live.attachmentTextExtractors,
+        docFilter: (docId) => draft.touched.has(docId),
+      },
+    );
+    return new DraftFullTextIndex(base, inner, draft.touched);
+  }
+
+  /** The full-text index if one was created (without creating one). @internal */
+  fulltextIndexIfOpen(): DocumentFullTextIndex | null {
+    return this.fulltextIndex;
+  }
+
+  /** The cacheable of the full-text index (a draft's own index, see DraftFullTextIndex). */
+  private fulltextCacheable(): ICacheable | null {
+    const index = this.fulltextIndex as unknown;
+    if (!index) return null;
+    return index instanceof DraftFullTextIndex ? index.getInnerIndex() : (index as ICacheable);
   }
 
   /** The cacheable of the summary (a draft's own summary, see DraftSummaryStore). */
@@ -2622,15 +2655,16 @@ export class BaseMindooDB implements MindooDB {
    * {@link searchText} throws.
    */
   getFullTextIndex(config?: FulltextConfig): DocumentFullTextIndex {
-    this.assertNotDraft("getFullTextIndex");
     if (!this.fulltextIndex) {
-      this.fulltextIndex = new DocumentFullTextIndex(
-        this as unknown as MindooDB,
-        config,
-        {
-          getAttachmentExtractors: () => this.attachmentTextExtractors,
-        },
-      );
+      this.fulltextIndex = this.draft
+        ? (this.createDraftFullTextIndex(config) as unknown as DocumentFullTextIndex)
+        : new DocumentFullTextIndex(
+            this as unknown as MindooDB,
+            config,
+            {
+              getAttachmentExtractors: () => this.attachmentTextExtractors,
+            },
+          );
       if (this.cacheManager) {
         this.fulltextIndex.attachCache(
           this.cacheManager,
@@ -2786,7 +2820,6 @@ export class BaseMindooDB implements MindooDB {
     query: string,
     options?: FulltextSearchOptions,
   ): Promise<FulltextSearchResult> {
-    this.assertNotDraft("searchText");
     return this.getFullTextIndex().search(query, options);
   }
 

@@ -22,6 +22,12 @@ export interface ActivitySource {
   epoch?(): Promise<string | null>;
   /** Whether the reader holds the key an entry is encrypted with. */
   hasKey(decryptionKeyId: string): Promise<boolean>;
+  /**
+   * Field values of subjects this feed has not seen yet, as they were before
+   * its first entry (a draft's feed: the live values). Business events
+   * (`when: { from, to }`) compare against them.
+   */
+  baselineFields?(subjectDocIds: readonly string[]): Promise<Map<string, Record<string, unknown>>>;
 }
 
 export interface ActivityIndexOptions {
@@ -306,6 +312,10 @@ export class ActivityIndex {
     const previousFields = subjects.length
       ? await this.table.readSubjectFields(this.feedKey, subjects)
       : new Map<string, Record<string, unknown>>();
+    const unseen = this.source.baselineFields ? subjects.filter((id) => !previousFields.has(id)) : [];
+    if (unseen.length) {
+      for (const [docId, fields] of await this.source.baselineFields!(unseen)) previousFields.set(docId, fields);
+    }
 
     // Which event earlier entries (the parents of this page's entries) belong to.
     const owners = new Map<string, string>();
