@@ -30,6 +30,8 @@ import { createNodeSqliteExecutor } from "../node/appendonlystores/sqlite/NodeSq
 import { setSummarySqlMinEntries } from "../core/query/executeQuery";
 import { createViewLanguage } from "../core/expressions";
 import { MindooLogger, LogLevel } from "../core/logging";
+import { ColumnSorting, TotalMode, VirtualViewColumn, VirtualViewFactory } from "../core/indexing/virtualviews";
+import { SqlViewIndex } from "../core/indexing/virtualviews/sql/SqlViewIndex";
 
 const RUN = process.env.BENCH_DRAFT === "1";
 const DEALS = Number(process.env.BENCH_DEALS ?? 5000);
@@ -171,6 +173,22 @@ async function median(runs: number, work: () => Promise<unknown>): Promise<numbe
       };
       log(`live queries (ms): ${JSON.stringify(liveTimes)}`);
 
+      // A view kept in SQLite (category stage, sorted by title, sum of amount).
+      const viewSql = createNodeSqliteExecutor(sqlite);
+      const buildView = async (db: MindooDB) => {
+        const builder = VirtualViewFactory.createView();
+        builder.addColumn(VirtualViewColumn.category("stage", { sorting: ColumnSorting.ASCENDING }));
+        builder.addColumn(VirtualViewColumn.sorted("title", ColumnSorting.ASCENDING));
+        builder.addColumn(VirtualViewColumn.total("amount", TotalMode.SUM));
+        return builder.withDB("crm", db).build();
+      };
+      started = performance.now();
+      const liveView = await buildView(live);
+      await liveView.useSqlStorage(viewSql, "deals", "v1");
+      await liveView.update();
+      await liveView.sqlSettled();
+      log(`live: SQL view built in ${((performance.now() - started) / 1000).toFixed(1)} s`);
+
       for (const touched of TOUCHED) {
         const n = Math.min(touched, ids.length);
         started = performance.now();
@@ -208,6 +226,18 @@ async function median(runs: number, work: () => Promise<unknown>): Promise<numbe
             `draft rows ${rows}`,
         );
         log(`draft ${changed} docs queries (ms): ${JSON.stringify(draftTimes)}`);
+        started = performance.now();
+        const draftView = await buildView(inDraft);
+        await draftView.useSqlStorage(viewSql, SqlViewIndex.draftViewId("deals", draft.id), "v1", { copyFrom: "deals" });
+        const copyMs = performance.now() - started;
+        let applied = 0;
+        draftView.onDidUpdate((stats) => {
+          applied += stats.addedCount + stats.removedCount;
+        });
+        started = performance.now();
+        await draftView.update();
+        await draftView.sqlSettled();
+        log(`draft ${changed} docs: SQL view copy ${copyMs.toFixed(0)} ms, then ${(performance.now() - started).toFixed(0)} ms for ${applied} row changes`);
         for (const [statement, params] of overlayStatements) {
           const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${statement}`).all(...(params as any[])) as Array<{ detail: string }>;
           log(`PLAN ${statement.slice(0, 400)}\n  ${plan.map((row) => row.detail).join("\n  ")}`);

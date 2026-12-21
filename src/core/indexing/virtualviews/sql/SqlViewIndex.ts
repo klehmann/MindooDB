@@ -18,7 +18,7 @@
  * the view with keyset queries. Positions ("1.2.3") are counted on demand.
  */
 import type { SqliteExecutor } from "../../../appendonlystores/sqlite/SqliteDriver";
-import { computeViewRows, viewRowTotals, type ViewRowLayout } from "../viewRows";
+import { computeViewRows, viewRowLayout, viewRowTotals, type ViewRowLayout } from "../viewRows";
 
 export const SQL_VIEW_TABLES = {
   row: "mdb_view_row",
@@ -208,6 +208,66 @@ export class SqlViewIndex {
     await this.sql.run(`DELETE FROM ${SQL_VIEW_TABLES.meta} WHERE view_id = ?`, [this.countsCheckedId()]);
     this.generation++;
     this.initialized = false;
+  }
+
+  /**
+   * Copy the stored view `sourceViewId` (rows, categories, documents and
+   * the providers' state) into this one, when this one holds nothing yet.
+   * A draft's view starts this way from the live view (docs/drafts.md): the
+   * copy then follows the draft incrementally instead of being built from
+   * every document. Returns whether it copied.
+   */
+  async copyFrom(sourceViewId: string): Promise<boolean> {
+    await this.init();
+    const t = SQL_VIEW_TABLES;
+    if (sourceViewId === this.viewId) return false;
+    const own = await this.sql.get(`SELECT state FROM ${t.meta} WHERE view_id = ?`, [this.viewId]);
+    if (own) return false;
+    const source = await this.sql.get(`SELECT state FROM ${t.meta} WHERE view_id = ?`, [sourceViewId]);
+    if (!source) return false;
+    await this.sql.exec("BEGIN IMMEDIATE");
+    try {
+      for (const table of [t.row, t.cat, t.doc]) {
+        await this.sql.run(`DELETE FROM ${table} WHERE view_id = ?`, [this.viewId]);
+      }
+      await this.sql.run(
+        `INSERT INTO ${t.row} (view_id, cat_key, sort_key, origin, doc_id, cols, key_id) ` +
+          `SELECT ?, cat_key, sort_key, origin, doc_id, cols, key_id FROM ${t.row} WHERE view_id = ?`,
+        [this.viewId, sourceViewId],
+      );
+      await this.sql.run(
+        `INSERT INTO ${t.cat} (view_id, cat_key, parent_key, level, cat_id, value, col, indent, child_cat_count, ` +
+          `child_doc_count, descendant_cat_count, descendant_doc_count, totals) ` +
+          `SELECT ?, cat_key, parent_key, level, cat_id, value, col, indent, child_cat_count, child_doc_count, ` +
+          `descendant_cat_count, descendant_doc_count, totals FROM ${t.cat} WHERE view_id = ?`,
+        [this.viewId, sourceViewId],
+      );
+      await this.sql.run(
+        `INSERT INTO ${t.doc} (view_id, origin, doc_id, rows, totals) SELECT ?, origin, doc_id, rows, totals FROM ${t.doc} WHERE view_id = ?`,
+        [this.viewId, sourceViewId],
+      );
+      await this.sql.run(`INSERT OR REPLACE INTO ${t.meta} (view_id, state) VALUES (?, ?)`, [this.viewId, String(source.state)]);
+      await this.sql.run(`INSERT OR REPLACE INTO ${t.meta} (view_id, state) VALUES (?, ?)`, [this.countsCheckedId(), "1"]);
+      await this.sql.exec("COMMIT");
+    } catch (error) {
+      await this.sql.exec("ROLLBACK").catch(() => {});
+      throw error;
+    }
+    this.generation++;
+    return true;
+  }
+
+  /** The id of a view's copy in a draft (see copyFrom and dropDraftViews). */
+  static draftViewId(viewId: string, draftId: string): string {
+    return `${viewId}@draft:${draftId}`;
+  }
+
+  /** Drop every view copy of a draft (after the draft was committed or discarded). */
+  static async dropDraftViews(sql: SqliteExecutor, draftId: string): Promise<number> {
+    const suffix = `@draft:${draftId}`;
+    const ids = (await SqlViewIndex.listViewIds(sql)).filter((id) => id.endsWith(suffix));
+    for (const id of ids) await new SqlViewIndex(sql, id, viewRowLayout([], "root")).drop();
+    return ids.length;
   }
 
   /**
