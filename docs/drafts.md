@@ -22,9 +22,6 @@ leaving the device.
   documents it changed, and reads combine them with the live database's
   rows (see [Indexes in a draft](#indexes-in-a-draft)).
 
-The concept behind this (German) is
-`konzepte/mindoodb-entwurfsmodus-konzept.md` in the workspace.
-
 ## Using a draft
 
 ```typescript
