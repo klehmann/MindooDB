@@ -3392,7 +3392,6 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       ...(policy.llm.defaultEndpoint ? { defaultEndpoint: policy.llm.defaultEndpoint } : {}),
       ...(policy.llm.denyUse !== undefined ? { denyUse: policy.llm.denyUse } : {}),
       ...(policy.llm.voice ? { voice: copyVoicePolicy(policy.llm.voice) } : {}),
-      ...(policy.llm.agentDrafts !== undefined ? { agentDrafts: policy.llm.agentDrafts } : {}),
     };
   }
 
