@@ -150,6 +150,9 @@ export function parseLlmEndpointPolicy(value: unknown): LlmEndpointPolicy | unde
   if (voice) {
     result.voice = voice;
   }
+  if (typeof raw.agentDrafts === "boolean") {
+    result.agentDrafts = raw.agentDrafts;
+  }
   return result;
 }
 
