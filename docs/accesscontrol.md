@@ -1160,6 +1160,8 @@ llm?: {
     /** Baseline for llm_voice rules (like denyUse for llm_use). */
     denyUse?: boolean;
   };
+  /** Collect AI agents' changes in drafts for review (default true). */
+  agentDrafts?: boolean;
 }
 ```
 
@@ -1236,6 +1238,14 @@ admin decide that separately:
   read leniently (malformed entries dropped). Client-enforced like the rest of
   the block; older clients ignore it, older MindooDB versions refuse to write it
   (unknown field `llm.voice`).
+
+**Agent changes as drafts (`llm.agentDrafts`).** Clients such as Haven collect
+the changes an AI agent makes to this tenant's data in a draft of the agent's
+own ([drafts](drafts.md)), so the user reviews them before they become live and
+reach other members. `agentDrafts: false` turns that off for the tenant: agents
+then write live, like the user. Absent means on. Client-enforced like the rest
+of the block; older clients ignore it, older MindooDB versions refuse to write
+it (unknown field `llm.agentDrafts`).
 
 ### 6.9a Media gateway for calls (`media`)
 

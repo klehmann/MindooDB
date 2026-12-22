@@ -90,6 +90,13 @@ describe("parseLlmEndpointPolicy / validateLlmEndpointPolicy", () => {
     expect(() => validateLlmEndpointPolicy({ denyUse: 1 })).toThrow(/denyUse must be a boolean/);
   });
 
+  it("parses and validates agentDrafts", () => {
+    expect(parseLlmEndpointPolicy({ agentDrafts: false })).toEqual({ agentDrafts: false });
+    expect(parseLlmEndpointPolicy({ agentDrafts: "no" })).toEqual({});
+    expect(() => validateLlmEndpointPolicy({ agentDrafts: false })).not.toThrow();
+    expect(() => validateLlmEndpointPolicy({ agentDrafts: 0 })).toThrow(/agentDrafts must be a boolean/);
+  });
+
   it("parses the voice part leniently and keeps it in the llm block", () => {
     expect(
       parseLlmEndpointPolicy({
@@ -240,6 +247,8 @@ describe("tenant LLM endpoint policy (directory round trip)", () => {
     expect(await d.getLlmEndpointPolicy()).toEqual({});
     await d.setDefaultAccessPolicy({ llm: { allowedEndpoints: ["*"] } }, admin.userSigningKeyPair.privateKey, adminPassword);
     expect(await d.getLlmEndpointPolicy()).toEqual({ allowedEndpoints: ["*"] });
+    await d.setDefaultAccessPolicy({ llm: { agentDrafts: false } }, admin.userSigningKeyPair.privateKey, adminPassword);
+    expect(await d.getLlmEndpointPolicy()).toEqual({ agentDrafts: false });
   }, 90000);
 
   it("is tenant-level only and applies even with the master switch on (as new tenants have it)", async () => {
