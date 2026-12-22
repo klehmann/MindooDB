@@ -94,7 +94,7 @@ export interface FulltextConfig {
 
   /**
    * Do not index a database with more documents than this on devices that
-   * keep the index in memory (no SQLite, e.g. a web browser). There the
+   * keep the index in memory (no SQLite, e.g. a browser without OPFS). There the
    * index counts as disabled: `isEnabled()` is `false` and a `text` clause
    * fails with `fulltext-not-enabled`. Devices with SQLite ignore the
    * limit. All documents of the database count, not only indexed ones.
