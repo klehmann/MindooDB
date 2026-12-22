@@ -53,7 +53,7 @@ const index = db.getFullTextIndex({ enabled: true, include: ["body", "meta.notes
 | `attachments`   | `false`   | Extract and index attachment text through registered `AttachmentTextExtractor`s (indexed under the synthetic `_attachments` field).            |
 | `language`      | `"und"`   | BCP-47 tag steering the tokenizer (`Intl.Segmenter` locale). Changing it rebuilds the index.                                                   |
 | `maxFieldBytes` | `256 KiB` | Per-field cap for extracted text. Longer values are truncated, not skipped.                                                                    |
-| `maxMemoryDocuments` | `0` | On devices that keep the index in memory (no SQLite, e.g. a web browser): do not index a database with more documents than this. `0`: no limit. |
+| `maxMemoryDocuments` | `0` | On devices that keep the index in memory (no SQLite): do not index a database with more documents than this. `0`: no limit. |
 
 Because `fulltextSetup` lives in the ordinary `dbsetup` document, the
 configuration **syncs across replicas**: enabling full-text on one device
@@ -88,7 +88,8 @@ anyway, so all field types are searchable without extra configuration:
 
 ### Large databases without SQLite
 
-With SQLite (desktop and native apps) the index lives in the database file.
+With SQLite (Haven: the desktop and native apps, and browsers with OPFS) the
+index lives in the database file.
 Elsewhere it is held in memory as a whole: measured with e-mail (about 1 KB of
 text each), 10,000 documents took 91 MB of heap and 24 MB in the cache, 50,000
 took 361 MB and 123 MB. Set `maxMemoryDocuments` when a database can grow that
@@ -378,8 +379,8 @@ Two engines, chosen by the cache store:
   `fuzzy` is not supported here and is ignored. The rows are not encrypted
   by MindooDB: the table belongs in an encrypted database (SQLCipher).
   Time-travel snapshots keep the in-memory engine.
-- **MiniSearch** in memory otherwise (tests, small databases, the PWA until
-  it has SQLite).
+- **MiniSearch** in memory otherwise (tests, small databases, browsers
+  without OPFS).
 
 The in-memory index runs on **MiniSearch** behind a narrow `SearchEngineAdapter` seam
 (`add/remove/search/serialize/load`). Everything engine-specific — including
