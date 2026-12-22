@@ -1,4 +1,5 @@
 import { resolveFieldPath } from "../summary/extractSummaryFields";
+import { htmlToText, looksLikeHtml } from "./htmlToText";
 import type { ResolvedFulltextConfig } from "./types";
 
 /**
@@ -99,11 +100,18 @@ function isEncryptedConventionField(key: string): boolean {
   return key.endsWith("_encrypted") || key.endsWith("_encrypted_key");
 }
 
+/** The indexable text of one field; HTML fields (`config.html`) without markup. */
+function fieldText(value: unknown, path: string, config: ResolvedFulltextConfig): string {
+  const text = collectPlainText(value);
+  return config.html.includes(path) && looksLikeHtml(text) ? htmlToText(text) : text;
+}
+
 /**
  * Extract the indexable text map for one document payload according to
  * the resolved configuration:
  *
- * - explicit `include` paths (any nesting, keyed by the full dot-path), or
+ * - explicit `include` paths (any nesting, keyed by the full dot-path; of
+ *   alternatives `a|b` the first with text, keyed by the whole entry), or
  * - auto mode (empty `include`): every non-underscore top-level field
  *   whose extracted text is non-empty (encrypted-convention fields are
  *   skipped)
@@ -117,10 +125,13 @@ export function extractFulltextFields(
   const fields: Record<string, string> = {};
 
   if (config.include.length > 0) {
-    for (const path of config.include) {
-      const text = collectPlainText(resolveFieldPath(data, path));
-      if (text.trim().length > 0) {
-        fields[path] = truncateText(text, config.maxFieldBytes);
+    for (const entry of config.include) {
+      for (const path of entry.split("|")) {
+        const text = fieldText(resolveFieldPath(data, path), path, config);
+        if (text.trim().length > 0) {
+          fields[entry] = truncateText(text, config.maxFieldBytes);
+          break;
+        }
       }
     }
     return fields;
@@ -130,7 +141,7 @@ export function extractFulltextFields(
     if (key.startsWith("_") || isEncryptedConventionField(key)) {
       continue;
     }
-    const text = collectPlainText(value);
+    const text = fieldText(value, key, config);
     if (text.trim().length > 0) {
       fields[key] = truncateText(text, config.maxFieldBytes);
     }

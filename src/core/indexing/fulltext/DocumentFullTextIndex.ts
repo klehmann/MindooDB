@@ -109,6 +109,9 @@ export class DocumentFullTextIndex implements ICacheable {
   /** Bumped by every scheduleBackfill, so a running backfill sees it was restarted. */
   private backfillGeneration: number = 0;
 
+  /** Too many documents for an index in memory (`maxMemoryDocuments`): none is kept. */
+  private overMemoryLimit: boolean = false;
+
   // --- single-flight update ---
   private updatePromise: Promise<void> | null = null;
 
@@ -168,8 +171,9 @@ export class DocumentFullTextIndex implements ICacheable {
     return this.table;
   }
 
+  /** Whether there is an index to search: enabled, and not over `maxMemoryDocuments`. */
   isEnabled(): boolean {
-    return this.config.enabled;
+    return this.config.enabled && !this.overMemoryLimit;
   }
 
   /**
@@ -192,6 +196,8 @@ export class DocumentFullTextIndex implements ICacheable {
     const resolved = resolveFulltextConfig(config);
     const fingerprint = computeFulltextConfigFingerprint(resolved);
     if (fingerprint === this.configFingerprint) {
+      // Not part of the fingerprint; checked by the next update run.
+      this.config = { ...this.config, maxMemoryDocuments: resolved.maxMemoryDocuments };
       return;
     }
     const hadContent = this.engine.getDocumentCount() > 0 || this.cursor !== null;
@@ -292,7 +298,7 @@ export class DocumentFullTextIndex implements ICacheable {
     options?: FulltextSearchOptions & VirtualViewUpdateOptions
   ): Promise<FulltextSearchResult> {
     await this.update(options);
-    if (!this.config.enabled) {
+    if (!this.isEnabled()) {
       throw new Error(
         `Full-text search is not enabled for this database. ` +
         `Enable it via setFulltextSetup({ enabled: true }) or pass an explicit config to getFullTextIndex().`
@@ -392,6 +398,37 @@ export class DocumentFullTextIndex implements ICacheable {
     return remaining !== undefined && remaining === 0;
   }
 
+  /**
+   * Whether the database has too many documents for an index in memory. Then
+   * the index is dropped, the persisted one as well: no purge would reach it
+   * while it is not in use.
+   */
+  private async checkMemoryLimit(): Promise<boolean> {
+    const limit = this.config.maxMemoryDocuments;
+    const over =
+      !this.table &&
+      limit > 0 &&
+      (this.db.countChangesSince?.(null, this.docFilter ? { docFilter: this.docFilter } : undefined) ?? 0) > limit;
+    if (over === this.overMemoryLimit) {
+      return over;
+    }
+    this.overMemoryLimit = over;
+    this.engine = this.createEngine();
+    this.cursor = null;
+    this.needsBackfill = false;
+    this.backfillCursor = null;
+    this.restored = false;
+    this.restorePromise = null;
+    this.discardDirtyState();
+    const store = over ? this.cacheManager?.getStore() : undefined;
+    if (store) {
+      const prefix = this.getCachePrefix();
+      await store.delete("fulltext", `${prefix}/engine`).catch(() => undefined);
+      await store.delete("fulltext", `${prefix}/meta`).catch(() => undefined);
+    }
+    return over;
+  }
+
   private async runUpdate(options?: VirtualViewUpdateOptions): Promise<void> {
     await this.seedConfigFromSetupDoc();
 
@@ -401,6 +438,14 @@ export class DocumentFullTextIndex implements ICacheable {
       // arriving via sync is picked up by the next update call.
       await this.reloadConfigFromSetupDoc();
       if (!this.config.enabled) {
+        return;
+      }
+    }
+
+    if (await this.checkMemoryLimit()) {
+      // As above: the changefeed is not read, so look for a changed limit here.
+      await this.reloadConfigFromSetupDoc();
+      if (!this.config.enabled || (await this.checkMemoryLimit())) {
         return;
       }
     }
@@ -761,6 +806,7 @@ export class DocumentFullTextIndex implements ICacheable {
   }
 
   hasDirtyState(): boolean {
+    if (this.overMemoryLimit) return false;
     return this.engineDirty || this.metaDirty;
   }
 
@@ -791,6 +837,7 @@ export class DocumentFullTextIndex implements ICacheable {
   }
 
   async flushToCache(store: LocalCacheStore, _options?: { force?: boolean }): Promise<number> {
+    if (this.overMemoryLimit) return 0;
     if (this.tableEngine()) {
       // Before the restore the engine does not know the stored documents.
       await this.ensureRestored();
@@ -887,6 +934,11 @@ export class DocumentFullTextIndex implements ICacheable {
       const engineBytes = await store.get("fulltext", `${prefix}/engine`);
       if (engineBytes) {
         this.engine.load(engineBytes);
+      } else if (meta.cursor) {
+        // A position without the content it belongs to: index everything again.
+        this.scheduleBackfill();
+        this.markEngineDirty();
+        return;
       }
     } catch {
       // A corrupt blob only loses the cached index; rebuild from the feed.

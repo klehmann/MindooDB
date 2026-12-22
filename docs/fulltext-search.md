@@ -48,9 +48,12 @@ const index = db.getFullTextIndex({ enabled: true, include: ["body", "meta.notes
 | --------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `enabled`       | `false`   | Master switch (opt-in).                                                                                                                        |
 | `include`       | `[]`      | Dot-separated field paths to index. Empty = **auto mode**: every non-underscore top-level field whose extracted plain text is non-empty.       |
+|                 |           | An entry may name alternatives: `"htmlBody\|textBody"` indexes the first of them that has text.                                                |
+| `html`          | `[]`      | Field paths that hold HTML: indexed without tags, scripts, styles and hidden elements (see below). Does not select fields.                     |
 | `attachments`   | `false`   | Extract and index attachment text through registered `AttachmentTextExtractor`s (indexed under the synthetic `_attachments` field).            |
 | `language`      | `"und"`   | BCP-47 tag steering the tokenizer (`Intl.Segmenter` locale). Changing it rebuilds the index.                                                   |
 | `maxFieldBytes` | `256 KiB` | Per-field cap for extracted text. Longer values are truncated, not skipped.                                                                    |
+| `maxMemoryDocuments` | `0` | On devices that keep the index in memory (no SQLite, e.g. a web browser): do not index a database with more documents than this. `0`: no limit. |
 
 Because `fulltextSetup` lives in the ordinary `dbsetup` document, the
 configuration **syncs across replicas**: enabling full-text on one device
@@ -82,6 +85,42 @@ anyway, so all field types are searchable without extra configuration:
 - Encrypted-convention fields (`*_encrypted`, `*_encrypted_key`) are skipped
   in auto mode (they hold ciphertext); an explicit `include` still wins.
 - The `dbsetup` document configures the index and never appears in results.
+
+### Large databases without SQLite
+
+With SQLite (desktop and native apps) the index lives in the database file.
+Elsewhere it is held in memory as a whole: measured with e-mail (about 1 KB of
+text each), 10,000 documents took 91 MB of heap and 24 MB in the cache, 50,000
+took 361 MB and 123 MB. Set `maxMemoryDocuments` when a database can grow that
+large. Above the limit such a device builds no index, and a `text` clause fails
+with `fulltext-not-enabled`: search the summary fields with `contains` instead.
+The setup is synced, the decision is made by each device.
+
+### HTML fields
+
+A field with HTML (an e-mail body) would put tag names, attributes and style
+sheets into the index. List it in `html`:
+
+```typescript
+await db.setFulltextSetup({
+  enabled: true,
+  include: ["subject", "htmlBody|textBody"], // the plain text only when there is no HTML
+  html: ["htmlBody", "textBody"],
+});
+```
+
+Tags, comments, scripts and styles are dropped, character references are
+decoded, and elements hidden by their own `hidden` attribute or inline style
+(`display:none`, `visibility:hidden`, `opacity:0`) are left
+out. Style sheets are not evaluated: text hidden by a class or by its colour is
+still indexed. This decides what can be found; it is no sanitizer. A value
+without markup is indexed as it is, so a listed field may also hold plain text.
+
+MindooDB versions without this option drop `html` from the configuration. They
+do not know alternatives either: an entry like `"htmlBody|textBody"` names no
+field for them, so they index nothing for it rather than raw markup. For a
+single HTML field that must also be safe there, name it twice
+(`"htmlBody|htmlBody"`).
 
 ### Attachments
 

@@ -52,8 +52,22 @@ export interface FulltextConfig {
    * plain text is non-empty is indexed. Explicit paths may be nested and
    * may point at long-text / rich-text fields that are deliberately kept
    * out of the summary buffer.
+   *
+   * An entry may name alternatives separated by `|`: `"htmlBody|textBody"`
+   * indexes the first of the fields that has text (the index field is
+   * called like the entry), so two versions of the same text are not
+   * indexed twice.
    */
   include?: string[];
+
+  /**
+   * Field paths whose strings are HTML: tags, comments, scripts and styles
+   * are left out, character references decoded, and elements hidden by
+   * their own `hidden` attribute or inline style skipped (see
+   * `htmlToText`). A value of such a field that is not HTML is indexed as
+   * it is. Independent of `include`: it does not select fields.
+   */
+  html?: string[];
 
   /**
    * When `true`, text is extracted from document attachments through the
@@ -77,24 +91,38 @@ export interface FulltextConfig {
    * Default: {@link DEFAULT_FULLTEXT_MAX_FIELD_BYTES}.
    */
   maxFieldBytes?: number;
+
+  /**
+   * Do not index a database with more documents than this on devices that
+   * keep the index in memory (no SQLite, e.g. a web browser). There the
+   * index counts as disabled: `isEnabled()` is `false` and a `text` clause
+   * fails with `fulltext-not-enabled`. Devices with SQLite ignore the
+   * limit. All documents of the database count, not only indexed ones.
+   * Default: `0` (no limit).
+   */
+  maxMemoryDocuments?: number;
 }
 
 /** {@link FulltextConfig} with all defaults applied. */
 export interface ResolvedFulltextConfig {
   enabled: boolean;
   include: string[];
+  html: string[];
   attachments: boolean;
   language: string;
   maxFieldBytes: number;
+  maxMemoryDocuments: number;
 }
 
 export function resolveFulltextConfig(config?: FulltextConfig): ResolvedFulltextConfig {
   return {
     enabled: config?.enabled ?? false,
     include: [...(config?.include ?? [])],
+    html: [...(config?.html ?? [])],
     attachments: config?.attachments ?? false,
     language: config?.language ?? "und",
     maxFieldBytes: Math.max(0, config?.maxFieldBytes ?? DEFAULT_FULLTEXT_MAX_FIELD_BYTES),
+    maxMemoryDocuments: Math.max(0, config?.maxMemoryDocuments ?? 0),
   };
 }
 
@@ -118,6 +146,9 @@ export function sanitizeFulltextConfig(value: unknown): FulltextConfig | undefin
   if (Array.isArray(raw.include)) {
     config.include = raw.include.filter((item): item is string => typeof item === "string");
   }
+  if (Array.isArray(raw.html)) {
+    config.html = raw.html.filter((item): item is string => typeof item === "string");
+  }
   if (typeof raw.attachments === "boolean") {
     config.attachments = raw.attachments;
   }
@@ -127,6 +158,9 @@ export function sanitizeFulltextConfig(value: unknown): FulltextConfig | undefin
   if (typeof raw.maxFieldBytes === "number" && Number.isFinite(raw.maxFieldBytes)) {
     config.maxFieldBytes = raw.maxFieldBytes;
   }
+  if (typeof raw.maxMemoryDocuments === "number" && Number.isFinite(raw.maxMemoryDocuments)) {
+    config.maxMemoryDocuments = raw.maxMemoryDocuments;
+  }
   return config;
 }
 
@@ -134,13 +168,16 @@ export function sanitizeFulltextConfig(value: unknown): FulltextConfig | undefin
  * Deterministic fingerprint of a full-text configuration, including the
  * index format/engine version. Persisted alongside the index; a mismatch
  * on restore (or a config change at runtime) marks the index as
- * `"rebuilding"` and triggers a resumable backfill.
+ * `"rebuilding"` and triggers a resumable backfill. `maxMemoryDocuments` is
+ * left out: it decides whether there is an index, not what is in it.
  */
 export function computeFulltextConfigFingerprint(config: ResolvedFulltextConfig): string {
   return JSON.stringify({
     formatVersion: FULLTEXT_INDEX_FORMAT_VERSION,
     enabled: config.enabled,
     include: [...config.include].sort(),
+    // Only when used, so existing indexes keep their fingerprint.
+    ...(config.html.length > 0 ? { html: [...config.html].sort() } : {}),
     attachments: config.attachments,
     language: config.language,
     maxFieldBytes: config.maxFieldBytes,
