@@ -2619,9 +2619,16 @@ export class BaseMindooTenant implements MindooTenant {
     };
   }
 
+  /**
+   * The drafts' info. With a cache store it is read from the store every
+   * time: several tenant objects of the same tenant (an app's and the
+   * client's own) share the registry, and a list kept in memory would not
+   * know a draft another one made (opening it would fail, and the next save
+   * would drop it). Without a store the list lives in this object.
+   */
   private async loadDraftInfos(): Promise<MindooDraftInfo[]> {
-    if (this.draftInfos) return this.draftInfos;
     const store = this.cacheManager?.getStore();
+    if (!store && this.draftInfos) return this.draftInfos;
     const infos: MindooDraftInfo[] = [];
     if (store) {
       const read = async (id: string): Promise<unknown> => {
@@ -2658,8 +2665,17 @@ export class BaseMindooTenant implements MindooTenant {
     await store.delete("draft", this.legacyDraftRegistryId());
   }
 
+  /** Saves of this object run one after the other (each reads the registry fresh). */
+  private draftInfoSaves: Promise<void> = Promise.resolve();
+
   /** Record a draft's info, or forget the draft (`null`: it ended). */
-  private async saveDraftInfo(draftId: string, info: MindooDraftInfo | null): Promise<void> {
+  private saveDraftInfo(draftId: string, info: MindooDraftInfo | null): Promise<void> {
+    const run = this.draftInfoSaves.then(() => this.saveDraftInfoNow(draftId, info));
+    this.draftInfoSaves = run.catch(() => undefined);
+    return run;
+  }
+
+  private async saveDraftInfoNow(draftId: string, info: MindooDraftInfo | null): Promise<void> {
     const infos = [...(await this.loadDraftInfos())];
     const index = infos.findIndex((entry) => entry.id === draftId);
     if (info === null) {

@@ -466,6 +466,31 @@ describe.each([
     expect(await tenant.listDrafts!()).toEqual([]);
   }, 30000);
 
+  it("shares the draft list with other objects of the same tenant", async () => {
+    const live = await openLive();
+    const ids = await seed(live, 2, random(5));
+    const a = await tenant.createDraft!({ label: "app's draft" });
+    const t = tenant as any;
+    // What another object of this tenant still holds in memory: only draft A.
+    const stale = [...(await tenant.listDrafts!())];
+    const b = await tenant.createDraft!({ label: "made by the other object" });
+    t.draftInfos = stale;
+    t.draftObjects.delete(b.id);
+
+    // The draft another object made opens (a write never lands live) ...
+    const again = await tenant.openDraft!(b.id);
+    expect(again?.id).toBe(b.id);
+    const inB = await again!.openDB("crm");
+    await inB.changeDoc(await inB.getDocument(ids[0]), (d) => {
+      d.getData().stage = "only-in-b";
+    });
+    expect((await live.getDocument(ids[0])).getData().stage).not.toBe("only-in-b");
+    // ... and saving the list keeps it.
+    t.draftInfos = stale;
+    const c = await tenant.createDraft!({ label: "third" });
+    expect((await tenant.listDrafts!()).map((info) => info.id)).toEqual([a.id, b.id, c.id]);
+  }, 30000);
+
   it("purges a document from every draft and keeps several drafts over a restart", async () => {
     const live = await openLive();
     const ids = await seed(live, 4, random(10));
