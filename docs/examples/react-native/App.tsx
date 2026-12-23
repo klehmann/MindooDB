@@ -3,7 +3,6 @@ import { SafeAreaView, Text, TouchableOpacity, View } from "react-native";
 import {
   BaseMindooTenantFactory,
   InMemoryContentAddressedStoreFactory,
-  KeyBag,
   QuickCryptoAdapter,
 } from "mindoodb";
 import * as quickCrypto from "react-native-quick-crypto";
@@ -19,22 +18,13 @@ export default function App() {
       const cryptoAdapter = new QuickCryptoAdapter(quickCrypto);
       const factory = new BaseMindooTenantFactory(storeFactory, cryptoAdapter);
 
-      const user = await factory.createUserId("CN=rn-todo-user/O=demo", "user-password");
-      const adminUser = await factory.createUserId("CN=admin/O=demo", "admin-password");
-      const keyBag = new KeyBag(
-        user.userEncryptionKeyPair.privateKey,
-        "user-password",
-        cryptoAdapter
-      );
-
-      const tenant = await factory.openTenant(
-        "rn-todo-tenant",
-        adminUser.userSigningKeyPair.publicKey,
-        adminUser.userEncryptionKeyPair.publicKey,
-        user,
-        "user-password",
-        keyBag
-      );
+      const { tenant } = await factory.createTenant({
+        tenantId: "rn-todo-tenant",
+        adminName: "CN=admin/O=demo",
+        adminPassword: "admin-password",
+        userName: "CN=rn-todo-user/O=demo",
+        userPassword: "user-password",
+      });
 
       const db = await tenant.openDB("todos");
       const doc = await db.createDocument();

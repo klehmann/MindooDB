@@ -213,8 +213,6 @@ import {
   BaseMindooTenantFactory,
   InMemoryContentAddressedStoreFactory,
   QuickCryptoAdapter,
-  KeyBag,
-  PUBLIC_INFOS_KEY_ID,
 } from 'mindoodb';
 import * as quickCrypto from 'react-native-quick-crypto';
 
@@ -223,38 +221,17 @@ const storeFactory = new InMemoryContentAddressedStoreFactory();
 const cryptoAdapter = new QuickCryptoAdapter(quickCrypto);
 const factory = new BaseMindooTenantFactory(storeFactory, cryptoAdapter);
 
-// 2. Create a user (generates signing + encryption keys)
-const password = 'user-password';
-const user = await factory.createUserId('CN=alice/O=myorg', password);
+// 2. Create the tenant: generates the admin and user identities and all keys,
+//    opens the tenant and registers the user
+const { tenant, adminUser, appUser, keyBag } = await factory.createTenant({
+  tenantId: 'my-tenant',
+  adminName: 'CN=admin/O=myorg',
+  adminPassword: 'admin-pw',
+  userName: 'CN=alice/O=myorg',
+  userPassword: 'user-password',
+});
 
-// 3. Create admin user (signing + encryption keys used for tenant administration)
-const adminUser = await factory.createUserId('CN=admin/O=myorg', 'admin-pw');
-
-// 4. Set up key bag (stores decrypted keys locally)
-const keyBag = new KeyBag(
-  user.userEncryptionKeyPair.privateKey,
-  password,
-  cryptoAdapter
-);
-await keyBag.createDocKey(PUBLIC_INFOS_KEY_ID);
-await keyBag.createTenantKey('my-tenant');
-
-// 5. Open tenant
-const tenant = await factory.openTenant(
-  'my-tenant',
-  adminUser.userSigningKeyPair.publicKey,
-  adminUser.userEncryptionKeyPair.publicKey,
-  user, password, keyBag
-);
-
-// 6. Register user in directory
-const directory = await tenant.openDirectory();
-await directory.registerUser(
-  factory.toPublicUserId(user),
-  adminUser.userSigningKeyPair.privateKey, 'admin-pw'
-);
-
-// 7. Create and modify documents
+// 3. Create and modify documents
 const db = await tenant.openDB('notes');
 const doc = await db.createDocument();
 
@@ -265,7 +242,7 @@ await db.changeDoc(doc, (d) => {
   d.getData().createdAt = Date.now();
 });
 
-// 8. Read documents
+// 4. Read documents
 const allDocs = await db.getAllDocumentIds();
 console.log(`Created ${allDocs.length} documents`);
 
@@ -279,6 +256,8 @@ for await (const { doc } of db.iterateChangesSince(null)) {
   // }
 }
 ```
+
+To save and reopen the tenant, sync it with a server, or add users and devices, continue with [Getting Started](./getting-started.md).
 
 ## Architecture
 
