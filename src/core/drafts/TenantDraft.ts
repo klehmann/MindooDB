@@ -100,6 +100,16 @@ export class TenantDraft implements MindooDraft {
     return { ...this.info, databases: [...this.info.databases] };
   }
 
+  /**
+   * Takes the info as the registry has it now: another object of the tenant
+   * may have opened more databases in this draft (or renamed it) since this
+   * object was made. Databases this object knows stay.
+   */
+  adoptInfo(info: MindooDraftInfo): void {
+    if (this.finished || info.id !== this.info.id) return;
+    this.info = { ...info, databases: [...new Set([...info.databases, ...this.info.databases])] };
+  }
+
   /** Whether the draft ended (everything committed or discarded). */
   isFinished(): boolean {
     return this.finished;

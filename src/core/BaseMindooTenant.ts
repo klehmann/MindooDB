@@ -2682,7 +2682,8 @@ export class BaseMindooTenant implements MindooTenant {
       if (index >= 0) infos.splice(index, 1);
       this.draftObjects.delete(draftId);
     } else if (index >= 0) {
-      infos[index] = info;
+      // Keep databases another object of the tenant opened in the draft meanwhile.
+      infos[index] = { ...info, databases: [...new Set([...infos[index]!.databases, ...info.databases])] };
     } else {
       infos.push(info);
     }
@@ -2705,6 +2706,9 @@ export class BaseMindooTenant implements MindooTenant {
     if (!draft) {
       draft = new TenantDraft(this.draftHost(), info);
       this.draftObjects.set(info.id, draft);
+    } else {
+      // Another object of the tenant may have opened more databases in it.
+      draft.adoptInfo(info);
     }
     return draft;
   }

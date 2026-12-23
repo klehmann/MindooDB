@@ -489,6 +489,19 @@ describe.each([
     t.draftInfos = stale;
     const c = await tenant.createDraft!({ label: "third" });
     expect((await tenant.listDrafts!()).map((info) => info.id)).toEqual([a.id, b.id, c.id]);
+
+    // A draft object made before another object opened a database in it lists that database's changes.
+    const listing = await tenant.openDraft!(c.id);
+    expect(listing?.getInfo().databases).toEqual([]);
+    const other = new (listing!.constructor as any)(t.draftHost(), { ...listing!.getInfo() });
+    const inC = await other.openDB("crm");
+    await inC.changeDoc(await inC.getDocument(ids[1]), (d: any) => {
+      d.getData().stage = "only-in-c";
+    });
+    const again2 = await tenant.openDraft!(c.id);
+    expect(again2).toBe(listing);
+    expect(again2!.getInfo().databases).toEqual(["crm"]);
+    expect((await again2!.listChanges()).map((db) => db.docs.map((doc) => doc.docId))).toEqual([[ids[1]]]);
   }, 30000);
 
   it("purges a document from every draft and keeps several drafts over a restart", async () => {
