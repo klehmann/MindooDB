@@ -538,13 +538,6 @@ export interface LlmEndpointPolicy {
   denyUse?: boolean;
   /** The assistant's voice mode (realtime voice models), see {@link LlmVoicePolicy}. */
   voice?: LlmVoicePolicy;
-  /**
-   * Whether clients collect an AI agent's changes to this tenant's data in a
-   * draft for the user to review before they become live (drafts, see
-   * docs/drafts.md). Absent/true = collect; false = agents write live like the
-   * user. Client-enforced.
-   */
-  agentDrafts?: boolean;
 }
 
 /**
@@ -1383,15 +1376,9 @@ export function validateLlmEndpointPolicy(llm: unknown): void {
   if (typeof llm !== "object" || llm === null || Array.isArray(llm)) {
     throw new Error("llm must be an object");
   }
-  const { allowedEndpoints, defaultEndpoint, denyUse, voice, agentDrafts } = llm as LlmEndpointPolicy;
+  const { allowedEndpoints, defaultEndpoint, denyUse, voice } = llm as LlmEndpointPolicy;
   for (const key of Object.keys(llm)) {
-    if (
-      key !== "allowedEndpoints" &&
-      key !== "defaultEndpoint" &&
-      key !== "denyUse" &&
-      key !== "voice" &&
-      key !== "agentDrafts"
-    ) {
+    if (key !== "allowedEndpoints" && key !== "defaultEndpoint" && key !== "denyUse" && key !== "voice") {
       throw new Error(`llm.${key} is not a known field`);
     }
   }
@@ -1406,9 +1393,6 @@ export function validateLlmEndpointPolicy(llm: unknown): void {
   }
   if (denyUse !== undefined && typeof denyUse !== "boolean") {
     throw new Error("llm.denyUse must be a boolean");
-  }
-  if (agentDrafts !== undefined && typeof agentDrafts !== "boolean") {
-    throw new Error("llm.agentDrafts must be a boolean");
   }
 }
 

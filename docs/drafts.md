@@ -237,16 +237,6 @@ These operations reach beyond the draft and throw `DraftNotAllowedError`
 Invitations, rights and new databases are tenant and directory actions:
 they are done outside the draft.
 
-## Agents' changes per tenant policy
-
-A tenant admin decides whether clients collect AI agents' changes in drafts:
-`llm.agentDrafts` in the tenant default policy (absent or `true` = collect,
-`false` = agents write live), read with
-`MindooTenantDirectory.getLlmEndpointPolicy()`. See
-[access control §6.9](accesscontrol.md#69-language-model-endpoints-llm).
-Haven gives every agent (a chat of its assistant, an agent job, a program
-such as Goose) a draft of its own.
-
 ## Persistence
 
 A draft survives app restarts and browser reloads:
