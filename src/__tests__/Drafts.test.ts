@@ -466,6 +466,44 @@ describe.each([
     expect(await tenant.listDrafts!()).toEqual([]);
   }, 30000);
 
+  it("shares the draft list with other objects of the same tenant", async () => {
+    const live = await openLive();
+    const ids = await seed(live, 2, random(5));
+    const a = await tenant.createDraft!({ label: "app's draft" });
+    const t = tenant as any;
+    // What another object of this tenant still holds in memory: only draft A.
+    const stale = [...(await tenant.listDrafts!())];
+    const b = await tenant.createDraft!({ label: "made by the other object" });
+    t.draftInfos = stale;
+    t.draftObjects.delete(b.id);
+
+    // The draft another object made opens (a write never lands live) ...
+    const again = await tenant.openDraft!(b.id);
+    expect(again?.id).toBe(b.id);
+    const inB = await again!.openDB("crm");
+    await inB.changeDoc(await inB.getDocument(ids[0]), (d) => {
+      d.getData().stage = "only-in-b";
+    });
+    expect((await live.getDocument(ids[0])).getData().stage).not.toBe("only-in-b");
+    // ... and saving the list keeps it.
+    t.draftInfos = stale;
+    const c = await tenant.createDraft!({ label: "third" });
+    expect((await tenant.listDrafts!()).map((info) => info.id)).toEqual([a.id, b.id, c.id]);
+
+    // A draft object made before another object opened a database in it lists that database's changes.
+    const listing = await tenant.openDraft!(c.id);
+    expect(listing?.getInfo().databases).toEqual([]);
+    const other = new (listing!.constructor as any)(t.draftHost(), { ...listing!.getInfo() });
+    const inC = await other.openDB("crm");
+    await inC.changeDoc(await inC.getDocument(ids[1]), (d: any) => {
+      d.getData().stage = "only-in-c";
+    });
+    const again2 = await tenant.openDraft!(c.id);
+    expect(again2).toBe(listing);
+    expect(again2!.getInfo().databases).toEqual(["crm"]);
+    expect((await again2!.listChanges()).map((db) => db.docs.map((doc) => doc.docId))).toEqual([[ids[1]]]);
+  }, 30000);
+
   it("purges a document from every draft and keeps several drafts over a restart", async () => {
     const live = await openLive();
     const ids = await seed(live, 4, random(10));
