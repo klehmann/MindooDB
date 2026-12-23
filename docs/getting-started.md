@@ -1,6 +1,6 @@
 # Getting Started with MindooDB
 
-MindooDB is an end-to-end encrypted, local-first sync database that runs on Node.js, web browsers, and React Native. You create tenants and users entirely on the client — private keys never leave the device, and the server only ever sees encrypted blobs. This guide walks you through the complete setup: creating a tenant, publishing it to a server, inviting a second user, and collaborating on shared encrypted data.
+MindooDB is an end-to-end encrypted, local-first sync database that runs on Node.js, web browsers, and React Native. You create tenants and users entirely on the client — private keys never leave the device, and the server only ever sees encrypted blobs. This guide walks you through the complete setup: creating a tenant, publishing it to a server, inviting a second user, collaborating on shared encrypted data, and adding another device of your own.
 
 If you have used traditional databases before, MindooDB will feel familiar in terms of reading and writing documents. The difference is that everything is cryptographically signed, encrypted, and designed for multi-device sync without trusting the server.
 
@@ -34,27 +34,39 @@ To sync over [Iroh](./iroh.md) instead of HTTP (no public server URL), a Node CL
 
 ## Step 1: Create a Tenant
 
-A tenant represents your organization or team. Creating one generates all the cryptographic keys, opens the tenant for use, and registers the first user in the directory — in a single call.
+A tenant represents your organization or team. Creating one generates all the cryptographic keys, opens the tenant for use, and registers the first user in the directory.
 
 ```javascript
 import {
   BaseMindooTenantFactory,
   InMemoryContentAddressedStoreFactory,
+  createCryptoAdapter,
 } from "mindoodb";
 
 const storeFactory = new InMemoryContentAddressedStoreFactory();
-const factory = new BaseMindooTenantFactory(storeFactory);
+const factory = new BaseMindooTenantFactory(storeFactory, createCryptoAdapter());
 
-const { tenant, adminUser, appUser, keyBag } = await factory.createTenant({
+// Two identities: the administrator and Alice's everyday user
+const adminUser = await factory.createUserId("cn=admin/o=acme", "strong-admin-password");
+const appUser = await factory.createUserId("cn=alice/o=acme", "strong-user-password");
+
+// Alice's User-Key: belongs to her as a person, shared by all her devices
+await factory.ensureUserKeyPair(appUser, "strong-user-password");
+
+const { tenant, keyBag } = await factory.createTenant({
   tenantId: "acme",
-  adminName: "cn=admin/o=acme",
+  adminUser,
   adminPassword: "strong-admin-password",
-  userName: "cn=alice/o=acme",
+  appUser,
   userPassword: "strong-user-password",
 });
 ```
 
-Behind the scenes, `createTenant` performs five operations: it creates the admin identity (Ed25519 signing key + RSA-OAEP encryption key), creates the regular user identity, generates the default data encryption key and the `$publicinfos` key in a new KeyBag, opens the tenant, and registers the regular user in the admin-signed directory database.
+`createUserId` generates an identity locally (Ed25519 signing key + RSA-OAEP encryption key). `createTenant` then generates the default data encryption key and the `$publicinfos` key in a new KeyBag, opens the tenant, registers Alice in the admin-signed `directory` database, and creates her **User-Key document** in the `userdirectory` database.
+
+> **What is the User-Key?** The signing and encryption keys of an identity belong to one device. The User-Key belongs to the person: its public half is published in `userdirectory`, and its private half is stored there encrypted for each of the person's devices. The tenant's `default` key is delivered encrypted to the User-Key, so every device of a person can open it. You never create the User-Key document yourself: `createTenant` writes it for the founder and `approveJoinRequest` (step 4) for everyone else. Your part is to call `ensureUserKeyPair` first and to sync `userdirectory`. Details: [User Keys](./userkeys.md).
+
+> **Shorthand:** `createTenant` also accepts `adminName` and `userName` instead of `adminUser` and `appUser` and creates both identities for you. The User-Key is then created too late to be named in Alice's grant, so she cannot add her own devices (step 6) until the administrator calls `setDeviceSelfGrant`. Use the form above if you want step 6 to work right away.
 
 The admin identity is kept separate from the regular user identity by design. Admin credentials are used exclusively for privileged operations like registering users and changing tenant settings; the regular user identity is what you use for day-to-day document operations. This separation limits the blast radius if a user's device is compromised.
 
@@ -89,34 +101,37 @@ This authenticates as the system admin (challenge/response with Ed25519 signatur
 
 > **Trusted witness:** The server stamps every entry it accepts with a signed receipt (the trusted time used by access control). With the administration key, `publishToServer()` also writes the server's signing key into the directory as a trusted witness, before any data is pushed. Without it, the receipts come from an untrusted key and every stamped entry is quarantined as soon as access control is switched on. When `systemAdminUser` is the tenant admin itself (demo servers with open tenant creation), its key is used and `adminSigningKey` is not needed. Trust applies from the moment the witness is added, so add it before the first push; see [Access Control §6.4](./accesscontrol.md). The server receives the admin's public signing key, public encryption key, and the `$publicinfos` key from `doc:<tenantId>:$publicinfos` — it uses that key to read the directory database and validate incoming sync requests against the admin-signed user registry.
 
-If you want to pre-register users on the server at the same time (so they can sync immediately after joining), pass them as an option:
+### Push the directory databases
+
+Registering the tenant does not upload any data yet. The server decides who may sync by reading the tenant's `directory` database, so push it before anything else, followed by `userdirectory` with the User-Key documents:
 
 ```javascript
-await tenant.publishToServer("https://sync.example.com", {
-  adminUsername: adminUser.username,
-  systemAdminUser: systemAdminIdentity,
-  systemAdminPassword: "system-admin-password",
-  adminSigningKey: adminUser.userSigningKeyPair.privateKey,
-  adminPassword: "strong-admin-password",
-  registerUsers: [factory.toPublicUserId(appUser)],
-});
+// Sync helpers used in the rest of this guide
+const serverUrl = "https://sync.example.com";
+
+async function pushDatabase(tenant, dbId, networkAuthOverride) {
+  const db = await tenant.openDB(dbId);
+  const remote = await tenant.connectToServer(serverUrl, dbId);
+  await db.pushChangesTo(remote, { networkAuthOverride });
+}
+
+async function pullDatabase(tenant, dbId) {
+  const db = await tenant.openDB(dbId);
+  const remote = await tenant.connectToServer(serverUrl, dbId);
+  await db.pullChangesFrom(remote);
+  await db.syncStoreChanges();
+  return db;
+}
+
+// 1. Users and grants. The server does not know Alice yet, so the admin signs in.
+const adminAuth = { user: adminUser, password: "strong-admin-password" };
+await pushDatabase(tenant, "directory", adminAuth);
+
+// 2. User-Key documents. From here on Alice signs in as herself.
+await pushDatabase(tenant, "userdirectory");
 ```
 
-If you intentionally skip `registerUsers` and rely on directory grant docs for first-time bootstrap, set `adminUsername` on publish and use a one-off auth override when pushing the `directory` database:
-
-```javascript
-const remoteDirectory = await tenant.connectToServer("https://sync.example.com", "directory");
-const directoryDb = await tenant.openDB("directory");
-
-await directoryDb.pushChangesTo(remoteDirectory, {
-  networkAuthOverride: {
-    user: adminUser,
-    password: "strong-admin-password",
-  },
-});
-```
-
-This lets the tenant admin authenticate and push initial `grantaccess` documents before the server has any directory entries for regular users.
+Repeat both pushes whenever you change users or devices. Without them the server rejects the sync of other databases with "has no active access grant", also for users passed to `publishToServer` as `registerUsers`.
 
 > **For decision makers:** This is the extent of server-side setup. There are no server-side user accounts to manage, no passwords to store on the server, no session databases. The server is a relay for encrypted blobs. If the server is breached, the attacker gets ciphertext and public keys — no plaintext data, no private keys, no usernames.
 
@@ -166,42 +181,52 @@ This is where MindooDB's security model shines. Inviting a new user is a three-s
 
 ### 4a. The new user creates a join request
 
-Bob wants to join the "acme" tenant. He creates his identity locally — his private keys are generated on his device and never leave it. He then creates a join request that contains only his public keys.
+Bob wants to join the "acme" tenant. He creates his identity and his User-Key locally — his private keys are generated on his device and never leave it unencrypted. He then creates a join request that contains only his public keys and a name for the device.
 
 ```javascript
-// On Bob's machine
+// On Bob's machine (with its own factory, created as in step 1)
 const bob = await factory.createUserId("cn=bob/o=acme", "bobs-password");
+await factory.ensureUserKeyPair(bob, "bobs-password");
 
-const joinRequest = factory.createJoinRequest(bob, { format: "uri" });
-// → "mdb://join-request/eyJ2IjoxLCJ1c2VybmFtZSI6..."
+const joinRequest = factory.createJoinRequest(bob, {
+  label: "Bob's laptop",
+  format: "uri",
+});
+// → "mdb://join-request/eyJ2IjozLCJzIjoi..."
 ```
 
-The join request is a `mdb://join-request/...` URI containing a base64url-encoded JSON payload with Bob's username, public signing key, and public encryption key. It is safe to share through any channel — email, chat, QR code — because it contains no secrets.
+Call `ensureUserKeyPair` before `createJoinRequest`: the request carries the public half of the User-Key, and approving a new person without it fails. The device label is required as well; the admin can also set it when approving.
+
+The join request is a `mdb://join-request/...` URI containing a base64url-encoded JSON payload with Bob's username, the device label, and his public keys. It is safe to share through any channel — email, chat, QR code — because it contains no secrets.
 
 ### 4b. The admin approves the join request
 
-Alice (the admin) receives Bob's join request and approves it. This registers Bob in the tenant's directory database and prepares an encrypted response containing the tenant's symmetric keys.
+Alice (the admin) receives Bob's join request and approves it. This registers Bob in the `directory` database, creates his User-Key document in `userdirectory`, encrypts the `default` key to his User-Key, and prepares a response for Bob's device. Then she pushes both databases so that the server and Bob see the change.
 
 ```javascript
 // On Alice's machine
 const joinResponse = await tenant.approveJoinRequest(joinRequest, {
   adminSigningKey: adminUser.userSigningKeyPair.privateKey,
   adminPassword: "strong-admin-password",
-  serverUrl: "https://sync.example.com",
+  serverUrl,
+  allowDeviceSelfGrant: true, // Bob may add his own devices without an admin (step 6)
   format: "uri",
 });
 // → "mdb://join-response/eyJ2IjozLCJ0ZW5hbnRJZCI6..."
+
+await pushDatabase(tenant, "directory", adminAuth);
+await pushDatabase(tenant, "userdirectory");
 ```
 
-The join response contains the tenant ID, admin public keys, the server URL, and the tenant's symmetric keys wrapped with RSA-OAEP to Bob's encryption public key from the join request. Alice sends the `mdb://join-response/...` URI to Bob (same channels as before). Confirm the join-request verification code out of band before approving.
+The join response contains the tenant ID, admin public keys, the server URL, and the `$publicinfos` key wrapped with RSA-OAEP to Bob's encryption public key from the join request. The `default` key is not in it: it reaches Bob through the directory databases. Alice sends the `mdb://join-response/...` URI to Bob (same channels as before). Confirm the join-request verification code out of band before approving.
 
-> **Security note:** A v3 join response is bound to the requesting device. An intercepted URI cannot be imported on another device, because only Bob's encryption private key can unwrap the document keys. Legacy v2 responses that used a separate `sharePassword` remain readable.
+> **Security note:** A v3 join response is bound to the requesting device. An intercepted URI cannot be imported on another device, because only Bob's encryption private key can unwrap the key inside. Legacy v2 responses that used a separate `sharePassword` remain readable.
 >
 > **URL-only bootstrap:** After Alice approves and syncs the directory to the server, Bob can also connect with only the server URL. `discoverTenantsOnServer` + `bootstrapTenantFromDelivery` prove Bob's device signing key, deliver RSA-wrapped `$publicinfos` plus the per-device join bootstrap (username / tenant label / admin name), pull the directory, and import `default` from `acl_keydistribution_default` once an existing device has wrapped it to Bob's User-Key. The join-response URI remains the airgap / older-server fallback. To skip carrying the request to the admin at all, send an invitation link instead: the device posts its request to an admin-only inbox on the server ([Invitations](./invitations.md)).
 
 ### 4c. Bob joins the tenant
 
-Bob receives the join response URI on the same device that created the request, and joins the tenant.
+Bob receives the join response URI on the same device that created the request, joins the tenant, and collects his keys.
 
 ```javascript
 // On Bob's machine
@@ -212,9 +237,19 @@ const { tenant: bobTenant, keyBag: bobKeyBag } = await factory.joinTenant(
     password: "bobs-password",
   }
 );
+
+// Fetch grants and User-Key documents, then unlock the keys in this order
+await pullDatabase(bobTenant, "directory");
+await pullDatabase(bobTenant, "userdirectory");
+bobTenant.noteUserDirectoryFetched();
+await bobTenant.reconcileUserKeys();                      // Bob's User-Key
+await bobTenant.reconcileKeyDistributionsForCurrentUser(); // the tenant's default key
+await pushDatabase(bobTenant, "userdirectory");
+
+await bobTenant.hasDecryptionKey("default"); // true
 ```
 
-`joinTenant` parses the response, unwraps the symmetric keys with Bob's encryption private key, creates a new KeyBag with the imported keys, and opens the tenant. The imported KeyBag now contains `doc:<tenantId>:default` for regular tenant data and `doc:<tenantId>:$publicinfos` for the directory. Bob now has a fully operational tenant that can read and write encrypted data.
+`joinTenant` parses the response, unwraps the `$publicinfos` key with Bob's encryption private key, creates a new KeyBag with it, and opens the tenant. That key opens the two directory databases. `reconcileUserKeys` then completes Bob's User-Key document for this device, which is why he pushes `userdirectory` afterwards, and `reconcileKeyDistributionsForCurrentUser` uses the User-Key to import `doc:<tenantId>:default` into the KeyBag. Bob now has a fully operational tenant that can read and write encrypted data.
 
 ---
 
@@ -224,7 +259,7 @@ With both users set up, collaboration is straightforward. Bob pulls the latest d
 
 ```javascript
 // On Bob's machine
-const remote = await bobTenant.connectToServer("https://sync.example.com", "todos");
+const remote = await bobTenant.connectToServer(serverUrl, "todos");
 const db = await bobTenant.openDB("todos");
 
 // Pull Alice's documents
@@ -248,25 +283,95 @@ Alice can then fetch Bob's changes:
 
 ```javascript
 // On Alice's machine
-await db.pullChangesFrom(remote);
-await db.syncStoreChanges();
+await pullDatabase(tenant, "userdirectory"); // first: which devices belong to whom
+await pullDatabase(tenant, "todos");
 
-const updated = await db.getDocument(ids[0]);
+const updated = await db.getDocument(doc.getId());
 console.log(updated.getData().done); // true
 ```
 
 Documents use Automerge CRDTs under the hood, so concurrent edits from multiple users merge automatically without conflicts. If Alice and Bob both modify the same document offline, their changes are reconciled when they next sync — no manual conflict resolution needed.
 
+> **Pull `directory` and `userdirectory` before your own databases.** They tell a client which device keys belong to which person. A client that pulls a document signed by a device it does not know yet cannot read that document.
+
 ---
 
-## Step 6: Persisting and Restoring a Session
+## Step 6: Add Another Device of Your Own
+
+Bob also wants to use the tenant on his phone. Because Alice approved him with `allowDeviceSelfGrant: true`, he does not need her for that: his laptop vouches for the phone. The founder of a tenant has this right automatically when the tenant is created as in step 1.
+
+### 6a. The new device creates its own keys
+
+```javascript
+// On Bob's phone (with its own factory, created as in step 1)
+const phoneUser = await factory.createUserId("cn=bob/o=acme", "phone-password");
+
+const phoneKeys = factory.toPublicUserId(phoneUser);
+// → { username, userSigningPublicKey, userEncryptionPublicKey }
+```
+
+Use the same username as on the first device. Do not copy the identity file from the laptop: two copies of one identity count as a single device and cannot be revoked separately. Do not call `ensureUserKeyPair` here either, because the phone receives Bob's existing User-Key.
+
+`phoneKeys` contains only public keys. Transfer it to the laptop, for example as a QR code.
+
+### 6b. An existing device certifies it
+
+```javascript
+// On Bob's laptop
+if (!(await bobTenant.canIssueDeviceCertificates())) {
+  throw new Error("Ask the administrator to allow adding your own devices");
+}
+
+await bobTenant.issueDeviceCertificate(
+  {
+    signingPublicKey: phoneKeys.userSigningPublicKey,
+    encryptionPublicKey: phoneKeys.userEncryptionPublicKey,
+  },
+  "Bob's phone",
+);
+await pushDatabase(bobTenant, "userdirectory");
+```
+
+`issueDeviceCertificate` signs a certificate for the phone and encrypts Bob's User-Key to it. Both live in `userdirectory`, which Bob may write himself, so no admin key is involved.
+
+> **Security note:** Whoever controls the certified keys can read everything Bob can. Make sure the keys really come from the phone, for example by scanning the QR code directly from its screen or by comparing a short code on both devices.
+
+### 6c. The new device finds the tenant
+
+```javascript
+// On Bob's phone
+const [delivery] = await factory.discoverTenantsOnServer(serverUrl, {
+  user: phoneUser,
+  password: "phone-password",
+});
+
+const { tenant: phoneTenant, keyBag: phoneKeyBag } =
+  await factory.bootstrapTenantFromDelivery(delivery, {
+    user: phoneUser,
+    password: "phone-password",
+    serverUrl,
+  });
+
+const phoneTodos = await pullDatabase(phoneTenant, "todos");
+console.log((await phoneTodos.getAllDocumentIds()).length); // 1
+```
+
+`discoverTenantsOnServer` proves to the server that the phone holds its signing key and returns every tenant that key has access to; with more than one, let the user choose. `bootstrapTenantFromDelivery` pulls `directory` and `userdirectory` and imports the User-Key and the `default` key. The phone can read and write immediately, and it can certify further devices itself.
+
+To retire a device, use `listOwnDeviceCertificates` and `revokeOwnDeviceCertificate(fingerprint)`, then push `userdirectory`. For a stolen device the administrator has to step in; see [User Keys, section 9.6](./userkeys.md#96-device-certificates).
+
+> **Someone joined without this right?** The administrator can grant it later: `tenant.findPublishedDeviceSelfGrantKey(username)` returns the person's key, and `directory.setDeviceSelfGrant(username, record.selfGrantPublicKey, adminSigningKey, adminPassword)` allows it. Without the right, a second device goes through a join request like in step 4, and one of the person's existing devices then approves it; see [User Keys, section 4](./userkeys.md#4-adding-a-device-to-a-tenant).
+
+---
+
+## Step 7: Persisting and Restoring a Session
 
 The examples above create everything in memory. In a real application, you need to persist the user identity and KeyBag so the tenant can be reopened after a restart without repeating the setup or join flow. Persist the whole KeyBag as-is; it already includes both `doc:<tenantId>:default` and `doc:<tenantId>:$publicinfos` when the user has full tenant access.
 
 Three pieces of data need to be saved:
 
 1. **The user identity** (`PrivateUserId`) — a plain JSON object containing the user's encrypted private keys and public keys. It is safe to write to disk because the private keys inside are already encrypted with the user's password.
-2. **The KeyBag** — call `keyBag.save()` to get an encrypted `Uint8Array` containing all symmetric keys (tenant key, `$publicinfos` key, any named document keys). The blob is encrypted with the user's encryption key, so it is safe to store alongside the identity.
+2. **The KeyBag** — call `keyBag.save()` to get an encrypted `Uint8Array` containing all symmetric keys (`default` key, `$publicinfos` key, any named document keys). The blob is encrypted with the user's encryption key, so it is safe to store alongside the identity.
 3. **Tenant metadata** — the tenant ID and the admin's public keys. These are not secret, but you need them to call `openTenant` on restart.
 
 ### Saving after setup or join
@@ -274,7 +379,7 @@ Three pieces of data need to be saved:
 ```javascript
 import { writeFileSync } from "fs";
 
-// After createTenant or joinTenant:
+// After createTenant, or after joinTenant and the reconcile calls of step 4c:
 const keyBagBlob = await keyBag.save();
 
 writeFileSync("user-identity.json", JSON.stringify(appUser));   // or bob
@@ -292,10 +397,16 @@ writeFileSync("tenant-meta.json", JSON.stringify({
 
 ```javascript
 import { readFileSync } from "fs";
-import { BaseMindooTenantFactory, InMemoryContentAddressedStoreFactory, KeyBag } from "mindoodb";
+import {
+  BaseMindooTenantFactory,
+  InMemoryContentAddressedStoreFactory,
+  KeyBag,
+  createCryptoAdapter,
+} from "mindoodb";
 
+const cryptoAdapter = createCryptoAdapter();
 const storeFactory = new InMemoryContentAddressedStoreFactory();
-const factory = new BaseMindooTenantFactory(storeFactory);
+const factory = new BaseMindooTenantFactory(storeFactory, cryptoAdapter);
 
 // Load persisted data
 const savedUser = JSON.parse(readFileSync("user-identity.json", "utf-8"));
@@ -303,7 +414,11 @@ const keyBagBlob = new Uint8Array(readFileSync("keybag.bin"));
 const meta = JSON.parse(readFileSync("tenant-meta.json", "utf-8"));
 
 // Recreate KeyBag and load saved keys
-const keyBag = new KeyBag(savedUser.userEncryptionKeyPair.privateKey, "strong-user-password");
+const keyBag = new KeyBag(
+  savedUser.userEncryptionKeyPair.privateKey,
+  "strong-user-password",
+  cryptoAdapter,
+);
 await keyBag.load(keyBagBlob);
 
 // Reopen the tenant
@@ -316,10 +431,10 @@ const tenant = await factory.openTenant(
   keyBag,
 );
 
-// Ready — connect, open databases, sync as before
-const remote = await tenant.connectToServer("https://sync.example.com", "todos");
-const db = await tenant.openDB("todos");
-await db.pullChangesFrom(remote);
+// Ready — sync as before, directory databases first
+await pullDatabase(tenant, "directory");
+await pullDatabase(tenant, "userdirectory");
+const db = await pullDatabase(tenant, "todos");
 ```
 
 The user's password is the only thing not stored on disk. Your application should prompt for it on startup (or use a platform-specific credential store like Keychain or Android Keystore).
@@ -334,14 +449,16 @@ For those who want to understand the cryptographic flow in more detail, here is 
 
 ### Tenant creation
 
-`createTenant` generates four key pairs and two symmetric keys:
+Step 1 generates the following keys:
 
 | Key | Type | Purpose |
 |-----|------|---------|
 | Admin signing key | Ed25519 | Signs directory entries (user registrations, revocations) |
 | Admin encryption key | RSA-OAEP (3072-bit) | Encrypts usernames in the directory for privacy |
 | User signing key | Ed25519 | Signs document changes (proves authorship) |
-| User encryption key | RSA-OAEP (3072-bit) | Encrypts the local KeyBag |
+| User encryption key | RSA-OAEP (3072-bit) | Encrypts the local KeyBag; receives the User-Key on this device |
+| User-Key | RSA-OAEP (3072-bit) | Receives keys and documents addressed to the person, on all their devices |
+| Device self-grant key | Ed25519 | Signs certificates for the person's own additional devices |
 | Tenant key | AES-256 | Encrypts document content (default encryption key) |
 | $publicinfos key | AES-256 | Encrypts directory access-control entries |
 
@@ -349,28 +466,33 @@ All private keys are encrypted with their respective passwords using PBKDF2 key 
 
 ### Join request / response
 
-The join request is a JSON object containing only public information:
+The join request contains only public information:
 
 ```json
 {
   "v": 1,
   "username": "cn=bob/o=acme",
+  "label": "Bob's laptop",
   "signingPublicKey": "-----BEGIN PUBLIC KEY-----\n...",
-  "encryptionPublicKey": "-----BEGIN PUBLIC KEY-----\n..."
+  "encryptionPublicKey": "-----BEGIN PUBLIC KEY-----\n...",
+  "userPublicKey": "-----BEGIN PUBLIC KEY-----\n...",
+  "deviceSelfGrantPublicKey": "-----BEGIN PUBLIC KEY-----\n..."
 }
 ```
 
-The join response contains the same metadata plus encrypted keys:
+With `format: "uri"` the same fields are packed into a shorter `"v": 3` form so that the request fits into a QR code.
+
+The join response names the tenant and carries the `$publicinfos` key, encrypted to the requesting device:
 
 ```json
 {
-  "v": 1,
+  "v": 3,
   "tenantId": "acme",
+  "username": "cn=bob/o=acme",
   "adminSigningPublicKey": "-----BEGIN PUBLIC KEY-----\n...",
   "adminEncryptionPublicKey": "-----BEGIN PUBLIC KEY-----\n...",
   "serverUrl": "https://sync.example.com",
-  "encryptedTenantKey": { "encrypted": "...", "salt": "...", "iv": "...", "iterations": 600000 },
-  "encryptedPublicInfosKey": { "encrypted": "...", "salt": "...", "iv": "...", "iterations": 600000 }
+  "encryptedDocKeys": [ ... ]
 }
 ```
 
@@ -445,6 +567,7 @@ MindooDB detects and uses this native backend automatically on React Native. Aft
 
 With the basic setup complete, there are several directions to explore depending on your needs:
 
+- **[User Keys](./userkeys.md)** — The User-Key document, device approval, device certificates, key rotation, and documents sealed to individual people.
 - **[Server Security](./server-security.md)** — System admin setup, capabilities-based authorization, `config.json` reference, and key rotation.
 - **[Architecture Specification](./specification.md)** — Deep dive into the cryptographic model, store architecture, and security guarantees.
 - **[Network Sync Protocol](./network-sync-protocol.md)** — Full endpoint contracts, capability negotiation, and performance optimization (bloom filters, cursor-based sync).

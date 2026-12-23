@@ -1,25 +1,20 @@
 import {
   BaseMindooTenantFactory,
   InMemoryContentAddressedStoreFactory,
-  KeyBag,
+  createCryptoAdapter,
 } from "mindoodb";
 
 async function main() {
   const storeFactory = new InMemoryContentAddressedStoreFactory();
-  const factory = new BaseMindooTenantFactory(storeFactory);
+  const factory = new BaseMindooTenantFactory(storeFactory, createCryptoAdapter());
 
-  const user = await factory.createUserId("CN=node-todo-user/O=demo", "user-password");
-  const adminUser = await factory.createUserId("CN=admin/O=demo", "admin-password");
-  const keyBag = new KeyBag(user.userEncryptionKeyPair.privateKey, "user-password");
-
-  const tenant = await factory.openTenant(
-    "node-todo-tenant",
-    adminUser.userSigningKeyPair.publicKey,
-    adminUser.userEncryptionKeyPair.publicKey,
-    user,
-    "user-password",
-    keyBag
-  );
+  const { tenant } = await factory.createTenant({
+    tenantId: "node-todo-tenant",
+    adminName: "CN=admin/O=demo",
+    adminPassword: "admin-password",
+    userName: "CN=node-todo-user/O=demo",
+    userPassword: "user-password",
+  });
 
   const db = await tenant.openDB("todos");
 

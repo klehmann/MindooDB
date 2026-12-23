@@ -106,11 +106,12 @@ pnpm add mindoodb
 import { 
   BaseMindooTenantFactory, 
   InMemoryContentAddressedStoreFactory,
+  createCryptoAdapter,
 } from "mindoodb";
 
 // 1. Set up storage (in-memory for demo; use file/server-backed for production)
 const storeFactory = new InMemoryContentAddressedStoreFactory();
-const factory = new BaseMindooTenantFactory(storeFactory);
+const factory = new BaseMindooTenantFactory(storeFactory, createCryptoAdapter());
 
 // 2. Create tenant (generates all keys, opens tenant, registers user — single call)
 const { tenant, adminUser, appUser, keyBag } = await factory.createTenant({
