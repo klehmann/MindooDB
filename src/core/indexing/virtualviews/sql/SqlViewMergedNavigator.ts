@@ -3,8 +3,8 @@
  * merged by the document sort key, each document once: what
  * VirtualViewMergedNavigator does for a view in memory (see there).
  *
- * Each leaf category below the given categories is a stream of its
- * documents in sort-key order, read in windows by keyset queries; the
+ * Each category below the given categories that has documents of its own is a
+ * stream of those documents in sort-key order, read in windows by keyset queries; the
  * streams are merged by sort key (a document in several categories has the
  * same sort key in each and is returned once, from the first category).
  * Entries keep their tree positions, so positions stay valid paging tokens.
@@ -34,7 +34,7 @@ function compareKeys(a: string, b: string): number {
 
 const WINDOW = 64;
 
-/** The documents of one leaf category, from a starting key on, in one direction. */
+/** The documents directly in one category, from a starting key on, in one direction. */
 class CategoryStream {
   private buffer: SqlViewEntry[] = [];
   private position = 0;
@@ -123,7 +123,7 @@ export class SqlViewMergedNavigator {
   private async leaves(): Promise<SqlViewEntry[]> {
     const leaves: SqlViewEntry[] = [];
     for (const root of await this.roots()) {
-      for (const leaf of await this.navigator.leafCategoriesBelow(root)) {
+      for (const leaf of await this.navigator.categoriesWithDocuments(root)) {
         if (!leaves.some((known) => known.catKey === leaf.catKey)) leaves.push(leaf);
       }
     }

@@ -6,7 +6,7 @@
  * without the tree, for views kept in SQLite (B6).
  */
 import type { CollationName } from "../../collation/collationKey";
-import { ColumnSorting, TotalMode } from "./types";
+import { CategorizationStyle, ColumnSorting, TotalMode } from "./types";
 import type { VirtualViewColumn } from "./VirtualViewColumn";
 import { viewCategoryComponent, viewCategoryKey, viewDocumentSortKey } from "./viewSortKeys";
 
@@ -16,9 +16,19 @@ export interface ViewRowLayout {
   sortColumns: Array<{ name: string; descending: boolean }>;
   totalColumns: Array<{ name: string; mode: TotalMode }>;
   collation: CollationName;
+  /**
+   * Where a category has both sub-categories and documents of its own (values
+   * "A" and "A\\B" in the last category column): sub-categories first. Only
+   * the navigation depends on it, not what is stored.
+   */
+  categoriesFirst?: boolean;
 }
 
-export function viewRowLayout(columns: readonly VirtualViewColumn[], collation: CollationName): ViewRowLayout {
+export function viewRowLayout(
+  columns: readonly VirtualViewColumn[],
+  collation: CollationName,
+  style: CategorizationStyle = CategorizationStyle.DOCUMENT_THEN_CATEGORY,
+): ViewRowLayout {
   const categoryColumns: ViewRowLayout["categoryColumns"] = [];
   const sortColumns: ViewRowLayout["sortColumns"] = [];
   const totalColumns: ViewRowLayout["totalColumns"] = [];
@@ -30,7 +40,8 @@ export function viewRowLayout(columns: readonly VirtualViewColumn[], collation: 
     }
     if (column.totalMode !== TotalMode.NONE) totalColumns.push({ name: column.name, mode: column.totalMode });
   }
-  return { categoryColumns, sortColumns, totalColumns, collation };
+  const categoriesFirst = style === CategorizationStyle.CATEGORY_THEN_DOCUMENT;
+  return { categoryColumns, sortColumns, totalColumns, collation, ...(categoriesFirst ? { categoriesFirst } : {}) };
 }
 
 /** One level of a row's category path. */

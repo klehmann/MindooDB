@@ -463,9 +463,10 @@ export class VirtualView {
       copyFrom?: string;
     } = {},
   ): Promise<this> {
-    const index = new SqlViewIndex(executor, viewId, viewRowLayout(this.columns, options.collation ?? "root"));
+    const layout = viewRowLayout(this.columns, options.collation ?? "root", this.categorizationStyle);
+    const index = new SqlViewIndex(executor, viewId, layout);
     if (options.copyFrom) {
-      const source = new SqlViewIndex(executor, options.copyFrom, viewRowLayout(this.columns, options.collation ?? "root"));
+      const source = new SqlViewIndex(executor, options.copyFrom, layout);
       const sourceState = (await source.readState()) as { version?: string } | null;
       if (sourceState?.version === version && !(await index.readState())) await index.copyFrom(options.copyFrom);
     }
