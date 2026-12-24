@@ -7,6 +7,24 @@ import {
   StoreEntryMetadata,
   StoreKind,
 } from "../../core/types";
+import { stampEntryReceipt, WitnessSigner } from "../../core/crypto/WitnessReceipt";
+import { NodeCryptoAdapter } from "../../node/crypto/NodeCryptoAdapter";
+
+/**
+ * A witness with a real key. Register its `publicKeyPem` as a trusted witness
+ * and set it as a store's `signer` when a test reads with access control on:
+ * there a `receivedAt` without a witness signature is an invalid receipt.
+ */
+export async function createTestWitness(): Promise<WitnessSigner> {
+  const subtle = new NodeCryptoAdapter().getSubtle();
+  const pair = (await subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+  const spki = Buffer.from(await subtle.exportKey("spki", pair.publicKey)).toString("base64");
+  return {
+    publicKeyPem: `-----BEGIN PUBLIC KEY-----\n${spki}\n-----END PUBLIC KEY-----`,
+    signingPrivateKey: pair.privateKey,
+    subtle,
+  };
+}
 
 /**
  * Test-only in-memory store that simulates a witness: it stamps a `receivedAt`
@@ -24,6 +42,8 @@ export class WitnessingInMemoryContentAddressedStore extends InMemoryContentAddr
   private witnessClock = 0;
   /** When false, entries are persisted un-witnessed (no receivedAt). */
   witnessingEnabled = true;
+  /** When set, entries get a complete, signed receipt instead of a bare `receivedAt`. */
+  signer?: WitnessSigner;
 
   override async putEntries(entries: StoreEntry[]): Promise<void> {
     const stamped = entries.map((entry) => {
@@ -32,7 +52,17 @@ export class WitnessingInMemoryContentAddressedStore extends InMemoryContentAddr
       }
       return { ...entry, receivedAt: this.nextWitnessTime() };
     });
-    return super.putEntries(stamped);
+    const signer = this.signer;
+    if (!signer) return super.putEntries(stamped);
+    return super.putEntries(
+      await Promise.all(
+        stamped.map(async (entry, i) =>
+          entry === entries[i]
+            ? entry
+            : { ...entry, ...(await stampEntryReceipt(entry, { dbid: this.getId(), receivedAt: entry.receivedAt! }, signer)) },
+        ),
+      ),
+    );
   }
 
   /** The next monotonic witness timestamp. */

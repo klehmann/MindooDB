@@ -1,5 +1,5 @@
 import { BaseMindooTenantFactory } from "../core/BaseMindooTenantFactory";
-import { WitnessingInMemoryContentAddressedStore } from "./_helpers/witnessingStore";
+import { createTestWitness, WitnessingInMemoryContentAddressedStore } from "./_helpers/witnessingStore";
 import {
   ContentAddressedStoreFactory,
   CreateStoreResult,
@@ -13,6 +13,7 @@ import {
 } from "../core/types";
 import { KeyBag } from "../core/keys/KeyBag";
 import { AccessDeniedError } from "../core/accesscontrol/AccessDeniedError";
+import type { WitnessSigner } from "../core/crypto/WitnessReceipt";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 
 /**
@@ -31,10 +32,13 @@ class SharedWitnessingStoreFactory implements ContentAddressedStoreFactory {
   private stores = new Map<string, CreateStoreResult>();
   private readonly ticks = { n: Date.now() };
 
+  constructor(private readonly witness: WitnessSigner) {}
+
   createStore(dbId: string, options?: OpenStoreOptions): CreateStoreResult {
     if (!this.stores.has(dbId)) {
-      const ticks = this.ticks;
+      const { ticks, witness } = this;
       class SharedClockStore extends WitnessingInMemoryContentAddressedStore {
+        override signer = witness;
         override nextWitnessTime(): number {
           return ++ticks.n;
         }
@@ -102,7 +106,8 @@ describe("Tier 2 field operators: memberOfFieldGroup + unchanged", () => {
   }
 
   beforeEach(async () => {
-    factory = new BaseMindooTenantFactory(new SharedWitnessingStoreFactory(), new NodeCryptoAdapter());
+    const witness = await createTestWitness();
+    factory = new BaseMindooTenantFactory(new SharedWitnessingStoreFactory(witness), new NodeCryptoAdapter());
 
     admin = await factory.createUserId("CN=admin/O=rooms", adminPassword);
     adminKeyBag = new KeyBag(admin.userEncryptionKeyPair.privateKey, adminPassword, new NodeCryptoAdapter());
@@ -126,6 +131,11 @@ describe("Tier 2 field operators: memberOfFieldGroup + unchanged", () => {
     aliceSigning = { publicKey: alice.userSigningKeyPair.publicKey, privateKey: alice.userSigningKeyPair.privateKey };
     bobSigning = { publicKey: bob.userSigningKeyPair.publicKey, privateKey: bob.userSigningKeyPair.privateKey };
 
+    await directory.addTrustedWitness!(
+      { witnessPublicKey: witness.publicKeyPem },
+      admin.userSigningKeyPair.privateKey,
+      adminPassword,
+    );
     await aclDir.setDefaultAccessPolicy({}, admin.userSigningKeyPair.privateKey, adminPassword);
     await aclDir.setDatabaseAccessPolicy(
       "rooms",
