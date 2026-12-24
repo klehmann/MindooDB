@@ -16,6 +16,7 @@
  * change rounds, a cursor and pages kept across changes).
  */
 import {
+  CategorizationStyle,
   ColumnSorting,
   SelectedOnly,
   TotalMode,
@@ -97,21 +98,59 @@ export interface NavigatorBackend {
   apply(change: ConformanceChange): Promise<void>;
 }
 
-/** Builds a backend holding `docs` (columns of {@link conformanceColumns}). */
-export type NavigatorBackendFactory = (docs: ConformanceDoc[]) => Promise<NavigatorBackend>;
+/** The shape of the view the contract runs on: columns, order of documents and sub-categories, documents. */
+export interface ConformanceVariant {
+  columns: VirtualViewColumn[];
+  /** Whether documents or sub-categories come first where a category has both. */
+  style: CategorizationStyle;
+  /** Adapts the generated documents (also those of later changes). */
+  mapDoc(doc: ConformanceDoc): ConformanceDoc;
+  /** Categories have documents next to sub-categories. */
+  mixedLevels: boolean;
+}
+
+/** Builds a backend holding `docs` in a view of `variant`. */
+export type NavigatorBackendFactory = (docs: ConformanceDoc[], variant: ConformanceVariant) => Promise<NavigatorBackend>;
 
 export const CONFORMANCE_ORIGIN = "conformance";
 export const SECOND_ORIGIN = "conformance2";
 
 /** Two category levels (the first one multi-valued), a descending category, a sort column, a sum and an average. */
-export function conformanceColumns(): VirtualViewColumn[] {
+export function conformanceColumns(year = ColumnSorting.DESCENDING, subject = ColumnSorting.ASCENDING): VirtualViewColumn[] {
   return [
     VirtualViewColumn.category("folder", { sorting: ColumnSorting.ASCENDING }),
-    VirtualViewColumn.category("year", { sorting: ColumnSorting.DESCENDING }),
-    VirtualViewColumn.sorted("subject", ColumnSorting.ASCENDING),
+    VirtualViewColumn.category("year", { sorting: year }),
+    VirtualViewColumn.sorted("subject", subject),
     VirtualViewColumn.total("amount", TotalMode.SUM),
     VirtualViewColumn.total("price", TotalMode.AVERAGE),
   ];
+}
+
+/** Documents only below the last category level. */
+export const PLAIN_VARIANT: ConformanceVariant = {
+  columns: conformanceColumns(),
+  style: CategorizationStyle.DOCUMENT_THEN_CATEGORY,
+  mapDoc: (doc) => doc,
+  mixedLevels: false,
+};
+
+/**
+ * Backslash values in the LAST category column: "2022" next to "2022\\H1"
+ * and "2022\\H1\\März", so categories hold documents next to
+ * sub-categories. Some documents are in both.
+ */
+export function mixedLevelsVariant(style: CategorizationStyle, year: ColumnSorting, subject: ColumnSorting): ConformanceVariant {
+  return {
+    columns: conformanceColumns(year, subject),
+    style,
+    mixedLevels: true,
+    mapDoc: (doc) => {
+      const value = String(doc.values.year);
+      const values = [value, value, `${value}\\H1`, `${value}\\H1\\März`, `${value}\\H2`, [value, `${value}\\H1`]];
+      const pick = [...doc.docId].reduce((sum, c) => sum + c.charCodeAt(0), Math.round(Number(doc.values.amount) * 10));
+      return { ...doc, values: { ...doc.values, year: values[pick % values.length] } };
+    },
+  };
 }
 
 function pseudoRandom(seed: number): () => number {
@@ -186,15 +225,15 @@ function applyToTree(view: VirtualView, change: ConformanceChange): void {
 }
 
 /** The view over `docs`, in memory. */
-export function buildConformanceView(docs: ConformanceDoc[]): VirtualView {
-  const view = new VirtualView(conformanceColumns());
+export function buildConformanceView(docs: ConformanceDoc[], variant: ConformanceVariant = PLAIN_VARIANT): VirtualView {
+  const view = new VirtualView(variant.columns).setCategorizationStyle(variant.style);
   for (const change of additionsByOrigin(docs)) applyToTree(view, change);
   return view;
 }
 
 /** The backend of a view in memory. */
-export async function inMemoryBackend(docs: ConformanceDoc[]): Promise<NavigatorBackend> {
-  const view = buildConformanceView(docs);
+export async function inMemoryBackend(docs: ConformanceDoc[], variant: ConformanceVariant): Promise<NavigatorBackend> {
+  const view = buildConformanceView(docs, variant);
   return {
     view,
     apply: async (change) => applyToTree(view, change),
@@ -215,8 +254,8 @@ export function buildNavigator(view: VirtualView, options: NavigatorOptions): Vi
 /** The oracle: synchronous tree cursors over its own copy of the data. */
 export class ConformanceOracle {
   readonly view: VirtualView;
-  constructor(docs: ConformanceDoc[]) {
-    this.view = buildConformanceView(docs);
+  constructor(docs: ConformanceDoc[], variant: ConformanceVariant = PLAIN_VARIANT) {
+    this.view = buildConformanceView(docs, variant);
   }
   apply(change: ConformanceChange): void {
     applyToTree(this.view, change);
@@ -301,7 +340,11 @@ export const HIDING_ACCESS_CHECK: IViewEntryAccessCheck = {
 };
 
 /** A round of random changes: edits (also moving folders), removals, new documents, in both origins. */
-export function changeRound(round: number, live: Map<string, ConformanceDoc>): ConformanceChange[] {
+export function changeRound(
+  round: number,
+  live: Map<string, ConformanceDoc>,
+  mapDoc: ConformanceVariant["mapDoc"] = PLAIN_VARIANT.mapDoc,
+): ConformanceChange[] {
   const random = pseudoRandom(100 + round);
   const fresh = conformanceDocs(30, 200 + round);
   const folders = ["Inbox", "Archiv", "Neu", "Projekte\\Gamma", "Projekte\\Beta\\Q1", ["Zebra", "Neu"], ""];
@@ -332,14 +375,15 @@ export function changeRound(round: number, live: Map<string, ConformanceDoc>): C
     of(added.origin).additions.push(added);
     live.set(`${added.origin}/${added.docId}`, added);
   }
-  return [...changes.values()];
+  return [...changes.values()].map((change) => ({ ...change, additions: change.additions.map(mapDoc) }));
 }
+
 /** Registers the contract for one backend (call inside `describe`). */
-export function describeAsyncNavigatorConformance(factory: NavigatorBackendFactory): void {
-  const docs = contractDocs();
+export function describeAsyncNavigatorConformance(factory: NavigatorBackendFactory, variant: ConformanceVariant = PLAIN_VARIANT): void {
+  const docs = contractDocs().map(variant.mapDoc);
   const both = async (options: NavigatorOptions) => {
-    const oracle = new ConformanceOracle(docs);
-    const backend = await factory(docs);
+    const oracle = new ConformanceOracle(docs, variant);
+    const backend = await factory(docs, variant);
     return { oracle: oracle.cursor(options), nav: buildNavigator(backend.view, options), oracleData: oracle, backend };
   };
 
@@ -515,7 +559,7 @@ export function describeAsyncNavigatorConformance(factory: NavigatorBackendFacto
       expect(await navWalk(nav, true)).toEqual(oracleWalk(oracle, true));
 
       // isExpanded / isExpandedByDocId on every category (of the fully expanded view).
-      const all = new ConformanceOracle(docs).cursor(ALL);
+      const all = new ConformanceOracle(docs, variant).cursor(ALL);
       all.expandAll();
       const expected: Array<[unknown[], boolean, boolean]> = [];
       const actual: Array<[unknown[], boolean, boolean]> = [];
@@ -549,16 +593,38 @@ export function describeAsyncNavigatorConformance(factory: NavigatorBackendFacto
       }
     });
 
-    it("orders sub-categories before the next column's categories, each in its column's direction", async () => {
-      const { nav } = await both(ALL);
-      const projekte = (await nav.findCategoryEntryByParts(["Projekte"]))!;
-      const values = (await nav.childCategories(projekte)).map((entry) => entry.getCategoryValue());
-      // Folder sub-categories ascending, then the year categories descending.
-      const years = values.filter((value) => typeof value === "number") as number[];
-      expect(values).toEqual(["Alpha", "Beta", "Gamma", ...years]);
-      expect(years.length).toBeGreaterThan(1);
-      expect(years).toEqual([...years].sort((a, b) => b - a));
-    });
+    if (variant.mixedLevels) {
+      it("shows every document of a category that also has sub-categories, in the order of the style", async () => {
+        const { nav } = await both(ALL);
+        nav.expandAll();
+        const entries = await navWalk(nav, false);
+        const mixed = entries.filter((entry) => entry.childCategoryCount > 0 && entry.childDocumentCount > 0);
+        expect(mixed.length).toBeGreaterThan(10);
+        for (const category of mixed) {
+          const children = entries.filter((entry) => entry.parentPosition === category.position);
+          expect(children.map((child) => child.siblingIndex)).toEqual(children.map((_, i) => i + 1));
+          const documents = Array<string>(category.childDocumentCount).fill("document");
+          const categories = Array<string>(category.childCategoryCount).fill("category");
+          expect(children.map((child) => child.kind)).toEqual(
+            variant.style === CategorizationStyle.CATEGORY_THEN_DOCUMENT ? [...categories, ...documents] : [...documents, ...categories],
+          );
+        }
+        // Each row of a document once: as many as the top categories count.
+        const top = entries.filter((entry) => entry.level === 0);
+        expect(entries.filter((entry) => entry.kind === "document")).toHaveLength(top.reduce((sum, entry) => sum + entry.descendantDocumentCount, 0));
+      });
+    } else {
+      it("orders sub-categories before the next column's categories, each in its column's direction", async () => {
+        const { nav } = await both(ALL);
+        const projekte = (await nav.findCategoryEntryByParts(["Projekte"]))!;
+        const values = (await nav.childCategories(projekte)).map((entry) => entry.getCategoryValue());
+        // Folder sub-categories ascending, then the year categories descending.
+        const years = values.filter((value) => typeof value === "number") as number[];
+        expect(values).toEqual(["Alpha", "Beta", "Gamma", ...years]);
+        expect(years.length).toBeGreaterThan(1);
+        expect(years).toEqual([...years].sort((a, b) => b - a));
+      });
+    }
 
     it("lists children of every category, both orders", async () => {
       const { oracle, nav } = await both(ALL);
@@ -670,7 +736,7 @@ export function describeAsyncNavigatorConformance(factory: NavigatorBackendFacto
         await collapseBoth(oracle, nav, [["Archiv"], ["Projekte", "Beta"]]);
         const live = liveDocs();
         for (let round = 0; round < 8; round++) {
-          await applyBoth(oracleData, backend, changeRound(round, live));
+          await applyBoth(oracleData, backend, changeRound(round, live, variant.mapDoc));
           for (const backwards of [false, true]) {
             expect({ round, backwards, entries: await navWalk(nav, backwards) }).toEqual({ round, backwards, entries: oracleWalk(oracle, backwards) });
           }
@@ -730,7 +796,7 @@ export function describeAsyncNavigatorConformance(factory: NavigatorBackendFacto
       for (const withCategories of [true, false]) {
         it(`keeps moving like the tree after: ${edit.name} (${withCategories ? "categories+documents" : "documents"})`, async () => {
           const options = { withCategories, withDocuments: true };
-          const oracle = new ConformanceOracle(docs).cursor(options);
+          const oracle = new ConformanceOracle(docs, variant).cursor(options);
           oracle.expandAll();
           const positions = oracleWalk(oracle, false).filter((entry) => entry.kind === "document").map((entry) => entry.position);
           for (const position of positions.filter((_, i) => i % 97 === 13).slice(0, 4)) {
@@ -763,7 +829,7 @@ export function describeAsyncNavigatorConformance(factory: NavigatorBackendFacto
         const expected: ViewEntrySnapshot[] = [];
         while (expected.length < 25 && oracle.gotoNext()) expected.push(current(oracle)!);
         expect({ round, page: snapAll(await nav.readEntries({ count: 25 })) }).toEqual({ round, page: expected });
-        await applyBoth(oracleData, backend, changeRound(round + 50, live));
+        await applyBoth(oracleData, backend, changeRound(round + 50, live, variant.mapDoc));
       }
     });
   });

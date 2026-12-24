@@ -9,7 +9,6 @@ import { SqlViewIndex } from "../core/indexing/virtualviews/sql/SqlViewIndex";
 import { SqlViewNavigator } from "../core/indexing/virtualviews/sql/SqlViewNavigator";
 import { createNodeSqliteExecutor } from "../node/appendonlystores/sqlite/NodeSqliteStore";
 import type { SqliteExecutor } from "../core/appendonlystores/sqlite/SqliteDriver";
-import { RpcSqliteExecutor, SqlRpcServer, type SqlRpcClientTransport, type SqlRpcRequest } from "../core/appendonlystores/rpc/SqlRpc";
 import { VirtualViewFactory } from "../core/indexing/virtualviews/VirtualViewFactory";
 import { SqlViewMergedNavigator } from "../core/indexing/virtualviews/sql/SqlViewMergedNavigator";
 import type { ViewEntry } from "../core/indexing/virtualviews/ViewEntry";
@@ -23,6 +22,7 @@ import {
   describeAsyncNavigatorConformance,
   snapshotViewEntry,
 } from "./_helpers/asyncNavigatorConformance";
+import { bridge } from "./_helpers/sqlViewBackend";
 
 describe("SqlViewNavigator conformance", () => {
   let n = 0;
@@ -128,28 +128,6 @@ describe("SqlViewNavigator bulk reads", () => {
 });
 
 describe("SqlViewNavigator over SQL RPC", () => {
-  /** A bridge in one process: JSON both ways; `oldServer` answers like a server without procedures. */
-  function bridge(db: DatabaseSync, oldServer = false) {
-    const server = new SqlRpcServer({
-      openDatabase: async () => createNodeSqliteExecutor(db),
-      bytes: { take: async () => null, offer: async () => undefined },
-    });
-    const calls: SqlRpcRequest[] = [];
-    const transport: SqlRpcClientTransport = {
-      call: async (request) => {
-        const sent = JSON.parse(JSON.stringify(request)) as SqlRpcRequest;
-        calls.push(sent);
-        if (oldServer && sent.ops.some((op) => op.op === "call")) {
-          return { results: [], error: { index: 0, message: "SQL RPC: unknown op call" } };
-        }
-        return JSON.parse(JSON.stringify(await server.handle(sent)));
-      },
-      sendBytes: async () => undefined,
-      receiveBytes: async () => new Uint8Array(),
-    };
-    return { executor: new RpcSqliteExecutor(transport, { scope: "s", connection: "views" }), calls };
-  }
-
   async function setup() {
     const db = new DatabaseSync(":memory:");
     const local = createNodeSqliteExecutor(db);
@@ -265,7 +243,7 @@ describe("SqlViewNavigator over SQL RPC", () => {
   it("reads locally when the server has no procedures", async () => {
     const { db, local, layout } = await setup();
     const expected = await walk(await prepare(local, layout));
-    const { executor, calls } = bridge(db, true);
+    const { executor, calls } = bridge(db, "none");
     expect(await walk(await prepare(executor, layout))).toEqual(expected);
     expect(calls.filter((call) => call.ops.some((op) => op.op === "call"))).toHaveLength(1);
   });

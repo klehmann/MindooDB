@@ -14,7 +14,7 @@
 import type { SqliteExecutor, SqliteValue } from "../sqlite/SqliteDriver";
 import { concatBytes, splitBytes } from "./storeRpcCodec";
 import { generateRandomUuid } from "../../utils/idGeneration";
-import { SQL_VIEW_READ_ENTRIES, sqlViewReadEntriesProcedure } from "../../indexing/virtualviews/sql/SqlViewNavigator";
+import { SQL_VIEW_READ_ENTRIES, SQL_VIEW_READ_ENTRIES_V1, sqlViewReadEntriesProcedure } from "../../indexing/virtualviews/sql/SqlViewNavigator";
 
 export type SqlRpcOpKind = "exec" | "run" | "get" | "all" | "call";
 
@@ -24,6 +24,8 @@ export type SqlRpcProcedure = (executor: SqliteExecutor, args: string) => Promis
 /** Procedures every server offers (see SqliteExecutor.callProcedure). */
 const BUILTIN_PROCEDURES: Record<string, SqlRpcProcedure> = {
   [SQL_VIEW_READ_ENTRIES]: sqlViewReadEntriesProcedure,
+  // Clients from before categories with both documents and sub-categories were read in full.
+  [SQL_VIEW_READ_ENTRIES_V1]: sqlViewReadEntriesProcedure,
 };
 
 export interface SqlRpcOp {
