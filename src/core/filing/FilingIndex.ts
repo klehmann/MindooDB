@@ -4,6 +4,7 @@ import { isPreEpochFeedCursor } from "../utils/feedCursor";
 import type { LocalCacheStore } from "../cache/LocalCacheStore";
 import { generateRandomUuid } from "../utils/idGeneration";
 import { formatFilingRef, physicalFilingRefKey, resolveFilingRef, type FilingRefBase } from "./refs";
+import { isLostPosition, restartSequence, type LostSequenceRange } from "../indexing/sequenceRestart";
 
 /** Document type of a filing sidecar (one per filed document and store). */
 export const FILING_SIDECAR_TYPE = "$filing";
@@ -137,7 +138,7 @@ export class FilingIndex implements ICacheable {
   private log: Array<[number, string[]]> = [];
   private logRefCount: number = 0;
   /** Seq ranges a crashed previous run may have handed out (see DocumentSummaryStore). */
-  private lostSeqRanges: Array<[number, number]> = [];
+  private lostSeqRanges: LostSequenceRange[] = [];
 
   private updatePromise: Promise<void> | null = null;
   private updatePending: boolean = false;
@@ -429,7 +430,7 @@ export class FilingIndex implements ICacheable {
       position.generation !== this.generation ||
       position.seq < this.logStartSeq ||
       position.seq > this.seq ||
-      this.lostSeqRanges.some(([start, end]) => position.seq > start && position.seq <= end)
+      isLostPosition(this.lostSeqRanges, position.seq)
     ) {
       return { ...current, refs: "all" };
     }
@@ -775,13 +776,13 @@ export class FilingIndex implements ICacheable {
 
     // A previous run may have handed out seqs after this persisted state
     // (and views may have consumed them): jump past them.
-    const jump = 2 ** 30;
-    this.lostSeqRanges = [...this.lostSeqRanges, [this.seq, this.seq + jump]];
+    const restartSeq = restartSequence(this.seq);
+    this.lostSeqRanges = [...this.lostSeqRanges, [this.seq, restartSeq]];
     if (this.lostSeqRanges.length > 20) {
       const dropped = this.lostSeqRanges.splice(0, this.lostSeqRanges.length - 20);
       this.logStartSeq = Math.max(this.logStartSeq, dropped[dropped.length - 1][1]);
     }
-    this.seq += jump;
+    this.seq = restartSeq;
     // This instance continues with its own chain: its first flush writes a
     // snapshot.
     this.ownSnapshot = false;

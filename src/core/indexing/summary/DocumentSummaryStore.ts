@@ -29,6 +29,7 @@ import {
   SUMMARY_SETUP_FIELD,
 } from "./types";
 import { extractSummaryFields, isFieldPathCovered } from "./extractSummaryFields";
+import { isLostPosition, restartSequence, type LostSequenceRange } from "../sequenceRestart";
 
 /**
  * Index builds read every document once: keep what they materialize out of
@@ -41,8 +42,6 @@ const DEFAULT_BUCKET_COUNT = 64;
 const TABLE_READ_PAGE = 5000;
 /** Keep at most this many removals for delta readers (older readers rescan). */
 const MAX_TOMBSTONES = 5000;
-/** Sequence jump on restore (see lostSeqRanges). */
-const LOST_SEQ_JUMP = 2 ** 30;
 /**
  * Minimum time between periodic flushes while an update run is in progress.
  * A catch-up (initial replication, chunked sync ingest) dirties nearly every
@@ -122,7 +121,7 @@ export class DocumentSummaryStore implements ICacheable {
    * persisting them (it crashed after a reader saw them). On restore the
    * sequence jumps past such a range; readers positioned inside it rescan.
    */
-  private lostSeqRanges: Array<[number, number]> = [];
+  private lostSeqRanges: LostSequenceRange[] = [];
 
   // --- persistence state ---
   private cacheManager: CacheManager | null = null;
@@ -783,7 +782,7 @@ export class DocumentSummaryStore implements ICacheable {
       position.generation !== this.generation ||
       position.seq < this.tombstoneHorizon ||
       position.seq > this.updateSeq ||
-      this.lostSeqRanges.some(([start, end]) => position.seq > start && position.seq <= end)
+      isLostPosition(this.lostSeqRanges, position.seq)
     ) {
       return null;
     }
@@ -1566,12 +1565,13 @@ export class DocumentSummaryStore implements ICacheable {
       }
       // The previous process may have handed out (and readers may have
       // seen) seqs after the persisted state: never reuse them.
-      this.lostSeqRanges = [...(meta.lostSeqRanges ?? []), [this.updateSeq, this.updateSeq + LOST_SEQ_JUMP]];
+      const restartSeq = restartSequence(this.updateSeq);
+      this.lostSeqRanges = [...(meta.lostSeqRanges ?? []), [this.updateSeq, restartSeq]];
       if (this.lostSeqRanges.length > 20) {
         const dropped = this.lostSeqRanges.splice(0, this.lostSeqRanges.length - 20);
         this.tombstoneHorizon = Math.max(this.tombstoneHorizon, dropped[dropped.length - 1][1]);
       }
-      this.updateSeq += LOST_SEQ_JUMP;
+      this.updateSeq = restartSeq;
       this.metaDirty = true;
     } else {
       // Cache of an older version: no usable sequence, readers rescan once.
