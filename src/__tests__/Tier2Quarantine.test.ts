@@ -116,6 +116,65 @@ describe("Tier 2 content-rule quarantine (materialization)", () => {
     aliceUsername = aliceLookup!.username;
   }, 60000);
 
+  it("does not accept a time before the revocation without a witness signature", async () => {
+    const directory = await writerTenant.openDirectory();
+    await directory.setDefaultAccessPolicy(
+      { disableAllAccessChecksAndPolicies: false },
+      admin.userSigningKeyPair.privateKey,
+      adminPassword,
+    );
+    const crm = await writerTenant.openDB("crm");
+    const create = async (user: PrivateUserId, password: string) =>
+      (
+        await crm.createDocument({
+          signingKeyPair: {
+            publicKey: user.userSigningKeyPair.publicKey,
+            privateKey: user.userSigningKeyPair.privateKey,
+          },
+          signingKeyPassword: password,
+          initialValues: { title: user.username },
+        })
+      ).getId();
+    const aliceDocId = await create(alice, alicePassword);
+    const bobDocId = await create(bob, bobPassword);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const whileGranted = Date.now();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await directory.revokeUser(aliceUsername, {}, admin.userSigningKeyPair.privateKey, adminPassword);
+
+    // A replica that got the entries from someone else. Its directory has times
+    // of its own; Alice's entries claim one at which she was still granted.
+    const readerStores = new SharedInMemoryStoreFactory();
+    const copy = async (dbId: string, receivedAt: (createdAt: number, author: string) => number | undefined) => {
+      const from = storeFactory.createStore(dbId).docStore;
+      const entries = await from.getEntries(await from.getAllIds());
+      await readerStores.createStore(dbId).docStore.putEntries(
+        entries.map((e) => ({ ...e, receivedAt: receivedAt(e.createdAt, e.createdByPublicKey) })),
+      );
+    };
+    await copy("directory", (createdAt) => createdAt);
+    await copy("crm", (_, author) => (author === alice.userSigningKeyPair.publicKey ? whileGranted : undefined));
+    const reader = await new BaseMindooTenantFactory(readerStores, new NodeCryptoAdapter()).openTenant(
+      tenantId,
+      admin.userSigningKeyPair.publicKey,
+      admin.userEncryptionKeyPair.publicKey,
+      bob,
+      bobPassword,
+      await keyBagFor(bob, bobPassword),
+    );
+    const readerCrm = await reader.openDB("crm");
+    await readerCrm.syncStoreChanges();
+
+    expect((await readerCrm.getDocument(bobDocId)).getData().title).toBe(bob.username);
+    await expect(readerCrm.getDocument(aliceDocId)).rejects.toThrow();
+    expect(readerCrm.getQuarantineLog!()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ docId: aliceDocId, reason: "invalid_witness_receipt", detail: "incomplete witness receipt" }),
+      ]),
+    );
+  }, 60000);
+
   it("quarantines a content-rule-violating change on a fresh replica, keeping the document at the last valid state", async () => {
     const crm = await writerTenant.openDB("crm");
 

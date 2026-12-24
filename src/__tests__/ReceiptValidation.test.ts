@@ -122,6 +122,31 @@ describe("receiptValidation", () => {
       expect(result.noReceipt).toBe(true);
     });
 
+    it.each(["receivedAt", "receivedByPublicKey", "receivedDateSignature"] as const)(
+      "rejects a receipt without %s",
+      async (missing) => {
+        const signer = await generateSigner();
+        const entry = baseEntry();
+        const stamp = await stampEntryReceipt(entry, { dbid, receivedAt: 1_700_000_005_000 }, signer);
+        const validator = new WitnessReceiptValidator();
+        const result = await validator.validate({ ...entry, ...stamp, [missing]: undefined }, {
+          dbid,
+          trustedWitnessKeys: new Set([signer.publicKeyPem]),
+          nowMs: 1_700_000_010_000,
+        }, subtle);
+        expect(result).toEqual({ ok: false, reason: "incomplete witness receipt" });
+      },
+    );
+
+    it("rejects a bare receivedAt", async () => {
+      const result = await new WitnessReceiptValidator().validate(
+        { ...baseEntry(), receivedAt: 1_700_000_005_000 },
+        { dbid, trustedWitnessKeys: new Set(), nowMs: 1_700_000_010_000 },
+        subtle,
+      );
+      expect(result.ok).toBe(false);
+    });
+
     it("accepts a valid receipt from a trusted witness", async () => {
       const signer = await generateSigner();
       const entry = baseEntry();

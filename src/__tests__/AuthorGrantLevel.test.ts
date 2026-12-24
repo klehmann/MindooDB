@@ -1,5 +1,5 @@
 import { BaseMindooTenantFactory } from "../core/BaseMindooTenantFactory";
-import { WitnessingInMemoryContentAddressedStore } from "./_helpers/witnessingStore";
+import { createTestWitness, WitnessingInMemoryContentAddressedStore } from "./_helpers/witnessingStore";
 import {
   ContentAddressedStoreFactory,
   CreateStoreResult,
@@ -13,6 +13,7 @@ import {
 } from "../core/types";
 import { KeyBag } from "../core/keys/KeyBag";
 import { AccessDeniedError } from "../core/accesscontrol/AccessDeniedError";
+import type { WitnessSigner } from "../core/crypto/WitnessReceipt";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 
 /**
@@ -25,10 +26,13 @@ class SharedWitnessingStoreFactory implements ContentAddressedStoreFactory {
   private stores = new Map<string, CreateStoreResult>();
   private readonly ticks = { n: Date.now() };
 
+  constructor(private readonly witness: WitnessSigner) {}
+
   createStore(dbId: string, options?: OpenStoreOptions): CreateStoreResult {
     if (!this.stores.has(dbId)) {
-      const ticks = this.ticks;
+      const { ticks, witness } = this;
       class SharedClockStore extends WitnessingInMemoryContentAddressedStore {
+        override signer = witness;
         override nextWitnessTime(): number {
           return ++ticks.n;
         }
@@ -107,7 +111,8 @@ describe("$author at grant level", () => {
   }
 
   beforeEach(async () => {
-    storeFactory = new SharedWitnessingStoreFactory();
+    const witness = await createTestWitness();
+    storeFactory = new SharedWitnessingStoreFactory(witness);
     factory = new BaseMindooTenantFactory(storeFactory, new NodeCryptoAdapter());
 
     admin = await factory.createUserId("CN=admin/O=ag", adminPassword);
@@ -162,6 +167,11 @@ describe("$author at grant level", () => {
       privateKey: bob.userSigningKeyPair.privateKey,
     };
 
+    await directory.addTrustedWitness!(
+      { witnessPublicKey: witness.publicKeyPem },
+      admin.userSigningKeyPair.privateKey,
+      adminPassword,
+    );
     await aclDir.setDefaultAccessPolicy({}, admin.userSigningKeyPair.privateKey, adminPassword);
     await aclDir.setDatabaseAccessPolicy(
       "notes",

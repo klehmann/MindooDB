@@ -354,6 +354,10 @@ slip an entry "before" a policy that would have denied it (or, symmetrically, to
 make an entry look newer). Receivers therefore validate `receivedAt`, not just the
 signature:
 
+- **All or nothing.** A receipt with one of its three fields missing is invalid, not
+  absent: a bare `receivedAt` is only a claim of whoever handed the entry over. The
+  same holds where an entry is judged outside materialization: an ended delegated
+  admin's entry is judged at `receivedAt` only if the receipt verifies, otherwise now.
 - **Per-witness monotonicity.** For each trusted witness key, `receivedAt` must be
   **non-decreasing** in the order entries are accepted from that witness. A receipt
   whose `receivedAt` is earlier than one already accepted from the same witness is

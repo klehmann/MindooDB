@@ -166,8 +166,15 @@ export class WitnessReceiptValidator {
     const { receivedAt, receivedByPublicKey, receivedDateSignature } = entry;
 
     // No receipt: a purely local entry. Nothing to validate here.
-    if (receivedAt === undefined || !receivedByPublicKey || !receivedDateSignature) {
+    if (receivedAt === undefined && !receivedByPublicKey && !receivedDateSignature) {
       return { ok: true, noReceipt: true };
+    }
+    // A partial receipt is an invalid one. `receivedAt` selects the time the
+    // author is judged at and only the witness signature vouches for it, so a
+    // bare `receivedAt` would let a revoked device pick a time before its
+    // revocation.
+    if (receivedAt === undefined || !receivedByPublicKey || !receivedDateSignature) {
+      return { ok: false, reason: "incomplete witness receipt" };
     }
 
     // The witness must be currently trusted (§6.4).

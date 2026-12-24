@@ -1960,6 +1960,30 @@ export class BaseMindooTenant implements MindooTenant {
     }
   }
 
+  /**
+   * Whether `entry` was signed by a key that was an admin at its witness time.
+   * That time counts only with a valid receipt of a witness trusted then:
+   * otherwise a former admin could name a time inside the old window. Such an
+   * entry is judged now, like one without a receipt.
+   */
+  private async isAdminEntry(entry: StoreEntryMetadata, dbId?: string): Promise<boolean> {
+    const signer = entry.createdByPublicKey;
+    const isAdminNow = await this.isAdminSigningKeyAt(signer, semanticNow());
+    if (entry.receivedAt === undefined) return isAdminNow;
+    const wasAdmin = await this.isAdminSigningKeyAt(signer, entry.receivedAt);
+    if (wasAdmin === isAdminNow) return isAdminNow;
+    // The resolver reads the store directly, so this never waits for a
+    // directory load that may be verifying this very entry.
+    const witness = entry.receivedByPublicKey;
+    if (!dbId || !witness || !(await this.directoryAdminResolver?.isTrustedWitnessAt(witness, entry.receivedAt))) {
+      return isAdminNow;
+    }
+    const receipt = await new Ed25519WitnessProvider({ subtle: this.cryptoAdapter.getSubtle() })
+      .createVerifier()
+      .validate(entry, { dbid: dbId, trustedWitnessKeys: new Set([witness]), nowMs: semanticNow() });
+    return receipt.ok ? wasAdmin : isAdminNow;
+  }
+
   async verifyEntrySignature(
     entry: StoreEntryMetadata,
     encryptedData: Uint8Array,
@@ -1978,7 +2002,7 @@ export class BaseMindooTenant implements MindooTenant {
       signingKeysEqual(entry.createdByPublicKey, this.administrationPublicKey) ||
       (typeof peek === "function" &&
         peek.call(directory, entry.createdByPublicKey) !== true &&
-        (await this.isAdminSigningKeyAt(entry.createdByPublicKey, entry.receivedAt ?? semanticNow())));
+        (await this.isAdminEntry(entry, options?.dbId)));
     if (!isTrusted) {
       isTrusted = await directory.validatePublicSigningKey(entry.createdByPublicKey);
     }

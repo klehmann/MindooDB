@@ -460,6 +460,16 @@ describe("delegated administrators (§6.13)", () => {
     expect(await t.karstenDirectory.isAdminAt(t.janeAdminPub, Number.MAX_SAFE_INTEGER)).toBe(false);
     const after = await t.karsten.getUserKeyManager().publishedUserKeyFor(bobUser.username);
     expect(after?.fingerprint).toBe(before!.fingerprint);
+
+    // What keeps it valid is the witness signature, not the time it names.
+    const store = (await openDb(t.karsten, USER_DIRECTORY_DB_ID)).getStore();
+    const signed = (await store.getEntries(await store.getAllIds())).find((e) => e.createdByPublicKey === t.janeAdminPub)!;
+    const verify = (entry: typeof signed) =>
+      t.karsten.verifyEntrySignature(entry, entry.encryptedData, { dbId: USER_DIRECTORY_DB_ID });
+    expect(await verify(signed)).toBe(true);
+    expect(await verify({ ...signed, receivedDateSignature: undefined })).toBe(false);
+    expect(await verify({ ...signed, receivedByPublicKey: undefined, receivedDateSignature: undefined })).toBe(false);
+    expect(await verify({ ...signed, receivedAt: signed.receivedAt! + 1 })).toBe(false);
   });
 
   test("reactivation starts a new window; the gap stays a gap", async () => {
