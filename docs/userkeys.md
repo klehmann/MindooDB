@@ -875,7 +875,7 @@ A generation counts only when the change that gave it its current value (`public
 
 1. **Root.** The value was already in the document's `doc_create`. Only the administrator (from the join request) or the person may create the document.
 2. **Signed.** One of its `signatures` verifies over the generation with the `signingPublicKey` of the previous generation that counts, or with the person's self-grant key from the grant. The self-grant key does not count for changes after its `revokedAt`.
-3. **Adoption.** The lowest epoch was replaced while the document had no device wrap at all, self-signed with its new `signingPublicKey`. This is the pending document of section 4.2, which nobody could use yet.
+3. **Adoption.** The lowest epoch was replaced while the document had no device wrap at all, self-signed with its new `signingPublicKey`. This is the pending document of section 4.2, which nobody could use yet. For changes that do not build on each other, trusted time decides which came first.
 4. **Legacy.** The change's trusted time (its witness time, section 8 of [accesscontrol.md](accesscontrol.md)) is before the cutoff.
 
 The **cutoff** is the earlier of two values. The first is the tenant-wide `requireUserKeyGenerationSignatureSince` in the admin-signed default policy. New tenants are created with it set; for an existing tenant, `directory.requireUserKeyGenerationSignatures(adminKey, password)` sets it once. The second is the person's `deviceSelfGrant.grantedAt`. Without either, every generation counts as before, so existing tenants keep working until the administrator turns the check on.

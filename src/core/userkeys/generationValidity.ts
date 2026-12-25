@@ -25,7 +25,8 @@ import type { UserKeyDocumentPayload, UserKeyGeneration } from "./types";
  *    generation.
  * 3. **Adoption:** the lowest epoch was replaced while the document had no
  *    device wraps at all (a pending document nobody could use yet), signed by
- *    its own new `signingPublicKey`.
+ *    its own new `signingPublicKey`. Changes that do not build on each other
+ *    are compared by trusted time.
  * 4. **Legacy:** the change's trusted (witness) time is before the cutoff.
  *    The cutoff is the earlier of the tenant's
  *    `requireUserKeyGenerationSignatureSince` and the person's
@@ -53,7 +54,10 @@ export interface GenerationVersion {
   trustedTime: number;
   /** Set by the document's `doc_create`. */
   isCreate: boolean;
-  /** The document had no device wrap in any generation right before. */
+  /**
+   * The document had no device wrap in any generation right before, neither in
+   * what the change builds on nor in a parallel change that came first.
+   */
   pendingBefore: boolean;
 }
 
@@ -73,6 +77,15 @@ function hasAnyWrap(payload: Partial<UserKeyDocumentPayload> | null | undefined)
   return false;
 }
 
+/** Normalized public key of the lowest epoch. */
+function firstPublicKey(payload: Partial<UserKeyDocumentPayload> | null): string | undefined {
+  const epochs = Object.keys(payload?.userKeys ?? {}).filter((e) => /^\d+$/.test(e));
+  if (epochs.length === 0) return undefined;
+  const lowest = epochs.reduce((a, b) => (BigInt(a) < BigInt(b) ? a : b));
+  const key = payload!.userKeys![lowest]?.publicKey;
+  return key ? normalizePublicKeyPem(key) : undefined;
+}
+
 /**
  * Record, per epoch, each distinct value with the trusted time of the change
  * that introduced it. Works on the signed change DAG: for every entry the
@@ -85,8 +98,11 @@ export async function loadGenerationHistory(
   docId: string,
 ): Promise<GenerationHistory> {
   const metas: StoreEntryMetadata[] = await db.getStore().findNewEntriesForDoc([], docId);
-  const ids = metas.map((m) => m.id).sort();
-  const stamp = `${ids.length}:${ids.join(",").length}:${ids[ids.length - 1] ?? ""}`;
+  // With the receipts, which can arrive after their entries.
+  const stamp = metas
+    .map((m) => `${m.id}:${m.receivedAt ?? ""}`)
+    .sort()
+    .join(",");
   let perDb = historyCache.get(db);
   if (!perDb) {
     perDb = new Map();
@@ -108,14 +124,52 @@ export async function loadGenerationHistory(
     return data;
   };
 
-  for (const meta of metas) {
-    if (meta.entryType !== "doc_create" && meta.entryType !== "doc_change") continue;
+  const changes = metas.filter((m) => m.entryType === "doc_create" || m.entryType === "doc_change");
+  const byId = new Map(metas.map((m) => [m.id, m]));
+  const buildsOn = (id: string, ancestor: string): boolean => {
+    const seen = new Set<string>();
+    const open = [id];
+    while (open.length > 0) {
+      for (const parent of byId.get(open.pop()!)?.dependencyIds ?? []) {
+        if (parent === ancestor) return true;
+        if (!seen.has(parent)) {
+          seen.add(parent);
+          open.push(parent);
+        }
+      }
+    }
+    return false;
+  };
+  // At equal times (no receipts yet) a wrap of the created key goes first; two
+  // adoptions then both count, until receipts tell which was the earlier one.
+  const create = changes.find((m) => m.entryType === "doc_create");
+  const createdKey = firstPublicKey(create ? await stateAt([create.id]) : null);
+  const withWraps: Array<{ id: string; trustedTime: number; ofCreatedKey: boolean }> = [];
+  for (const meta of changes) {
+    const state = await stateAt([meta.id]);
+    if (!hasAnyWrap(state)) continue;
+    withWraps.push({
+      id: meta.id,
+      trustedTime: entryTrustedTime(meta, now),
+      ofCreatedKey: createdKey !== undefined && firstPublicKey(state) === createdKey,
+    });
+  }
+
+  for (const meta of changes) {
     const before = meta.entryType === "doc_create" ? null : await stateAt(meta.dependencyIds ?? []);
     const after = await stateAt([meta.id]);
     if (!after) continue;
     const trustedTime = entryTrustedTime(meta, now);
     const isCreate = meta.entryType === "doc_create";
-    const pendingBefore = !hasAnyWrap(before);
+    const pendingBefore =
+      !hasAnyWrap(before) &&
+      !withWraps.some(
+        (other) =>
+          other.id !== meta.id &&
+          (other.trustedTime < trustedTime ||
+            (other.trustedTime === trustedTime && other.ofCreatedKey)) &&
+          !buildsOn(other.id, meta.id),
+      );
     for (const [epoch, gen] of Object.entries(after.userKeys ?? {})) {
       if (!/^\d+$/.test(epoch) || !gen) continue;
       const valueKey = generationValueKey(gen);
