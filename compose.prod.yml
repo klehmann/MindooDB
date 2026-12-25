@@ -1,0 +1,22 @@
+# A server on the internet. Added to docker-compose.yml by ./install.sh, which
+# writes the settings below into .env:
+#
+#   <DATA_DIR>/server/          identity, config.json, tenants (back it up)
+#   <DATA_DIR>/.server_unlock   the password of the identity (mode 600)
+#   server.env                  more MINDOODB_* settings, yours to edit (optional)
+#
+# The server listens on 127.0.0.1 only. compose.https.yml adds Caddy in front of
+# it (TLS on 443, Let's Encrypt); without it (PROXY=none) your own proxy
+# forwards to 127.0.0.1:${SERVER_PORT}.
+services:
+  mindoodb:
+    user: "${SERVER_UID:?run ./install.sh first}:${SERVER_GID:?run ./install.sh first}"
+    env_file: ${SERVER_ENV_FILE:-/dev/null}
+    environment:
+      # One proxy in front, so rate limits count per client.
+      MINDOODB_TRUST_PROXY: ${TRUST_PROXY:-1}
+    volumes:
+      - ${DATA_DIR:?run ./install.sh first}/server:/data
+      - ${DATA_DIR}/.server_unlock:/run/secrets/server_unlock:ro
+    ports:
+      - "127.0.0.1:${SERVER_PORT:-1661}:1661"

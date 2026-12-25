@@ -64,7 +64,7 @@ export async function createNativeIrohStreamIO(
   if (!iroh) {
     throw new Error(
       "@number0/iroh is not installed. Add it with `pnpm add @number0/iroh` " +
-        "(or rebuild the server image with ./serversetup.sh --update).",
+        "(or rebuild the server image with ./docker-setup.sh --update).",
     );
   }
 

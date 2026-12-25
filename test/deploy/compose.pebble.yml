@@ -1,0 +1,22 @@
+# Test only (test/deploy/run.sh): Pebble, Let's Encrypt's test CA, on the host
+# network next to Caddy. It checks TLS-ALPN-01 on Caddy's port for real; the
+# host name resolves through challtestsrv. Caddy trusts Pebble's own HTTPS
+# certificate through acme-ca-root.pem.
+services:
+  challtestsrv:
+    image: ghcr.io/letsencrypt/pebble-challtestsrv:latest
+    network_mode: host
+    command: ["-defaultIPv4", "${PEBBLE_TARGET:?}", "-defaultIPv6", "", "-dnsserver", ":${PEBBLE_DNS_PORT:?}", "-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", "", "-management", ":${PEBBLE_DNS_ADMIN_PORT:?}"]
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:latest
+    network_mode: host
+    depends_on: [challtestsrv]
+    command: ["-config", "/pebble-config.json", "-dnsserver", "127.0.0.1:${PEBBLE_DNS_PORT:?}"]
+    environment:
+      PEBBLE_VA_NOSLEEP: "1"
+    volumes:
+      - ${PEBBLE_CONFIG:?}:/pebble-config.json:ro
+  caddy:
+    depends_on: [mindoodb, pebble]
+    volumes:
+      - ${PEBBLE_MINICA:?}:/etc/caddy/acme-ca-root.pem:ro
