@@ -10384,6 +10384,7 @@ export class BaseMindooDB implements MindooDB {
     // Every chunk chain the restored state points at must still be stored
     // (a history purge can have removed it).
     for (const ref of sourceAttachments) {
+      if (ref.size === 0 && !ref.lastChunkId) continue; // empty, no chunks
       const head = await this.attachmentStore.getEntryMetadata(ref.lastChunkId);
       if (!head || head.docId !== docId) {
         throw new Error(
@@ -20710,6 +20711,11 @@ export class BaseMindooDB implements MindooDB {
   private async getAttachmentForRefInternal(
     ref: AttachmentReference,
   ): Promise<Uint8Array> {
+    // An empty attachment has no chunks, so there is no chain to resolve.
+    if (ref.size === 0 && !ref.lastChunkId) {
+      return new Uint8Array(0);
+    }
+
     const store = this.getEffectiveAttachmentStore();
 
     // Resolve dependency chain to get all chunk IDs in order (oldest first)
@@ -21350,7 +21356,8 @@ export class BaseMindooDB implements MindooDB {
         id: chunkId,
         contentHash,
         docId,
-        dependencyIds: [prevChunkId],
+        // The first chunk of a so far empty attachment has no predecessor.
+        dependencyIds: prevChunkId ? [prevChunkId] : [],
         createdAt,
         attachmentId,
         createdByPublicKey: currentUser.userSigningPublicKey,

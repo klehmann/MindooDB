@@ -1293,7 +1293,8 @@ export class IndexedDBContentAddressedStore implements ContentAddressedStore {
       }
 
       for (const depId of entry.dependencyIds) {
-        if (!visited.has(depId)) {
+        // Older versions wrote "" as the predecessor when appending to an empty attachment.
+        if (depId && !visited.has(depId)) {
           queue.push({ id: depId, depth: depth + 1, from: id });
         }
       }
