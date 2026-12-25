@@ -21,6 +21,11 @@ export interface ValidateUserKeyInput {
    * a pending document it created stays valid after its deactivation.
    */
   createEntry?: { meta: StoreEntryMetadata; dbid: string };
+  /**
+   * When a trusted witness received the `doc_create`. The device that created
+   * the document may have been revoked since then; the document stays valid.
+   */
+  witnessedAt?: number;
 }
 
 function hasWitnessReceipt(meta: StoreEntryMetadata): boolean {
@@ -29,7 +34,8 @@ function hasWitnessReceipt(meta: StoreEntryMetadata): boolean {
 
 /**
  * §6.4 binding: the payload has the userkey shape, `username_hash` matches
- * the person, and the create signer is either that person or the tenant admin.
+ * the person, and the create signer is (or, with a receipt, was when a witness
+ * received the entry) that person, or the tenant admin.
  */
 export async function validateUserKeyDocument(
   input: ValidateUserKeyInput,
@@ -64,14 +70,13 @@ export async function validateUserKeyDocument(
   if (typeof input.directory.resolveUsernameHashForSigningKey !== "function") {
     return null;
   }
-  const signerHash = await input.directory.resolveUsernameHashForSigningKey(
-    input.signerKey,
-    input.trustedTime ?? Number.MAX_SAFE_INTEGER,
-  );
-  if (!signerHash || signerHash !== payload.username_hash) {
-    return null;
+  const times = [input.trustedTime ?? Number.MAX_SAFE_INTEGER];
+  if (input.witnessedAt !== undefined) times.push(input.witnessedAt);
+  for (const time of times) {
+    const signerHash = await input.directory.resolveUsernameHashForSigningKey(input.signerKey, time);
+    if (signerHash && signerHash === payload.username_hash) return payload;
   }
-  return payload;
+  return null;
 }
 
 export function asUserKeyPayload(payload: unknown): UserKeyDocumentPayload | null {

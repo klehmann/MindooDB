@@ -11,7 +11,27 @@ import {
   StoreKind,
 } from "../../core/types";
 import { KeyBag } from "../../core/keys/KeyBag";
+import { stampEntryReceipt, type WitnessSigner } from "../../core/crypto/WitnessReceipt";
+import type { StoreEntry } from "../../core/types";
 import { NodeCryptoAdapter } from "../../node/crypto/NodeCryptoAdapter";
+
+/** Stamps what arrives without a receipt with the current time, like a sync server. */
+class ServerLikeStore extends InMemoryContentAddressedStore {
+  constructor(private readonly witness: WitnessSigner, ...args: ConstructorParameters<typeof InMemoryContentAddressedStore>) {
+    super(...args);
+  }
+  override async putEntries(entries: StoreEntry[]): Promise<void> {
+    const receivedAt = Date.now();
+    const ctx = { dbid: this.getId(), receivedAt };
+    await super.putEntries(
+      await Promise.all(
+        entries.map(async (e) =>
+          e.receivedAt !== undefined ? e : { ...e, ...(await stampEntryReceipt(e, ctx, this.witness)) },
+        ),
+      ),
+    );
+  }
+}
 
 /**
  * Isolated in-memory store namespace. Each replica (device) gets its own
@@ -22,10 +42,15 @@ export class IsolatedInMemoryStoreFactory implements ContentAddressedStoreFactor
   private docStores = new Map<string, InMemoryContentAddressedStore>();
   private attachmentStores = new Map<string, InMemoryContentAddressedStore>();
 
+  /** With a `witness` the document stores stamp receipts. */
+  constructor(private readonly witness?: WitnessSigner) {}
+
   createStore(dbId: string, options?: OpenStoreOptions): CreateStoreResult {
     let docStore = this.docStores.get(dbId);
     if (!docStore) {
-      docStore = new InMemoryContentAddressedStore(dbId, StoreKind.docs, undefined, options);
+      docStore = this.witness
+        ? new ServerLikeStore(this.witness, dbId, StoreKind.docs, undefined, options)
+        : new InMemoryContentAddressedStore(dbId, StoreKind.docs, undefined, options);
       this.docStores.set(dbId, docStore);
     }
     let attachmentStore = this.attachmentStores.get(dbId);
@@ -91,10 +116,14 @@ async function seedKeyBag(
  * the directory. The host is opened as a bootstrap operator, not the admin
  * identity.
  */
-export async function makeTenant(opts?: { tenantId?: string }): Promise<MultiDeviceFixture> {
+export async function makeTenant(opts?: {
+  tenantId?: string;
+  /** The host stamps receipts with this key, like a sync server. */
+  witness?: WitnessSigner;
+}): Promise<MultiDeviceFixture> {
   const tenantId = opts?.tenantId ?? "tenant-multidevice";
   const crypto = new NodeCryptoAdapter();
-  const storeFactory = new IsolatedInMemoryStoreFactory();
+  const storeFactory = new IsolatedInMemoryStoreFactory(opts?.witness);
   const factory = new BaseMindooTenantFactory(storeFactory, crypto);
   const adminPassword = "admin-pass-123";
   const adminUser = await factory.createUserId(`CN=admin/O=${tenantId}`, adminPassword);
