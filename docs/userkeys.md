@@ -873,7 +873,7 @@ The private half is generated on the person's device, never by the administrator
 
 A generation counts only when the change that gave it its current value (`publicKey` and `signingPublicKey`) meets one of these rules:
 
-1. **Root.** The value was already in the document's `doc_create`. Only the administrator (from the join request) or the person may create the document. When a trusted witness received the create, the creating device is judged at that time, so the document stays valid after the administrator revokes that device; without a receipt it is judged now.
+1. **Root.** The value was already in the document's `doc_create`. Only the administrator (from the join request) or the person may create the document. When a trusted witness received the create, the creating device is judged at that time, so the document stays valid after the administrator revokes that device; without a receipt it is judged now. The same holds for the signature check of all entries of a User-Key document, so a replica set up later reads it too.
 2. **Signed.** One of its `signatures` verifies over the generation with the `signingPublicKey` of the previous generation that counts, or with the person's self-grant key from the grant. The self-grant key does not count for changes after its `revokedAt`.
 3. **Adoption.** The lowest epoch was replaced while the document had no device wrap at all, self-signed with its new `signingPublicKey`. This is the pending document of section 4.2, which nobody could use yet. For changes that do not build on each other, trusted time decides which came first.
 4. **Legacy.** The change's trusted time (its witness time, section 8 of [accesscontrol.md](accesscontrol.md)) is before the cutoff.

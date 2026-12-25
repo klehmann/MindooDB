@@ -70,6 +70,31 @@ describe("User-Key document of a revoked device", () => {
     expect(await published(phone, laptop.username)).toBe(key);
   });
 
+  it("is also found by a device that is set up after the revocation", async () => {
+    const { fixture, laptop } = await setup("tenant-creator-revoked-fresh");
+    await createUserKey(fixture, laptop);
+    await laptop.tenant.rotateUserKey!();
+    await syncWith(fixture, laptop);
+    await pause();
+    await revokeDevice(fixture, laptop.username, laptop.user.userSigningKeyPair.publicKey);
+    const bob = await addPerson(fixture, "bob", "desk");
+    await syncWith(fixture, bob);
+    const key = await published(laptop, laptop.username);
+    expect(key).toBeDefined();
+    expect(await published(bob, laptop.username)).toBe(key);
+  });
+
+  it("is not found by a new device when the create reached the server after the revocation", async () => {
+    const { fixture, laptop } = await setup("tenant-creator-revoked-late-fresh");
+    await createUserKey(fixture, laptop);
+    await revokeDevice(fixture, laptop.username, laptop.user.userSigningKeyPair.publicKey);
+    await pause();
+    await syncAll(fixture, USER_DIRECTORY_DB_ID, [laptop, fixture.host]);
+    const bob = await addPerson(fixture, "bob", "desk");
+    await syncWith(fixture, bob);
+    expect(await published(bob, laptop.username)).toBeUndefined();
+  });
+
   it("does not count when the create reached the server after the revocation", async () => {
     const { fixture, laptop } = await setup("tenant-creator-revoked-late");
     await createUserKey(fixture, laptop);
