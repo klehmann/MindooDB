@@ -17,6 +17,8 @@ A Node.js/Express server implementing the MindooDB sync API with:
 
 ## Quick Start
 
+For a server on the internet use [`serversetup.sh` and `install.sh`](#a-server-on-the-internet). This section is for a laptop, a router or a network of your own.
+
 The fastest way to get a server running is the interactive setup script. It prompts for the data directory first, detects whether this is a fresh setup or an existing deployment, and then asks only for the values needed for the chosen path (for example server name and password for fresh setup, or just bind settings for safe update). It then builds the Docker image and initialises the server identity when needed (including optional system admin creation):
 
 ```bash
@@ -24,7 +26,7 @@ The fastest way to get a server running is the interactive setup script. It prom
 git clone https://github.com/klehmann/MindooDB.git && cd MindooDB
 
 # 2. Run the interactive setup
-bash serversetup.sh
+bash docker-setup.sh
 
 # 3. Start the server
 docker compose up -d
@@ -43,17 +45,17 @@ For an existing deployment, use one of these update paths instead of reinitialis
 
 ```bash
 # Safe interactive update for an existing server
-bash serversetup.sh --update
+bash docker-setup.sh --update
 
 # Or rebuild the image and restart without touching setup files
 docker compose up -d --build
 ```
 
-`bash serversetup.sh --update` preserves the existing `server.identity.json`, `server.keybag`, `config.json`, tenant data, `trusted-servers.json`, and `.server_unlock`, while still rebuilding the Docker image (including `@number0/iroh`) and regenerating `docker-compose.override.yml`. Before the override is rewritten, the script now saves the previous file as `docker-compose.override.<timestamp>.yml`. Existing `config.json` files are not patched — add `"iroh": { "enabled": true, "secretKeyPath": "iroh-secret.key" }` yourself if you want the rebuilt image to join the Iroh network, as described in [Reaching the server over Iroh](#reaching-the-server-over-iroh).
+`bash docker-setup.sh --update` preserves the existing `server.identity.json`, `server.keybag`, `config.json`, tenant data, `trusted-servers.json`, and `.server_unlock`, while still rebuilding the Docker image (including `@number0/iroh`) and regenerating `docker-compose.override.yml`. Before the override is rewritten, the script now saves the previous file as `docker-compose.override.<timestamp>.yml`. Existing `config.json` files are not patched — add `"iroh": { "enabled": true, "secretKeyPath": "iroh-secret.key" }` yourself if you want the rebuilt image to join the Iroh network, as described in [Reaching the server over Iroh](#reaching-the-server-over-iroh).
 
 The setup and update flows now prompt for a separate `Host port`. This lets you keep MindooDB listening on its internal container port `1661` while publishing a different host port such as `80`.
 
-For example, if you want to run behind the Cloudflare DNS proxy, rerun `bash serversetup.sh --update` and choose `Host port: 80`. The generated compose override will publish `80:1661`, which Cloudflare can reach, while the application inside the container continues to use port `1661`.
+For example, if you want to run behind the Cloudflare DNS proxy, rerun `bash docker-setup.sh --update` and choose `Host port: 80`. The generated compose override will publish `80:1661`, which Cloudflare can reach, while the application inside the container continues to use port `1661`.
 
 After setup, manage the server with:
 
@@ -64,7 +66,7 @@ docker compose logs -f       # follow logs
 docker compose up -d --build # rebuild image and restart
 ```
 
-When rerunning `bash serversetup.sh` without `--update`, the script now detects an existing `server.identity.json` and offers three choices:
+When rerunning `bash docker-setup.sh` without `--update`, the script now detects an existing `server.identity.json` and offers three choices:
 
 - safe update (preserve identity, keybag, config, tenant data, and password file)
 - overwrite identity (destructive re-init)
@@ -84,7 +86,7 @@ Files inside the mounted server data directory can be referenced by filename alo
 
 ### What was created on disk?
 
-After running `serversetup.sh` (with system admin creation), the data directory contains:
+After running `docker-setup.sh` (with system admin creation), the data directory contains:
 
 ```
 ../mindoodb-data/server/
@@ -114,6 +116,38 @@ The most important file for day-to-day operations is **`config.json`**. After a 
 ```
 
 This single rule grants the admin `cn=sysadmin/o=myorg` full access to **all** `/system/*` endpoints -- tenant management, trusted server management, config updates, and everything else. The next section explains how to customize these rules.
+
+## A server on the internet
+
+Two scripts, the same way as for the Mindoo gateways (mail, media, events). On a fresh Debian 12/13 or Ubuntu 22.04/24.04 server, for example at Hetzner, as root:
+
+```bash
+git clone https://github.com/klehmann/MindooDB.git && cd MindooDB
+./serversetup.sh    # hardens the host
+./install.sh        # MindooDB and Caddy with Docker
+```
+
+**`serversetup.sh`** brings the packages up to date, sets up a WireGuard tunnel (network `10.11.0.0/24`, UDP 51820; another one with `WG_NET`), an admin user, SSH with keys only and only over the tunnel, a host firewall (443, 80 and WireGuard), automatic security updates, and installs Docker. SSH moves to the tunnel only after you logged in over it once, and opens again by itself unless you confirm. If the host already runs a Mindoo gateway, its tunnel, SSH and firewall stay as they are. `./serversetup.sh --help` lists commands and settings.
+
+**`install.sh`** asks for the host name, the name of the server and an e-mail address, checks the DNS records, builds the image, creates the identity and a system admin, and starts the server behind Caddy with a Let's Encrypt certificate. The server's own port is reachable on `127.0.0.1` only. `./install.sh --dry-run` shows everything without changing anything.
+
+```bash
+./install.sh update      # fetch, build, restart; BACKUP=yes makes a backup first
+./install.sh backup      # everything into <data>/backups/ (stops the server meanwhile)
+./install.sh status      # containers, version, certificate
+```
+
+`update` builds while the old version keeps running, and goes back to it if the new one does not get healthy. It works for servers from `docker-setup.sh`, too. Answers are in `.env`; other `MINDOODB_*` variables go into `server.env`, followed by `docker compose up -d`.
+
+A system admin's private key is better not created on the server. Create it elsewhere, export the public part (`identity:export-public`) and give it to the installation: `SYSTEM_ADMIN_FILE=admin.public.json ./install.sh`.
+
+**From `docker-setup.sh` to `install.sh`:** `ADOPT=yes ./install.sh` in the same directory. Data, identity and password stay where they are, `MINDOODB_*` settings move to `server.env`, and the old override file is kept as `docker-compose.override.before-install.yml`. Clients need the new `https://` address; whoever published port 1661 or 80 before should tell them, or keep their own proxy with `PROXY=none`.
+
+**Next to a gateway on the same host** port 443 is taken. Either Caddy gets a second IP address of the server (`BIND_ADDRESS="203.0.113.8"`), or the gateway's Caddy passes the name through: `TLS_PASSTHROUGH="sync.acme.example=127.0.0.1:8444"` in the gateway's `install.sh`, and `BIND_ADDRESS=127.0.0.1 HTTPS_PORT=8444 HTTP_REDIRECT=no BEHIND_FRONT=yes` here. In the second case the server sees the gateway instead of the clients as the source of all requests, so rate limits count for all of them together.
+
+**The scripts' names:** `docker-setup.sh` was called `serversetup.sh` up to version 0.5.2. `bash serversetup.sh --update` still works and calls it. Without arguments, `serversetup.sh` stops on a host where a server from `docker-setup.sh` runs, so that nobody locks the public SSH port by accident; `./serversetup.sh setup` hardens such a host.
+
+The scripts have tests in containers: `test/serversetup/renumber.sh` (tunnel, SSH, changing the network) and `test/deploy/run.sh` (installation with a test CA, backup, update and going back, taking over an old server).
 
 ### What's next?
 
@@ -411,7 +445,7 @@ For MindooDB, Iroh is an alternative `NetworkTransport`, not a second protocol: 
 
 ### It is off by default
 
-A fresh `serversetup.sh` writes the block into `config.json` with `"enabled": false`. The Docker image already contains the native `@number0/iroh` package, so nothing has to be installed on the host — but the server does not join the Iroh network until you turn it on, and `serversetup.sh --update` never rewrites an existing `config.json`.
+A fresh `docker-setup.sh` writes the block into `config.json` with `"enabled": false`. The Docker image already contains the native `@number0/iroh` package, so nothing has to be installed on the host — but the server does not join the Iroh network until you turn it on, and `docker-setup.sh --update` never rewrites an existing `config.json`.
 
 ### Enabling it
 
@@ -481,15 +515,15 @@ MindooDB servers can mirror encrypted data between each other. This section cove
 
 ### 1. Initialize servers
 
-Run `bash serversetup.sh` on each machine (or in separate data directories for local testing):
+Run `bash docker-setup.sh` on each machine (or in separate data directories for local testing):
 
 ```bash
 # Server 1
-bash serversetup.sh
+bash docker-setup.sh
 # Choose: name=server1, data dir=../mindoodb-data-s1, bind 127.0.0.1
 
 # Server 2
-bash serversetup.sh
+bash docker-setup.sh
 # Choose: name=server2, data dir=../mindoodb-data-s2, bind 127.0.0.1
 ```
 
@@ -1151,20 +1185,20 @@ Available DNS plugins include Cloudflare, Route53, Google Cloud DNS, DigitalOcea
 
 The server ships with a multi-stage `Dockerfile` under `src/node/server/` that produces a minimal Alpine-based image. The build context must be the **repository root** so the library and server compile together.
 
-**Recommended:** use `bash serversetup.sh` for first-time setup, and `bash serversetup.sh --update` for safe interactive updates to an existing deployment. The rest of this section covers manual Docker commands for advanced use cases.
+**Recommended:** use `bash docker-setup.sh` for first-time setup, and `bash docker-setup.sh --update` for safe interactive updates to an existing deployment. The rest of this section covers manual Docker commands for advanced use cases.
 
 ### docker-compose.yml
 
-The repository includes a `docker-compose.yml` that uses the default data paths (`../mindoodb-data`). `serversetup.sh` writes a `docker-compose.override.yml` that docker compose merges automatically. It pins the container to your current host uid/gid so the non-root container can read the password file and write to the mounted data directory. On SELinux hosts it also adds the required mount suffixes.
+The repository includes a `docker-compose.yml` that uses the default data paths (`../mindoodb-data`). `docker-setup.sh` writes a `docker-compose.override.yml` that docker compose merges automatically. It pins the container to your current host uid/gid so the non-root container can read the password file and write to the mounted data directory. On SELinux hosts it also adds the required mount suffixes.
 
-The generated override contains either published port bindings or `network_mode: host`, depending on the Docker network prompt in `serversetup.sh`:
+The generated override contains either published port bindings or `network_mode: host`, depending on the Docker network prompt in `docker-setup.sh`:
 
 - **bridge** (default on a VPS or laptop) — published ports. Supports binding all interfaces (`0.0.0.0`), a single IP (for example a VPN address), or both `127.0.0.1` and one extra IP.
 - **host** (default on OpenWrt / GL.iNet, and when the existing override already uses it) — the process listens on the host stack. Needed when Docker's published bridge ports appear in `docker ps` but `curl http://localhost:1661/health` gets `Connection reset by peer` (fw4/nftables cannot hairpin DNAT). Portainer on these routers is usually started with `--net=host` for the same reason.
 
 If you only changed application code and do not need to adjust ports or bind addresses, `docker compose up -d --build` is usually enough.
 
-Linux **image builds** always use Docker host networking so `pnpm` can resolve `registry.npmjs.org`. That is independent of the runtime choice. To force the isolated default build network: `MINDOODB_DOCKER_BUILD_NETWORK=default bash serversetup.sh`. Skip the runtime prompt with `MINDOODB_DOCKER_NETWORK=host` or `bridge`. Health checks use `/health` — `GET /` is 404 unless a static UI is configured.
+Linux **image builds** always use Docker host networking so `pnpm` can resolve `registry.npmjs.org`. That is independent of the runtime choice. To force the isolated default build network: `MINDOODB_DOCKER_BUILD_NETWORK=default bash docker-setup.sh`. Skip the runtime prompt with `MINDOODB_DOCKER_NETWORK=host` or `bridge`. Health checks use `/health` — `GET /` is 404 unless a static UI is configured.
 
 ### Container hardening
 
@@ -1198,7 +1232,7 @@ services:
 
 `docker compose up -d` then starts the same image under gVisor; check with `docker inspect --format '{{.HostConfig.Runtime}}' <container>`. Iroh (QUIC over UDP) and the on-disk stores work under gVisor's default settings in principle, but this combination is not part of the project's test suite — try it against a copy of your data first.
 
-### Manual Docker commands (without serversetup.sh)
+### Manual Docker commands (without docker-setup.sh)
 
 If you prefer not to use the setup script, here are the individual steps:
 
@@ -1240,7 +1274,7 @@ Host networking always listens on `0.0.0.0` (the process shares the host stack).
 
 ### Publish on a different host port
 
-On **bridge**, `serversetup.sh` distinguishes between:
+On **bridge**, `docker-setup.sh` distinguishes between:
 
 - the container port, which stays at `1661`
 - the published host port, which you choose via the `Host port` prompt
@@ -1256,7 +1290,7 @@ This is useful when an upstream proxy only supports standard web ports. Examples
 To change only the published or listen port for an existing deployment, rerun:
 
 ```bash
-bash serversetup.sh --update
+bash docker-setup.sh --update
 ```
 
 Then enter the existing data directory and choose the network mode and port.
@@ -1281,7 +1315,7 @@ services:
       - "0.0.0.0:8443:8443"
 ```
 
-If `serversetup.sh` needs to regenerate the override later, it first creates a timestamped backup such as `docker-compose.override.20260407-103000.yml` and tells you where to find it so custom settings can be merged forward if needed.
+If `docker-setup.sh` needs to regenerate the override later, it first creates a timestamped backup such as `docker-compose.override.20260407-103000.yml` and tells you where to find it so custom settings can be merged forward if needed.
 
 ### Password handling
 

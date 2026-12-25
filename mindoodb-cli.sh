@@ -60,7 +60,13 @@ canonicalize_target_path() {
 }
 
 extract_data_dir_host_path() {
-  [[ -f "$OVERRIDE_FILE" ]] || fail "Missing $OVERRIDE_FILE. Run bash serversetup.sh first."
+  # Set up with install.sh
+  if [[ -f .env ]] && grep -q '^COMPOSE_FILE=.*compose\.prod\.yml' .env; then
+    printf '%s/server\n' "$(sed -n 's/^DATA_DIR=//p' .env | tail -1)"
+    return 0
+  fi
+
+  [[ -f "$OVERRIDE_FILE" ]] || fail "Missing $OVERRIDE_FILE. Run ./install.sh or bash docker-setup.sh first."
 
   local line value
   while IFS= read -r line; do

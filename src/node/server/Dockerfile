@@ -39,6 +39,8 @@ RUN rm -rf node_modules \
   && pnpm install --prod --no-frozen-lockfile --ignore-scripts --config.auto-install-peers=false
 
 FROM node:${NODE_VERSION}-alpine
+# install.sh update removes images of earlier versions by this label.
+LABEL org.opencontainers.image.title=mindoodb-server
 
 RUN addgroup -S app && adduser -S app -G app
 WORKDIR /app

@@ -1,0 +1,24 @@
+# Caddy in front of the server: TLS with a Let's Encrypt certificate (by
+# TLS-ALPN-01 on port 443, no DNS token needed), HTTP on 80 redirects to HTTPS.
+# install.sh adds this file unless PROXY=none and writes <DATA_DIR>/caddy/Caddyfile.
+#
+# Caddy uses the host's network: it reaches the server on 127.0.0.1 (never
+# public), sees the clients' own addresses (X-Forwarded-For for the rate limits)
+# and can listen on one address of the host only (BIND_ADDRESS).
+services:
+  caddy:
+    image: ${CADDY_IMAGE:-caddy:2.11.9}
+    restart: unless-stopped
+    network_mode: host
+    depends_on: [mindoodb]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    volumes:
+      - ${DATA_DIR}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${DATA_DIR}/caddy/data:/data
+      - ${DATA_DIR}/caddy/config:/config

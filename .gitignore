@@ -40,6 +40,8 @@ coverage/
 .env.test.local
 .env.production.local
 .env*.local
+server.env
+docker-compose.override*.yml
 
 # IDE and Editor files
 .vscode/

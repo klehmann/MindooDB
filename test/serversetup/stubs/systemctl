@@ -1,0 +1,27 @@
+#!/bin/bash
+# Just enough of systemctl for serversetup.sh in a container.
+quiet=no args=()
+for a in "$@"; do case $a in --quiet|-q) quiet=yes ;; --now) ;; *) args+=("$a") ;; esac; done
+cmd=${args[0]:-} unit=${args[1]:-}
+sshd_restart() {
+  [ -f /run/sshd.pid ] && kill "$(cat /run/sshd.pid)" 2>/dev/null
+  sleep 0.3
+  /usr/sbin/sshd
+}
+case $cmd in
+  list-unit-files|cat) [[ $unit == ssh.service ]] ;;
+  is-enabled) [[ $unit != ssh.socket ]] ;;
+  is-active)
+    case $unit in
+      wg-quick@*) ip link show "${unit#wg-quick@}" >/dev/null 2>&1 ;;
+      *.timer|ssh.socket) exit 1 ;;
+      *) exit 0 ;;
+    esac ;;
+  start|restart|reload)
+    case $unit in
+      wg-quick@*) [ "$cmd" = start ] && wg-quick up "${unit#wg-quick@}" ;;
+      ssh|ssh.service|sshd) sshd_restart ;;
+      *) exit 0 ;;
+    esac ;;
+  *) exit 0 ;;
+esac
