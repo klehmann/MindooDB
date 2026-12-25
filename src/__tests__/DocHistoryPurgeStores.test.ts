@@ -92,6 +92,18 @@ const implementations: Array<[string, StoreMaker]> = [
 ];
 
 describe.each(implementations)("%s store", (_name, makeStore) => {
+  it("resolves a chunk chain whose first chunk names \"\" as its predecessor", async () => {
+    // Written by older versions when appending to an empty attachment.
+    const store = makeStore("db", StoreKind.attachments);
+    await store.putEntries([
+      entry("doc1", "doc1_a_x_1", "hash-1", { entryType: "attachment_chunk", dependencyIds: [""] }),
+      entry("doc1", "doc1_a_x_2", "hash-2", { entryType: "attachment_chunk", dependencyIds: ["doc1_a_x_1"] }),
+    ]);
+
+    expect(await store.resolveDependencies("doc1_a_x_2")).toEqual(["doc1_a_x_1", "doc1_a_x_2"]);
+    await expect(store.resolveDependencies("")).rejects.toThrow("Missing dependency");
+  });
+
   it("purgeDocHistory keeps content another document's entry shares", async () => {
     const store = makeStore("db", StoreKind.attachments);
     await store.putEntries([

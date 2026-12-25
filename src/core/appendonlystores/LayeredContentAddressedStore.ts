@@ -280,7 +280,8 @@ export class LayeredContentAddressedStore implements ContentAddressedStore {
       }
       if (id !== startId || includeStart) result.push(id);
       for (const dep of entry.dependencyIds) {
-        if (!visited.has(dep)) queue.push({ id: dep, depth: depth + 1, from: id });
+        // Older versions wrote "" as the predecessor when appending to an empty attachment.
+        if (dep && !visited.has(dep)) queue.push({ id: dep, depth: depth + 1, from: id });
       }
     }
     result.reverse();

@@ -39,6 +39,17 @@ async function scanAll(store: LayeredContentAddressedStore, cursor: StoreScanCur
 }
 
 describe("LayeredContentAddressedStore", () => {
+  it("resolves a chain across the layers whose first entry names \"\" as its predecessor", async () => {
+    const base = new InMemoryContentAddressedStore("db", StoreKind.attachments);
+    const overlay = new InMemoryContentAddressedStore("draft.x.db", StoreKind.attachments);
+    const first = entry("a", [""], "attachment_chunk");
+    const second = entry("a", [first.id], "attachment_chunk");
+    await base.putEntries([first]);
+    await overlay.putEntries([second]);
+    const layered = new LayeredContentAddressedStore(base, overlay);
+    expect(await layered.resolveDependencies(second.id)).toEqual([first.id, second.id]);
+  });
+
   it("reads both layers and writes only the overlay", async () => {
     const base = new InMemoryContentAddressedStore("db", StoreKind.docs);
     const overlay = new InMemoryContentAddressedStore("draft.x.db", StoreKind.docs);

@@ -456,6 +456,35 @@ describe("Attachments", () => {
       expect(fullData).toEqual(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
     }, 30000);
 
+    it("reads an empty attachment and starts its chunk chain with the first append", async () => {
+      const doc = await db.createDocument();
+      const ids: string[] = [];
+      await db.changeDoc(doc, async (d) => {
+        ids.push((await d.addAttachment(new Uint8Array(0), "a.txt", "text/plain")).attachmentId);
+        async function* nothing(): AsyncGenerator<Uint8Array> {}
+        ids.push((await d.addAttachmentStream(nothing(), "b.txt", "text/plain")).attachmentId);
+      });
+      const empty = await db.getDocument(doc.getId());
+      for (const id of ids) {
+        expect(await empty.getAttachment(id)).toEqual(new Uint8Array(0));
+      }
+
+      const data = new Uint8Array(300).map((_, i) => i % 251); // 3 chunks
+      await db.changeDoc(empty, async (d) => {
+        await d.appendToAttachment(ids[0], data.slice(0, 200));
+        await d.appendToAttachment(ids[0], data.slice(200));
+      });
+      const appended = await db.getDocument(doc.getId());
+      expectSameBytes(await appended.getAttachment(ids[0]), data);
+      expectSameBytes(await appended.getAttachmentRange(ids[0], 100, 250), data.slice(100, 250));
+      expect(await appended.getAttachment(ids[1])).toEqual(new Uint8Array(0));
+      const chunks = (await db.getAttachmentStore().findNewEntriesForDoc([], doc.getId())).filter(
+        (entry) => entry.attachmentId === ids[0],
+      );
+      expect(chunks.filter((entry) => entry.dependencyIds.length === 0)).toHaveLength(1);
+      expect(chunks.flatMap((entry) => entry.dependencyIds)).not.toContain("");
+    }, 30000);
+
     it("should throw error when appendToAttachment is called outside changeDoc", async () => {
       const doc = await db.createDocument();
       const appendData = new Uint8Array([1, 2, 3]);

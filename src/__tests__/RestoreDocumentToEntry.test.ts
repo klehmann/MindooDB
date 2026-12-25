@@ -229,6 +229,22 @@ describe("MindooDB.restoreDocumentToEntry", () => {
     );
   }, 60000);
 
+  it("puts an empty attachment back", async () => {
+    const doc = await db.createDocument();
+    let empty = "";
+    await db.changeDoc(doc, async (draft) => {
+      empty = (await draft.addAttachment(new Uint8Array(0), "empty.txt", "text/plain")).attachmentId;
+    });
+    const good = await headEntryId(db, doc.getId());
+    await db.changeDoc(await db.getDocument(doc.getId()), (draft) => draft.removeAttachment(empty));
+
+    const result = await db.restoreDocumentToEntry(doc.getId(), good);
+
+    expect(result.restoredAttachmentIds).toEqual([empty]);
+    const restored = await db.getDocument(doc.getId());
+    expect(await restored.getAttachment(empty)).toEqual(new Uint8Array(0));
+  }, 60000);
+
   it("undeletes a document that was deleted after that state", async () => {
     const doc = await db.createDocument({ initialValues: { title: "keep me" } });
     const good = await headEntryId(db, doc.getId());
