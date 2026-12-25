@@ -56,7 +56,7 @@ import type {
   PendingUserKeyDevice,
   UserKeyEnrollmentStatus,
 } from "./userkeys/types";
-import { currentUserKeyEpoch } from "./userkeys/types";
+import { currentUserKeyEpoch, USERKEY_DOC_ID_PREFIX } from "./userkeys/types";
 import { asUserKeyPayload } from "./userkeys/validateUserKeyDocument";
 import { allRecipientWraps, hasRecipientWraps, isSealedKeyId } from "./userkeys/sealedTypes";
 import type { EntryRecipients } from "./userkeys/sealedTypes";
@@ -1930,8 +1930,12 @@ export class BaseMindooTenant implements MindooTenant {
    * the User-Key to it, and is withdrawn right after. Judged at the entry's
    * witness time, and only with a valid receipt of a witness trusted then, so a
    * withdrawn device cannot backdate new entries.
+   *
+   * In User-Key documents this also holds for a device the admin has revoked
+   * since (docs/userkeys.md §9.3): a replica set up later could not read the
+   * person's key otherwise.
    */
-  private async wasCertifiedWhenWitnessed(
+  private async wasTrustedWhenWitnessed(
     directory: MindooTenantDirectory,
     entry: StoreEntryMetadata,
     dbId: string,
@@ -1945,7 +1949,9 @@ export class BaseMindooTenant implements MindooTenant {
     }
     try {
       const resolved = await directory.resolveSignerToGrant(entry.createdByPublicKey, entry.receivedAt);
-      if (resolved?.via !== "certificate") return false;
+      const inUserKeyDocument =
+        dbId === USER_DIRECTORY_DB_ID && entry.docId.startsWith(USERKEY_DOC_ID_PREFIX);
+      if (!resolved || (resolved.via !== "certificate" && !inUserKeyDocument)) return false;
       const receipt = await new Ed25519WitnessProvider({ subtle: this.cryptoAdapter.getSubtle() })
         .createVerifier()
         .validate(entry, {
@@ -1955,7 +1961,7 @@ export class BaseMindooTenant implements MindooTenant {
         });
       return receipt.ok;
     } catch (error) {
-      this.logger.debug(`wasCertifiedWhenWitnessed: ${error}`);
+      this.logger.debug(`wasTrustedWhenWitnessed: ${error}`);
       return false;
     }
   }
@@ -2007,7 +2013,7 @@ export class BaseMindooTenant implements MindooTenant {
       isTrusted = await directory.validatePublicSigningKey(entry.createdByPublicKey);
     }
     if (!isTrusted && options?.dbId) {
-      isTrusted = await this.wasCertifiedWhenWitnessed(directory, entry, options.dbId);
+      isTrusted = await this.wasTrustedWhenWitnessed(directory, entry, options.dbId);
     }
     if (!isTrusted && options?.dbId === JOIN_REQUESTS_DB_ID) {
       isTrusted = await this.isJoinRequestServerKey(entry.createdByPublicKey);
