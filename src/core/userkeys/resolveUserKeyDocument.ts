@@ -3,6 +3,8 @@ import { userKeyDocumentId, type UserKeyDocumentPayload } from "./types";
 import { validateUserKeyDocument } from "./validateUserKeyDocument";
 import { filterValidGenerations, loadGenerationHistory } from "./generationValidity";
 import { isSealedKeyId } from "./sealedTypes";
+import { Ed25519WitnessProvider } from "../accesscontrol/timestamp/Ed25519WitnessProvider";
+import { semanticNow } from "../utils/timeSource";
 
 export interface ResolveUserKeyDocumentInput {
   db: MindooDB;
@@ -87,6 +89,7 @@ async function validateLoaded(
     directory: input.directory,
     adminPublicKey: input.adminPublicKey,
     createEntry: { meta: create, dbid: input.db.getStore().getId() },
+    witnessedAt: await provenReceiptTime(create, input),
   });
   if (!payload) return null;
   return applyGenerationValidity(doc, payload, input);
@@ -138,6 +141,29 @@ export async function applyGenerationValidity(
     rawPayload: payload,
     rejectedEpochs: filtered.rejectedEpochs,
   };
+}
+
+/**
+ * The entry's witness time, when a witness trusted at that time vouches for it.
+ * Anything else proves nothing: a revoked device could name an earlier time.
+ */
+async function provenReceiptTime(
+  entry: StoreEntryMetadata,
+  input: { db: MindooDB; directory: MindooTenantDirectory },
+): Promise<number | undefined> {
+  if (entry.receivedAt === undefined || typeof input.directory.getTrustedWitnessKeysAt !== "function") {
+    return undefined;
+  }
+  const receipt = await new Ed25519WitnessProvider({
+    subtle: input.db.getTenant().getCryptoAdapter().getSubtle(),
+  })
+    .createVerifier()
+    .validate(entry, {
+      dbid: input.db.getStore().getId(),
+      trustedWitnessKeys: await input.directory.getTrustedWitnessKeysAt(entry.receivedAt),
+      nowMs: semanticNow(),
+    });
+  return receipt.ok ? entry.receivedAt : undefined;
 }
 
 async function createEntryMeta(db: MindooDB, docId: string): Promise<StoreEntryMetadata | null> {
