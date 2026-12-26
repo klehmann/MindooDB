@@ -3,16 +3,17 @@
  * app switches from the WebView's IndexedDB to SQLite in the host app.
  *
  * {@link MigratingContentAddressedStoreFactory} hands out the target stores;
- * the first call on a store copies all entries from the matching source store
- * if the target is still empty. Copying is idempotent (putEntries skips ids
- * already stored), so an interrupted copy resumes on the next start. The
- * source keeps its data.
+ * the first call on a store copies all entries from the matching source store.
+ * An interrupted copy continues on the next start. Once everything is copied,
+ * the source remembers it (see {@link migrateStoreEntries}), and entries the
+ * target deletes later do not come back. The source keeps its data.
  */
-import type { ContentAddressedStore, ContentAddressedStoreFactory, CreateStoreResult, OpenStoreOptions, StoreScanCursor } from "../types";
+import type { ContentAddressedStore, ContentAddressedStoreFactory, CreateStoreResult, OpenStoreOptions, StoreHead, StoreScanCursor, StoreScanResult } from "../types";
 import type { StoreEntryMetadata } from "../../types";
 
 /** Methods answered without waiting for the copy (they are synchronous). */
 const SYNC_METHODS = new Set(["getId", "getStoreKind", "getIndexBuildStatus", "getCacheIdentity"]);
+const COPIED_SCAN_PAGE_SIZE = 1000;
 
 export interface StoreMigrationOptions {
   /** Entries per copy batch (default 100: up to ~25 MB with 256 KB attachment chunks). */
@@ -21,28 +22,82 @@ export interface StoreMigrationOptions {
   onMigrated?(info: { dbId: string; kind: string; entries: number }): void;
 }
 
-/** Copies every entry of `source` into `target` unless `target` already has entries. Returns the count copied. */
+/**
+ * Copies every entry of `source` into `target` and returns the count copied.
+ * Does nothing once a copy into this target was completed.
+ *
+ * The source records the completed copy with the target's epoch where it can
+ * (`setMigratedTo`), so a target that was deleted and created again is filled
+ * anew. Without that record (an interrupted copy, or a copy by a version that
+ * did not keep one) the target itself tells how far the copy got, see
+ * {@link countCopiedEntries}.
+ */
 export async function migrateStoreEntries(
   source: ContentAddressedStore,
   target: ContentAddressedStore,
   batchSize = 100,
 ): Promise<number> {
-  const targetHasData = target.getStoreHead
-    ? (await target.getStoreHead()).maxReceiptOrder > 0
-    : (await target.getAllIds()).length > 0;
-  if (targetHasData) {
+  const head = target.getStoreHead ? await target.getStoreHead() : null;
+  if (!head) {
+    if ((await target.getAllIds()).length > 0) {
+      return 0;
+    }
+  } else if ((await source.getMigratedTo?.()) === head.epoch) {
     return 0;
   }
   const ids = await source.getAllIds();
   let copied = 0;
-  for (let i = 0; i < ids.length; i += batchSize) {
-    const entries = await source.getEntries(ids.slice(i, i + batchSize));
+  for (let i = head ? await countCopiedEntries(ids, target, head) : 0; i < ids.length; i += batchSize) {
+    const batch = ids.slice(i, i + batchSize);
+    const present = new Set(await target.hasEntries(batch));
+    const entries = await source.getEntries(batch.filter((id) => !present.has(id)));
     if (entries.length > 0) {
       await target.putEntries(entries);
       copied += entries.length;
     }
   }
+  if (head) {
+    await source.setMigratedTo?.(head.epoch);
+  }
   return copied;
+}
+
+/**
+ * How many of `ids` (in the order they are copied) an earlier copy into
+ * `target` wrote.
+ *
+ * The copy is the first to write into the target, so its n-th entry has the
+ * receipt order n. Entries deleted from the target since then, or given a new
+ * receipt order by a witness receipt, only leave gaps. The first entry at
+ * another position was written after the copy had stopped. Without such an
+ * entry, and with receipt orders beyond the last id, the copy was complete.
+ */
+async function countCopiedEntries(
+  ids: readonly string[],
+  target: ContentAddressedStore,
+  head: StoreHead,
+): Promise<number> {
+  if (head.maxReceiptOrder === 0 || !target.scanEntriesSince) {
+    return 0;
+  }
+  let copied = 0;
+  let cursor: StoreScanCursor | null = null;
+  for (;;) {
+    const page: StoreScanResult = await target.scanEntriesSince(cursor, COPIED_SCAN_PAGE_SIZE);
+    for (const { id, receiptOrder = 0 } of page.entries) {
+      if (receiptOrder > ids.length) {
+        return ids.length;
+      }
+      if (ids[receiptOrder - 1] !== id) {
+        return copied;
+      }
+      copied = receiptOrder;
+    }
+    if (!page.hasMore || !page.nextCursor) {
+      return head.maxReceiptOrder >= ids.length ? ids.length : copied;
+    }
+    cursor = page.nextCursor;
+  }
 }
 
 /** `target`, but every async call first waits until `source` was copied into it. */
@@ -59,6 +114,8 @@ export function withStoreMigration(
           options.onMigrated?.({ dbId: target.getId(), kind: target.getStoreKind(), entries });
         }
       });
+      // The next call continues a copy that failed.
+      ready.catch(() => (ready = null));
     }
     return ready;
   };
