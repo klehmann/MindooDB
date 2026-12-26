@@ -4,6 +4,7 @@
  * transaction and blobs over the binary channel.
  */
 
+import { encodeVector } from "../core/indexing/fulltext/VectorIndex";
 import { DatabaseSync } from "node:sqlite";
 
 import {
@@ -417,6 +418,40 @@ describe("a tenant's cache in SQLite over RPC", () => {
       expect(db.docStateDirty.size).toBe(0);
       const lastEntry = (await db.getStore().scanEntriesSince(null, 100000)).entries.at(-1);
       expect(db.processedEntryCursor?.id).toBe(lastEntry.id);
+    } finally {
+      await tenant.disposeCacheManager?.();
+    }
+  }, 60000);
+
+  it("finds the nearest vectors with the index behind the bridge", async () => {
+    const { transport, calls } = inProcess();
+    const executor = (connection: string) => new RpcSqliteExecutor(transport, { scope: "tenant-v", connection, key: "abcd" });
+    const cacheStore = createSqliteCacheStore(executor, { encryptedAtRest: true });
+    const factory = new BaseMindooTenantFactory(new PersistentInMemoryStoreFactory(), new NodeCryptoAdapter(), undefined, cacheStore);
+    const tenant = (
+      await factory.createTenant({
+        tenantId: "rpc-tenant-v",
+        adminName: "CN=admin/O=test",
+        adminPassword: "adminpw",
+        userName: "CN=user/O=test",
+        userPassword: "userpw",
+      })
+    ).tenant as any;
+    try {
+      const db = (await tenant.openDB("vectors", { autoIndexing: false })) as any;
+      await db.setFulltextSetup({ vectors: ["meaning"] });
+      const vector = (i: number) => Array.from({ length: 40 }, (_, k) => Math.sin((i + 1) * (k + 1.7) * 12.9898));
+      const dot = (a: number[], b: number[]) => a.reduce((sum, x, k) => sum + x * b[k], 0);
+      const nearness = (i: number) => dot(vector(i), vector(70)) / Math.sqrt(dot(vector(i), vector(i)) * dot(vector(70), vector(70)));
+      const nearest = Array.from({ length: 150 }, (_, i) => i).sort((a, b) => nearness(b) - nearness(a));
+      await db.createDocuments(Array.from({ length: 150 }, (_, i) => ({ initialValues: { n: i, meaning: encodeVector(vector(i)) } })));
+      const before = calls.length;
+      const { rows } = await db.query({ near: { field: "meaning", vector: vector(70), limit: 5 } });
+      expect(nearest[0]).toBe(70);
+      expect(rows.map((row: any) => row.fields.n)).toEqual(nearest.slice(0, 5));
+      expect(calls.length).toBeGreaterThan(before);
+      const table = await executor("cache").get("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%\\_vec' ESCAPE '\\'");
+      expect(await executor("cache").get(`SELECT count(*) AS n FROM ${table!.name}`)).toEqual({ n: 150 });
     } finally {
       await tenant.disposeCacheManager?.();
     }

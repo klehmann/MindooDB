@@ -29,6 +29,7 @@ import {
 } from "../indexing/summary/summarySql";
 import { buildSummaryEvaluationDoc } from "../indexing/summary/extractSummaryFields";
 import type { DocumentFullTextIndex } from "../indexing/fulltext/DocumentFullTextIndex";
+import { DEFAULT_NEAR_LIMIT, MAX_VECTOR_LENGTH } from "../indexing/fulltext/VectorIndex";
 import type { FulltextSqlSource } from "../cache/FulltextTable";
 import type { SummaryTableSelect } from "../cache/SummaryTable";
 import {
@@ -122,6 +123,36 @@ async function prepareTextIndex(
     throw new MindooQueryError(
       `Query has a text clause, but full-text indexing is not enabled for this database ` +
       `(enable it via setFulltextSetup({ enabled: true }), see docs/fulltext-search.md).`,
+      "fulltext-not-enabled"
+    );
+  }
+  return index;
+}
+
+/**
+ * The index for a query with a `near` clause, brought up to date; `null`
+ * without one. Fails with `fulltext-not-enabled` when the field's vectors
+ * are not indexed.
+ */
+async function prepareVectorIndex(
+  db: MindooDB,
+  query: ParsedMindooQuery,
+  options?: MindooQueryOptions
+): Promise<DocumentFullTextIndex | null> {
+  const near = query.near;
+  if (!near) {
+    return null;
+  }
+  const size = near.vector?.length;
+  if (typeof near.field !== "string" || !(size >= 1 && size <= MAX_VECTOR_LENGTH) || !Array.from(near.vector).every(Number.isFinite)) {
+    throw new MindooQueryError(`A near clause needs a field and a vector with 1 to ${MAX_VECTOR_LENGTH} numbers.`);
+  }
+  const index = db.getFullTextIndex?.();
+  await index?.update(options);
+  if (!index?.hasVectors(near.field)) {
+    throw new MindooQueryError(
+      `Query has a near clause, but the vectors in "${near.field}" are not indexed for this database ` +
+      `(name the field in the vectors of setFulltextSetup(), see docs/vector-search.md).`,
       "fulltext-not-enabled"
     );
   }
@@ -502,6 +533,9 @@ export async function checkSummaryQuery(
  * index (which is brought up to date first) and provides the relevance
  * score for `{ special: "textScore" }` sorting — the default ordering
  * when a `text` clause is present without an explicit `sortBy`.
+ *
+ * With a `near` clause everything else is answered first; the nearest
+ * vectors are then looked for among those documents only.
  */
 export async function executeQuery(
   db: MindooDB,
@@ -513,6 +547,12 @@ export async function executeQuery(
   const expressions = collectQueryExpressions(query);
 
   if (options?.allowFullScan) {
+    if (query.near) {
+      throw new MindooQueryError(
+        `Queries cannot combine allowFullScan with a near clause: the nearest are looked for among the ` +
+        `documents of the summary buffer, which is exactly what allowFullScan bypasses.`
+      );
+    }
     if (query.related) {
       throw new MindooQueryError(
         `Queries cannot combine allowFullScan with related entries: their figures are computed from the ` +
@@ -532,6 +572,7 @@ export async function executeQuery(
   const idPrefixes = await checkSummaryQuery(summary, query, expressions);
 
   const textIndex = await prepareTextIndex(db, query, options);
+  const vectorIndex = await prepareVectorIndex(db, query, options);
   if (options?.signal?.aborted) {
     throw new MindooQueryError("Query aborted while updating the full-text index.");
   }
@@ -543,6 +584,10 @@ export async function executeQuery(
 
   const origin = queryOrigin(db);
   const sortKeys = effectiveSortKeys(query);
+  const usesNearness = sortKeys.some((key) => key.special === "nearness");
+  if (usesNearness && !query.near) {
+    throw new MindooQueryError(`Query sorts by nearness, but has no near clause.`);
+  }
 
   // Figures about related documents, before any row is selected: they can
   // leave rows out and order them.
@@ -555,6 +600,8 @@ export async function executeQuery(
 
   /** Full-text scores of the matches, when they were searched apart from SQL. */
   let textScores: Map<string, number> | null = null;
+  /** The nearest documents of the `near` clause, once they are known. */
+  let nearness: Map<string, number> | null = null;
 
   /**
    * The entry as a result candidate, or `null` when the query does not
@@ -571,6 +618,11 @@ export async function executeQuery(
       if (textScore === undefined) {
         return null;
       }
+    }
+
+    const near = nearness?.get(entry.docId);
+    if (nearness && near === undefined) {
+      return null;
     }
 
     const evaluationDoc = buildSummaryEvaluationDoc(entry.fields, entry.lastModified);
@@ -598,53 +650,83 @@ export async function executeQuery(
       fields: projectFields(evaluationDoc, query.fields),
       lastModified: entry.lastModified,
       textScore,
-      sortValues: computeSortValues(sortKeys, context, textScore, figures),
+      ...(near !== undefined ? { nearness: near } : {}),
+      sortValues: computeSortValues(sortKeys, context, textScore, figures, near),
       evaluationDoc,
       ...(figures ? { related: figures } : {}),
     };
   };
 
   const rowsLeftOutInJs = related?.selects ?? false;
-  let page: QueryPage | null;
-  if (!textIndex && related?.candidateIds && typeof summary.getEntries === "function") {
-    // Only rows with related documents can pass: read just those.
-    const entries = await summary.getEntries(related.candidateIds);
-    const candidates: CandidateRow[] = [];
-    for (const entry of entries.values()) {
-      const candidate = toCandidate(entry);
-      if (candidate) candidates.push(candidate);
+
+  /** Everything the query asks for, except for the nearest vectors. */
+  const selectPage = async (query: ParsedMindooQuery, sortKeys: MindooQuerySortKey[]): Promise<QueryPage> => {
+    let page: QueryPage | null;
+    if (!textIndex && related?.candidateIds && typeof summary.getEntries === "function") {
+      // Only rows with related documents can pass: read just those.
+      const entries = await summary.getEntries(related.candidateIds);
+      const candidates: CandidateRow[] = [];
+      for (const entry of entries.values()) {
+        const candidate = toCandidate(entry);
+        if (candidate) candidates.push(candidate);
+      }
+      page = sortAndPage(candidates, query, sortKeys);
+    } else if (!textIndex) {
+      page = await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, null, rowsLeftOutInJs);
+    } else {
+      // Full-text matches, filter, order (also by score) and page in one SQL
+      // query when the index and the summary are tables of one database.
+      const source = await textIndex.sqlSource(query.text!.query, textSearchOptions(query));
+      page =
+        source === "none"
+          ? { rows: [], total: 0, paged: [] }
+          : source
+            ? await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, source, rowsLeftOutInJs)
+            : null;
+      if (!page) {
+        textScores = await searchTextScores(textIndex, query);
+      }
     }
-    page = sortAndPage(candidates, query, sortKeys);
-  } else if (!textIndex) {
-    page = await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, null, rowsLeftOutInJs);
-  } else {
-    // Full-text matches, filter, order (also by score) and page in one SQL
-    // query when the index and the summary are tables of one database.
-    const source = await textIndex.sqlSource(query.text!.query, textSearchOptions(query));
-    page =
-      source === "none"
-        ? { rows: [], total: 0, paged: [] }
-        : source
-          ? await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, source, rowsLeftOutInJs)
-          : null;
     if (!page) {
-      textScores = await searchTextScores(textIndex, query);
+      await summary.ensureAllEntries?.();
+      const candidates: CandidateRow[] = [];
+      for (const entry of summary.getAllEntries()) {
+        const candidate = toCandidate(entry);
+        if (candidate) candidates.push(candidate);
+      }
+      page = sortAndPage(candidates, query, sortKeys);
     }
-  }
-  if (!page) {
-    await summary.ensureAllEntries?.();
+    return page;
+  };
+
+  let page: QueryPage;
+  if (vectorIndex) {
+    const near = { ...query.near!, limit: query.near!.limit ?? DEFAULT_NEAR_LIMIT };
+    // The nearest of the documents that everything else allows.
+    let among: string[] | null = null;
+    if (query.filter || idPrefixes || textIndex || rowsLeftOutInJs) {
+      const { sortBy: _sortBy, limit: _limit, offset: _offset, after: _after, ...rest } = query;
+      const allowed = await selectPage({ ...rest, fields: [] }, []);
+      among = allowed.paged.map((candidate) => candidate.docId);
+      if (textIndex) {
+        textScores = new Map(allowed.paged.map((candidate) => [candidate.docId, candidate.textScore!]));
+      }
+    }
+    nearness = new Map((await vectorIndex.nearest(near, among)).map((hit) => [hit.docId, hit.nearness]));
     const candidates: CandidateRow[] = [];
-    for (const entry of summary.getAllEntries()) {
+    for (const entry of (await summary.getEntries([...nearness.keys()])).values()) {
       const candidate = toCandidate(entry);
       if (candidate) candidates.push(candidate);
     }
     page = sortAndPage(candidates, query, sortKeys);
+  } else {
+    page = await selectPage(query, sortKeys);
   }
   const { rows, total, paged, nextCursor } = page;
   // Coverage is the minimum of the summary and full-text coverage: while
   // either side is still backfilling, results may be incomplete.
   let coverage: MindooQueryResult["coverage"] =
-    textIndex && textIndex.getCoverage() === "rebuilding"
+    (textIndex ?? vectorIndex)?.getCoverage() === "rebuilding"
       ? "rebuilding"
       : summary.getCoverage();
   if (related) {

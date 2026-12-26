@@ -5,6 +5,7 @@ export {
   type SearchEngineAdapter,
 } from "./SearchEngineAdapter";
 export {
+  wantsFulltextIndex,
   resolveFulltextConfig,
   sanitizeFulltextConfig,
   computeFulltextConfigFingerprint,
@@ -20,4 +21,12 @@ export {
   type FulltextSearchResult,
   type AttachmentTextExtractor,
 } from "./types";
+export {
+  encodeVector,
+  decodeVector,
+  MAX_VECTOR_LENGTH,
+  DEFAULT_NEAR_LIMIT,
+  type VectorHit,
+  type VectorSearch,
+} from "./VectorIndex";
 export { collectPlainText, extractFulltextFields } from "./extractFulltextText";

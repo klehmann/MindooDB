@@ -70,6 +70,14 @@ export interface FulltextConfig {
   html?: string[];
 
   /**
+   * Field paths that hold a vector each (an embedding of a text or a
+   * picture; the app has the model), for the `near` clause of a query.
+   * A vector is best stored with `encodeVector`; a list of numbers works
+   * too. Does not need `enabled`, which is about words.
+   */
+  vectors?: string[];
+
+  /**
    * When `true`, text is extracted from document attachments through the
    * registered {@link AttachmentTextExtractor}s and indexed under the
    * synthetic {@link FULLTEXT_ATTACHMENT_FIELD} field. Without registered
@@ -108,6 +116,7 @@ export interface ResolvedFulltextConfig {
   enabled: boolean;
   include: string[];
   html: string[];
+  vectors: string[];
   attachments: boolean;
   language: string;
   maxFieldBytes: number;
@@ -119,11 +128,17 @@ export function resolveFulltextConfig(config?: FulltextConfig): ResolvedFulltext
     enabled: config?.enabled ?? false,
     include: [...(config?.include ?? [])],
     html: [...(config?.html ?? [])],
+    vectors: [...new Set(config?.vectors ?? [])],
     attachments: config?.attachments ?? false,
     language: config?.language ?? "und",
     maxFieldBytes: Math.max(0, config?.maxFieldBytes ?? DEFAULT_FULLTEXT_MAX_FIELD_BYTES),
     maxMemoryDocuments: Math.max(0, config?.maxMemoryDocuments ?? 0),
   };
+}
+
+/** Whether there is something to index: words, or vectors. */
+export function wantsFulltextIndex(config: FulltextConfig | null | undefined): boolean {
+  return config?.enabled === true || (config?.vectors?.length ?? 0) > 0;
 }
 
 /**
@@ -148,6 +163,9 @@ export function sanitizeFulltextConfig(value: unknown): FulltextConfig | undefin
   }
   if (Array.isArray(raw.html)) {
     config.html = raw.html.filter((item): item is string => typeof item === "string");
+  }
+  if (Array.isArray(raw.vectors)) {
+    config.vectors = raw.vectors.filter((item): item is string => typeof item === "string");
   }
   if (typeof raw.attachments === "boolean") {
     config.attachments = raw.attachments;
@@ -178,6 +196,7 @@ export function computeFulltextConfigFingerprint(config: ResolvedFulltextConfig)
     include: [...config.include].sort(),
     // Only when used, so existing indexes keep their fingerprint.
     ...(config.html.length > 0 ? { html: [...config.html].sort() } : {}),
+    ...(config.vectors.length > 0 ? { vectors: [...config.vectors].sort() } : {}),
     attachments: config.attachments,
     language: config.language,
     maxFieldBytes: config.maxFieldBytes,

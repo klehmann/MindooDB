@@ -3,6 +3,7 @@
  * threads (BaseMindooTenant.setMaterializationPool): the summary must come
  * out exactly as when every document is loaded in this thread.
  */
+import { encodeVector } from "../core/indexing/fulltext/VectorIndex";
 import * as path from "path";
 import { buildSync } from "esbuild";
 
@@ -179,18 +180,19 @@ describe("materialization pool", () => {
       const ctx = await createWitnessingTenant(`test-tenant-${name}`);
       const db = await ctx.tenant.openDB(name, { autoIndexing: false } as never);
       await seed(db, 60);
-      const [withAttachment] = await db.createDocuments([{ initialValues: { subject: "attachment holder" } }]);
+      const [withAttachment] = await db.createDocuments([{ initialValues: { subject: "attachment holder", meaning: encodeVector([1, 2, 3]) } }]);
       await db.changeDoc(await db.getDocument(withAttachment.getId()), async (d: MindooDoc) => {
         const ref = await d.addAttachment(new TextEncoder().encode("pdf bytes"), "scan.pdf", "application/pdf");
         d.setAttachmentExtractedText(ref.attachmentId, { text: "zebra invoice from the scanner" });
       });
-      const index = db.getFullTextIndex!({ enabled: true });
+      const index = db.getFullTextIndex!({ enabled: true, vectors: ["meaning"] });
       clearDocumentCache(db);
       ctx.tenant.setMaterializationPool!(pool);
       const loads = await countLoads(db, () => index.update());
       ctx.tenant.setMaterializationPool!(null);
       const hits = async (q: string) => (await index.searchHits(q, { limit: 1000 })).map((h) => h.docId).sort();
-      return { loads, subject: await hits("Subject"), owner: await hits("owner"), zebra: await hits("zebra"), body: await hits("xxxxxxxxxxxxxxxxxxxx") };
+      const near = (await index.nearest({ field: "meaning", vector: [2, 4, 6] })).map((h) => Math.round(h.nearness * 100));
+      return { loads, near, subject: await hits("Subject"), owner: await hits("owner"), zebra: await hits("zebra"), body: await hits("xxxxxxxxxxxxxxxxxxxx") };
     };
     const plain = await run(null, "fts-none");
     const pooled = await run(new InlineMaterializationPool(globalThis.crypto.subtle), "fts-inline");
@@ -198,6 +200,7 @@ describe("materialization pool", () => {
     expect(pooled.loads).toBeLessThan(10);
     expect(pooled.subject.length).toBeGreaterThan(50);
     expect(pooled.zebra).toHaveLength(1);
+    expect([plain.near, pooled.near]).toEqual([[100], [100]]);
     // Same documents per term (ids differ between the two databases: compare counts).
     expect([pooled.subject.length, pooled.owner.length, pooled.zebra.length, pooled.body.length]).toEqual([
       plain.subject.length,

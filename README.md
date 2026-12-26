@@ -271,7 +271,9 @@ A built-in, **client-side full-text index** (`DocumentFullTextIndex`, powered by
 - **Image OCR**: Haven also runs an OCR extraction service (tesseract.js) for images and scanned documents. Expensive extraction results are persisted at the attachment entry, so text is extracted once on any device and then **syncs everywhere**.
 - **End-to-end encrypted**: each device builds its own local index from decrypted content — the server never sees the plaintext or the index.
 
-See: [Full-Text Search](./docs/fulltext-search.md)
+Documents near in meaning, by vectors your app computes: `db.query({ near: { field: "meaning", vector } })`.
+
+See: [Full-Text Search](./docs/fulltext-search.md), [Vector Search](./docs/vector-search.md)
 
 ## Security
 
@@ -345,6 +347,7 @@ See: [Use Cases Documentation](./docs/usecases/README.md)
 - [Virtual Views](./docs/virtualview.md) — Aggregations and cross-database views
 - [Folders (Filing)](./docs/folders.md) — File documents into folders without changing them: sidecar documents, private and cross-database folders, folder views, comparison with HCL Domino folders
 - [Ad-hoc Queries & Reactive Updates](./docs/adhoc-queries.md) — Summary buffer, `db.query()`, nested `include` lookups, ephemeral views, live queries and change listeners
+- [Vector Search](./docs/vector-search.md) — Find documents by meaning: embeddings as encrypted document fields, the query `near` clause
 - [Full-Text Search](./docs/fulltext-search.md) — Client-side encrypted full-text index, `db.searchText()`, the query `text` clause, attachment text extraction
 - [Data Indexing](./docs/dataindexing.md) — Incremental indexing and search integration
 - [Time Travel](./docs/timetravel.md) — Historical document retrieval and history traversal

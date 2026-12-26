@@ -4,6 +4,17 @@ import { getDocStateTable } from "./DocStateTable";
 import { getSummaryTable } from "./SummaryTable";
 import { migrateSchema } from "../appendonlystores/sqlite/sqliteSchema";
 
+/** A vector as it is indexed (see VectorIndex). */
+export interface FulltextVectorRow {
+  field: string;
+  /** How many numbers it has. */
+  size: number;
+  /** One bit per number. */
+  bits: Uint8Array;
+  /** One byte per number, after the largest one (32 bits). */
+  small: Uint8Array;
+}
+
 /**
  * Storage of a full-text index in SQLite FTS5 (see DocumentFullTextIndex):
  * one FTS5 row per document holding its pre-tokenized text, instead of a
@@ -21,6 +32,11 @@ export interface FulltextTableWrite {
   fields: string[];
   /** Documents to index, with their token text (see FulltextTable). */
   upserts: Array<[docId: string, tokens: string]>;
+  /**
+   * The vectors of the documents in `upserts` and `deletes`, which replace
+   * the stored ones. Absent when the index has none.
+   */
+  vectors?: Array<[docId: string, rows: FulltextVectorRow[]]>;
   /** Documents to remove. */
   deletes: string[];
   /** Remove every document of the index first. */
@@ -53,6 +69,15 @@ export interface FulltextTable {
   /** Documents matching an FTS5 MATCH expression, best first. */
   search(indexKey: string, match: string, limit?: number): Promise<FulltextTableHit[]>;
   count(indexKey: string): Promise<number>;
+  /** The bits of a field's vectors in the order of the document ids, after `afterDocId`. */
+  readVectorBits?(
+    indexKey: string,
+    field: string,
+    afterDocId: string | null,
+    limit: number,
+  ): Promise<Array<{ docId: string; size: number; bits: Uint8Array }>>;
+  /** `small` of the vectors these documents have in a field. */
+  readVectors?(indexKey: string, field: string, docIds: readonly string[]): Promise<Map<string, Uint8Array>>;
   clear(indexKey: string): Promise<void>;
   clearAll(): Promise<void>;
   /** Hide these documents of the base index behind the draft index `draftKey` (docs/drafts.md). */
@@ -117,6 +142,13 @@ function nameHash(text: string): string {
   return (hash >>> 0).toString(36);
 }
 
+/** SQLite drivers return blobs as a view or as a buffer. */
+function toBytes(value: unknown): Uint8Array {
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  const view = value as ArrayBufferView;
+  return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+}
+
 export interface SqliteFulltextTableOptions {
   /** Prefix for the table names, so the tables can share a database. */
   tablePrefix?: string;
@@ -136,6 +168,8 @@ export class SqliteFulltextTable implements FulltextTable {
   private queue: Promise<unknown> = Promise.resolve();
   /** Index tables known to exist. */
   private readonly created = new Set<string>();
+  /** Index tables whose vector table is known to exist, or not to. */
+  private readonly vectorTables = new Map<string, boolean>();
 
   constructor(
     private readonly executor: SqliteExecutor,
@@ -170,11 +204,12 @@ export class SqliteFulltextTable implements FulltextTable {
             }
           }
           for (const table of tables) {
-            if (own(table.name) && (table.name.endsWith("_doc") || table.name === `${p}fts_meta` || table.name === `${p}fts_mask`)) {
+            if (own(table.name) && (table.name.endsWith("_doc") || table.name.endsWith("_vec") || table.name === `${p}fts_meta` || table.name === `${p}fts_mask`)) {
               await executor.exec(`DROP TABLE IF EXISTS ${table.name}`);
             }
           }
           this.created.clear();
+          this.vectorTables.clear();
         },
         steps: [
           {
@@ -235,6 +270,26 @@ CREATE TABLE IF NOT EXISTS ${p}fts_meta (
     return names;
   }
 
+  /** The vector table of an index, or `null` when there is none and `create` is not set. */
+  private async vectorTable(names: { text: string }, create: boolean): Promise<string | null> {
+    const name = `${names.text}_vec`;
+    let exists = this.vectorTables.get(name);
+    if (exists === undefined) {
+      exists = (await this.executor.get(`SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = ?`, [name])) != null;
+    }
+    if (!exists && create) {
+      await this.executor.exec(
+        `CREATE TABLE ${name} (id INTEGER PRIMARY KEY, doc_id TEXT NOT NULL, field TEXT NOT NULL, size INTEGER NOT NULL, bits BLOB NOT NULL, small BLOB NOT NULL)`,
+      );
+      // Has all that readVectorBits needs, so it does not read the larger rows.
+      await this.executor.exec(`CREATE UNIQUE INDEX ${name}_bits ON ${name} (field, doc_id, size, bits)`);
+      await this.executor.exec(`CREATE INDEX ${name}_doc_id ON ${name} (doc_id)`);
+      exists = true;
+    }
+    this.vectorTables.set(name, exists);
+    return exists ? name : null;
+  }
+
   async readMeta(indexKey: string): Promise<{ metaJson: string; fields: string[] } | null> {
     await this.init();
     const row = await this.enqueue(() =>
@@ -247,8 +302,31 @@ CREATE TABLE IF NOT EXISTS ${p}fts_meta (
     await this.init();
     await this.enqueue(async () => {
       const names = await this.ensureIndexTables(indexKey);
+      const vectors = await this.vectorTable(names, (change.vectors?.length ?? 0) > 0);
       if (this.explicitTransactions) await this.executor.exec("BEGIN IMMEDIATE");
       try {
+        if (vectors) {
+          if (change.clearAll) {
+            await this.executor.run(`DELETE FROM ${vectors}`);
+          } else {
+            const changed = [...change.deletes, ...change.upserts.map(([docId]) => docId)];
+            for (let i = 0; i < changed.length; i += 400) {
+              const chunk = changed.slice(i, i + 400);
+              await this.executor.run(`DELETE FROM ${vectors} WHERE doc_id IN (${chunk.map(() => "?").join(", ")})`, chunk);
+            }
+          }
+          for (const [docId, rows] of change.vectors ?? []) {
+            for (const row of rows) {
+              await this.executor.run(`INSERT INTO ${vectors} (doc_id, field, size, bits, small) VALUES (?, ?, ?, ?, ?)`, [
+                docId,
+                row.field,
+                row.size,
+                row.bits,
+                row.small,
+              ]);
+            }
+          }
+        }
         if (change.clearAll) {
           await this.executor.run(`DELETE FROM ${names.text}`);
           await this.executor.run(`DELETE FROM ${names.docs}`);
@@ -376,10 +454,48 @@ CREATE TABLE IF NOT EXISTS ${p}fts_meta (
     });
   }
 
+  async readVectorBits(
+    indexKey: string,
+    field: string,
+    afterDocId: string | null,
+    limit: number,
+  ): Promise<Array<{ docId: string; size: number; bits: Uint8Array }>> {
+    await this.init();
+    return this.enqueue(async () => {
+      const table = await this.vectorTable(await this.ensureIndexTables(indexKey), false);
+      if (!table) return [];
+      const rows = await this.executor.all(
+        `SELECT doc_id, size, bits FROM ${table} WHERE field = ?${afterDocId === null ? "" : " AND doc_id > ?"} ORDER BY doc_id LIMIT ?`,
+        afterDocId === null ? [field, limit] : [field, afterDocId, limit],
+      );
+      return rows.map((row) => ({ docId: String(row.doc_id), size: Number(row.size), bits: toBytes(row.bits) }));
+    });
+  }
+
+  async readVectors(indexKey: string, field: string, docIds: readonly string[]): Promise<Map<string, Uint8Array>> {
+    await this.init();
+    return this.enqueue(async () => {
+      const found = new Map<string, Uint8Array>();
+      const table = await this.vectorTable(await this.ensureIndexTables(indexKey), false);
+      if (!table) return found;
+      for (let i = 0; i < docIds.length; i += 400) {
+        const chunk = docIds.slice(i, i + 400);
+        const rows = await this.executor.all(
+          `SELECT doc_id, small FROM ${table} WHERE field = ? AND doc_id IN (${chunk.map(() => "?").join(", ")})`,
+          [field, ...chunk],
+        );
+        for (const row of rows) found.set(String(row.doc_id), toBytes(row.small));
+      }
+      return found;
+    });
+  }
+
   async clear(indexKey: string): Promise<void> {
     await this.init();
     await this.enqueue(async () => {
       const names = await this.ensureIndexTables(indexKey);
+      const vectors = await this.vectorTable(names, false);
+      if (vectors) await this.executor.run(`DELETE FROM ${vectors}`);
       await this.executor.run(`DELETE FROM ${names.text}`);
       await this.executor.run(`DELETE FROM ${names.docs}`);
       await this.executor.run(`DELETE FROM ${this.prefix}fts_meta WHERE index_key = ?`, [indexKey]);
@@ -393,6 +509,8 @@ CREATE TABLE IF NOT EXISTS ${p}fts_meta (
       const keys = (await this.executor.all(`SELECT index_key FROM ${this.prefix}fts_meta`)).map((row) => String(row.index_key));
       for (const key of keys) {
         const names = await this.ensureIndexTables(key);
+        const vectors = await this.vectorTable(names, false);
+        if (vectors) await this.executor.run(`DELETE FROM ${vectors}`);
         await this.executor.run(`DELETE FROM ${names.text}`);
         await this.executor.run(`DELETE FROM ${names.docs}`);
       }

@@ -342,7 +342,8 @@ full-text states.
 |---|---|---|
 | Short scalars — status, type, owner, dates, amounts | Summary buffer | `db.query()`, `db.queryView()`, `db.queryLive()` |
 | Long text — Markdown bodies, mail, rich text, extracted attachment text | Full-text index | `db.searchText()`, or a `text` clause inside `db.query()` |
-| Both at once | Both | `db.query({ text, filter, sortBy })` |
+| Meaning — similar texts or pictures, passages for an assistant | Vectors in the full-text index | a `near` clause inside `db.query()`, see [4.8](#48-find-by-meaning-with-vectors) |
+| All at once | All | `db.query({ text, near, filter, sortBy })` |
 
 The summary buffer is on by default; the full-text index is **opt-in**
 (`enabled: false`) because it costs indexing time and memory, so enable it only
@@ -424,6 +425,59 @@ VirtualViewFactory.createView()
   your lists show.
 
 ---
+
+### 4.8 Find by meaning with vectors
+
+A model turns a text or a picture into a vector; the `near` clause of a query
+finds the documents with the nearest ones ([Vector Search](vector-search.md)).
+The app has the model, MindooDB stores and compares.
+
+```typescript
+await db.setFulltextSetup({ enabled: true, vectors: ["meaning"] });
+
+const vector = await model.embed(text); // before the change, so that it is short
+await db.changeDoc(doc, (d) => {
+  const data = d.getData();
+  data.text = text;
+  data.meaning = encodeVector(vector);
+  data.meaningModel = "my-model-1:512"; // to know what to write again
+});
+
+const { rows } = await db.query({
+  near: { field: "meaning", vector: await model.embed(question), limit: 10 },
+  filter: v.eq(v.field("project"), projectId),
+});
+```
+
+- **Compute the vector where the text is written**, in the same change. Then
+  every device can search at once, and none has to compute for the others.
+- **Prefer a model on the device.** The database is end-to-end encrypted; an
+  embedding service gets the plain text of every document and of every search.
+  If you use one, that is a decision for the people whose data it is.
+- **Treat a vector like the text it was made of.** Much of the text can be
+  guessed from it. It belongs in the same document, under the same key, never
+  in a second database that more people can read.
+- **One model per field.** Vectors of two models have nothing to do with each
+  other, even when they have the same size. To change the model, write to a new
+  field, name both in `vectors` until all documents have it, then drop the old
+  one.
+- **Store bytes, not a list** (`encodeVector()`), and do not name the field in
+  the summary setup. A list of 512 numbers is 512 operations in the history.
+- **Keep vectors short.** 256 to 512 numbers are enough for most purposes. Many
+  models can shorten their vectors; 1536 numbers cost three times the storage,
+  sync and history.
+- **Write a vector when an edit is finished**, not with every keystroke. The
+  history keeps each of them (see [6.3](#63-plan-for-growth-before-you-need-to)).
+- **Cut long texts.** One vector for twenty pages means a bit of everything.
+  Give each section a small document of its own with its vector and the id of
+  the whole, and load that with `include`.
+- **Let filters decide first.** `filter`, `text` and `idPrefix` say which
+  documents are allowed, and the nearest are looked for among those. Filtering
+  the result afterwards leaves too few.
+- **There is always a nearest one.** Choose a lower bound for `nearness` with
+  your own data, and show nothing rather than something unrelated.
+- **Keep the word search.** Names, numbers and codes are found by words, not by
+  meaning. Show both, or merge them by rank.
 
 ## 5. Read Access Is Encryption, Not Filtering
 
@@ -1299,6 +1353,9 @@ Protocol](network-sync-protocol.md).
       ([§4.7](#47-encode-where-a-document-belongs-in-its-id-then-filter-by-prefix)).
 - [ ] `coverage: "rebuilding"` renders as a hint, not an error.
 - [ ] `"fulltext-not-enabled"` is caught and hides the search UI.
+- [ ] Vectors are stored as bytes, written in the same change as their text, and
+      all come from one model per field
+      ([§4.8](#48-find-by-meaning-with-vectors)).
 - [ ] Writes mutate individual fields inside `changeDoc`, not whole payloads.
 - [ ] Ids, status/enum values and URLs are written as `MindooValue.atomic()`,
       tallies as counters changed only by `counterIncrement`, dates as
@@ -1361,6 +1418,8 @@ Protocol](network-sync-protocol.md).
   summary buffer, `db.query()`, ephemeral views, live queries
 - [Full-Text Search](fulltext-search.md) — the second derived index and the
   `text` clause
+- [Vector Search](vector-search.md) — the nearest documents in meaning, the
+  `near` clause
 - [Virtual Views](virtualview.md) — persistent views, summary-first resolution
 - [Data Indexing](dataindexing.md) — `iterateChangesSince()` and custom indexers
 - [DB Open and Sync Optimization](db-open-and-sync-optimization.md) — causal

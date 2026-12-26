@@ -567,6 +567,9 @@ The `text` clause requires full-text indexing to be enabled for the database
 the relevance score explicitly via `{ special: "textScore", direction: "descending" }`;
 `db.queryLive()` supports `text` clauses unchanged.
 
+A `near` clause finds the documents with the nearest vectors, among those that
+the rest of the query allows: see [Vector Search](vector-search.md).
+
 ### Cost model
 
 - `db.query()` first brings the summary up to date (incremental changefeed

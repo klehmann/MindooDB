@@ -473,6 +473,7 @@ export {
   type FulltextTable,
   type FulltextTableHit,
   type FulltextTableWrite,
+  type FulltextVectorRow,
   type SqliteFulltextTableOptions,
 } from "./cache/FulltextTable";
 export {
@@ -756,6 +757,7 @@ export {
   type MindooQueryRelatedFigures,
   type MindooQuerySortKey,
   type MindooQueryTextClause,
+  type MindooQueryNearClause,
   type MindooQueryErrorCode,
   type MindooQueryOptions,
   type MindooQueryRow,
@@ -806,6 +808,12 @@ export {
   computeFulltextConfigFingerprint,
   collectPlainText,
   extractFulltextFields,
+  encodeVector,
+  decodeVector,
+  MAX_VECTOR_LENGTH,
+  DEFAULT_NEAR_LIMIT,
+  type VectorHit,
+  type VectorSearch,
   FULLTEXT_SETUP_FIELD,
   FULLTEXT_ATTACHMENT_FIELD,
   FULLTEXT_INDEX_FORMAT_VERSION,

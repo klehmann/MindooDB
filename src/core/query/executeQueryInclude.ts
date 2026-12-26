@@ -304,6 +304,9 @@ export function validateQueryIncludes(
     }
 
     for (const sortKey of include.sortBy ?? []) {
+      if (sortKey.special === "nearness") {
+        throw new MindooQueryError(`Include "${label}" sorts by nearness, but includes have no near clause.`);
+      }
       if (sortKey.special === "textScore") {
         throw new MindooQueryError(
           `Include "${label}" sorts by textScore, but includes have no text clause to score against.`
