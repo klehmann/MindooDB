@@ -11,6 +11,8 @@
  * - BENCH_DEALS (default 5000): number of deals (the prototype: 50000)
  * - BENCH_WORKERS (default 4): materialization worker threads (0: inline)
  * - BENCH_DIR: keep the SQLite file there (default: a temp dir)
+ * - BENCH_ACCESS=identity|content: access control on, every entry witnessed; 20 rules by
+ *   group, with "content" one of them reads the document (BENCH_ACCESS=off: witnessed only)
  * - BENCH_CHECK=1: compare three points in time with time-travel instances
  */
 import { buildSync } from "esbuild";
@@ -31,7 +33,9 @@ import { InMemoryLocalCacheStore } from "../core/cache/LocalCacheStore";
 import { CacheManager } from "../core/cache/CacheManager";
 import { SqliteHistoryTable, withHistoryTable } from "../core/history/HistoryTable";
 import { MindooLogger, LogLevel } from "../core/logging";
+import { stampEntryReceipt } from "../core/crypto/WitnessReceipt";
 import { installManualSemanticClock } from "./_helpers/manualSemanticClock";
+import { createTestWitness } from "./_helpers/witnessingStore";
 
 const RUN = process.env.BENCH_HISTORY === "1";
 const DEALS = Number(process.env.BENCH_DEALS ?? 5000);
@@ -39,6 +43,8 @@ const WORKERS = Number(process.env.BENCH_WORKERS ?? 4);
 const CHECK = process.env.BENCH_CHECK === "1";
 /** BENCH_AGENT_RUNS=1: 30 % of the stage steps are agent runs (one tool call per field, seconds apart). */
 const AGENT_RUNS = process.env.BENCH_AGENT_RUNS === "1";
+/** Access control: "off" (witnessed entries only), "identity" or "content" rules. */
+const ACCESS = process.env.BENCH_ACCESS;
 const DAY = 86_400_000;
 const YEAR_START = Date.UTC(2026, 0, 1);
 const YEAR_END = Date.UTC(2026, 11, 20);
@@ -137,6 +143,32 @@ export async function setUpHistoryBench(label: string): Promise<HistoryBenchSetu
   db.setSummaryAutoUpdateEnabled!(false);
 
   const clock = installManualSemanticClock(YEAR_START);
+  const witness = await createTestWitness();
+  /** What a server does on upload: a receipt per entry (deals at their creation time). */
+  const stampAll = async (of: MindooDB, at?: number) => {
+    const store = of.getStore() as any;
+    const receipts = [];
+    for (const meta of (await store.scanEntriesSince(null, 10_000_000)).entries) {
+      if (meta.receivedAt === undefined) receipts.push({ ...meta, ...(await stampEntryReceipt(meta, { dbid: store.getId(), receivedAt: at ?? meta.createdAt + 1 }, witness)) });
+    }
+    await store.applyWitnessReceipts(receipts);
+    await of.syncStoreChanges();
+  };
+  if (ACCESS === "identity" || ACCESS === "content") {
+    const directory = await tenant.openDirectory();
+    const as = [admin.userSigningKeyPair.privateKey, "adminpass123"];
+    await directory.addTrustedWitness({ witnessPublicKey: witness.publicKeyPem }, ...as);
+    await directory.setDefaultAccessPolicy({}, ...as);
+    for (let i = 0; i < 20; i++) {
+      await directory.addUsersToGroup(`group${i}`, i % 2 ? ["CN=anna/O=zt"] : ["CN=ben/O=zt"], ...as);
+      await directory.createAccessRule({ ruleId: `rule${i}`, type: "doc_change", dbid: "crm", action: i % 2 ? "allow" : "deny", groups: [`group${i}`] }, ...as);
+    }
+    if (ACCESS === "content") {
+      const withfields = [{ key: "stage", op: "equals", value: "archived", when: "before" }];
+      await directory.createAccessRule({ ruleId: "archived", type: "doc_change", dbid: "crm", action: "deny", users_hashes: ["$everyone"], withfields }, ...as);
+    }
+    await stampAll(await tenant.openDB("directory"), YEAR_START - DAY);
+  }
   let agentSeed = 7;
   const agentRnd = () => (agentSeed = (agentSeed * 1103515245 + 12345) % 2147483648) / 2147483648;
   let runs = 0;
@@ -165,6 +197,7 @@ export async function setUpHistoryBench(label: string): Promise<HistoryBenchSetu
   }
   if (AGENT_RUNS) log(`agent runs: ${runs}`);
   clock.set(YEAR_END + DAY);
+  if (ACCESS) await stampAll(db);
   log(`generated ${DEALS} deals, ${entries} entries in ${((Date.now() - started) / 1000).toFixed(1)} s`);
   const pool = WORKERS > 0 ? new NodeMaterializationPool({ size: WORKERS, workerScript: bundleWorker() }) : new InlineMaterializationPool(crypto.getSubtle());
   tenant.setMaterializationPool(pool);
@@ -189,7 +222,7 @@ export async function setUpHistoryBench(label: string): Promise<HistoryBenchSetu
 export async function buildHistoryBench(setup: HistoryBenchSetup, label: string): Promise<void> {
   const log = (...a: unknown[]) => console.log(`[${label}]`, ...a);
   const { db, sqlite, file, entries } = setup;
-  await db.setHistorySetup!({ enabled: true, fields: TRACKED, timeBasis: "author", coalesceSeconds: 0 });
+  await db.setHistorySetup!({ enabled: true, fields: TRACKED, timeBasis: ACCESS ? "trusted" : "author", coalesceSeconds: 0 });
   const started = performance.now();
   const status = await db.updateHistoryIndex!({
     onProgress: (s) =>

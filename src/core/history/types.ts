@@ -254,6 +254,13 @@ export interface HistoryIndexStatus {
   sizeBytes: number | null;
   /** `sqlite` (a HistoryTable on the cache store) or `memory`. */
   storage: "sqlite" | "memory";
+  /**
+   * Databases with access control: documents for which the access rules could
+   * not be evaluated at the last update (e.g. the directory was not
+   * readable). They are incomplete and judged again at the next update;
+   * until then the index does not claim full coverage.
+   */
+  undecidedDocs: number;
   lastError: string | null;
 }
 

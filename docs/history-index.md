@@ -55,9 +55,9 @@ The setup syncs like `summarySetup` and `fulltextSetup`. Changing it
 rebuilds the index from scratch (the fingerprint of fields, clock,
 coalescing, retention and prefixes no longer matches). System databases
 (directory, user directory, join requests, admin-only databases) and
-time-travel instances have no history index. Databases with access control
-lists (ACL-enforced) are not supported yet: `updateHistoryIndex()` throws
-there and the background run skips them.
+time-travel instances have no history index. In databases with access
+control the index holds what the access rules accept, see
+[Access control](#access-control).
 
 ### Following the database
 
@@ -76,7 +76,7 @@ The build follows the pattern of the VirtualViews (`onProgress`,
 const status = await db.getHistoryIndexStatus();
 // { state: "disabled" | "idle" | "building" | "catching-up" | "ready" | "paused" | "error",
 //   entriesDone, entriesTotal, docsDone, docsTotal, etaMs,
-//   coveredFrom, coveredUntil, docs, versions, rows, sizeBytes, storage, lastError }
+//   coveredFrom, coveredUntil, docs, versions, rows, sizeBytes, storage, undecidedDocs, lastError }
 
 const off = db.onHistoryIndexProgress((s) => bar.update(s.entriesDone / s.entriesTotal, s.etaMs));
 const controller = new AbortController();
@@ -128,6 +128,67 @@ await db.updateHistoryIndex({ signal: controller.signal, onProgress: (s) => cons
 
 Without a materialization pool the same tasks run inline in the main
 thread (slower, same result).
+
+## Access control
+
+In a tenant with [access control](accesscontrol.md) a document consists of
+the entries the rules accept; a violating entry, and everything that builds
+on it, is quarantined. The history index follows that: **only accepted
+entries are indexed**. Quarantined ones appear nowhere, not as a version or
+span, not in trends or `agentRuns`, not in `asOf` and `compareAt`, and a
+quarantined deletion does not delete.
+
+**Which point in time.** For a point in time t the index shows the documents
+that `openDB(id, { timeTravelDate: t, timeBasis })` shows on the same device
+with the same directory. The verdicts come from the code that builds
+documents (`DocumentVerdictFold`), so there is one implementation of the
+rules. As in a time-travel instance, every entry is judged with the
+policies, rules and grants of its own trusted time, and an entry without a
+receipt with those of now. On the trusted clock one pass over a document
+gives its whole history. On the author clock an entry can appear between
+others that were judged already (written early, accepted late); the
+verdicts are then reached again for the entries visible from there on.
+
+One difference is known: a time-travel instance derives its *lists*
+(`query()`, `aggregate()`) from the metadata of all entries, so a document
+whose deletion is quarantined can be missing there although `getDocument()`
+returns it. The index goes by the document.
+
+**Where the work is done.** Whether content (Tier 2, `withfields`) rules
+apply decides the cost:
+
+- No content rule applied to the entries of a document: they are judged by
+  their metadata in the main thread; signature, decryption and Automerge
+  stay in the workers. When the outcome depends on more than the metadata
+  (an entry is denied, a worker rejects one), the document is judged again
+  as below.
+- Otherwise the main thread verifies, decrypts and applies the entries one
+  by one, as it does when it loads the document.
+
+**When the rules change.** The index notes the state of the directory it was
+built with. An update compares it (one cheap check while nothing changed)
+and judges again only the documents whose verdicts can differ:
+
+| Change | Judged again |
+|---|---|
+| Policy, rule for this database, grant, trusted witness, admin key | documents with an entry at or after the time the change counts from: usually none, for a change that arrives late those written since |
+| Group membership, names, device certificates, guest access of a signer | documents this signer wrote to |
+| A receipt for an entry | its document (the entry is delivered again) |
+| Access control switched on or off, `requireMetadataSignatureSince` | all documents |
+
+Rules for other databases and unrelated directory documents cause nothing.
+A change that counts from a time further back than the 16 latest revisions
+may re-judge somewhat more than necessary, never less.
+
+**No verdict, no version.** When the directory cannot answer, an entry is
+left out for now and its document judged again at the next update.
+`status.undecidedDocs` counts these documents; while there are any, queries
+report `coverage: "partial"`, and `asOf` and `compareAt` use time-travel
+instances. When the state of the directory cannot be read at all, the update
+fails (`state: "error"`) and the index stays as it was.
+
+The `dbsetup` document is subject to the write rules like any other
+document: whoever configures the index needs the right to change it.
 
 ## Data model
 
@@ -409,6 +470,19 @@ How the SQL paths stay fast:
 - Percentiles need every span length: SQL selects the clipped spans,
   JavaScript sorts them per value.
 
+**With access control** (`BENCH_ACCESS`, 2,000 deals, 10,199 entries, all
+with a witness receipt, trusted clock, 20 rules by group):
+
+| | Build |
+|---|---|
+| Access control off | 0.9 s (0.08 ms per entry) |
+| Rules by user and group | 2.9 s (0.28 ms per entry) |
+| One content rule on `doc_change` as well | 6.7 s (0.66 ms per entry) |
+
+The difference is main-thread work (receipts, rules; with a content rule
+decryption and Automerge too). Queries on the finished index cost the same,
+plus the cheap check whether the directory changed.
+
 ## Privacy
 
 The index makes past values easy to find, which so far needed opening a
@@ -422,6 +496,7 @@ derived indexes, and a few more:
   hook as for the summary and the full-text index). A document that becomes
   readable again is rebuilt by the next update; a purged one has no entries
   left to rebuild from.
+- **Only what the access rules accept** (see [Access control](#access-control)).
 - **Retention** (`retentionDays`) bounds the index, never the store. It also
   drops run-index entries that ended before the limit.
 - **Agent activity** (`agentRuns`, the attribution per value) is built from
@@ -433,6 +508,7 @@ derived indexes, and a few more:
 
 ## Related
 
+- [Access control](accesscontrol.md): rules, trusted time, quarantine.
 - [Time travel](timetravel.md): time-travel instances, `asOf`, `timeBasis`,
   `compareAt`.
 - [Ad-hoc queries](adhoc-queries.md): the summary the field list defaults to.

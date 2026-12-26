@@ -226,7 +226,13 @@ import {
   QuarantineRecord,
   snapshotHeadsMatch,
 } from "./accesscontrol/materializationGuard";
-import { Ed25519WitnessProvider } from "./accesscontrol/timestamp/Ed25519WitnessProvider";
+import {
+  DocumentVerdictFold,
+  compareVerdictOrder,
+  verdictTime,
+  type VerdictDirectory,
+  type VerdictFoldHost,
+} from "./accesscontrol/DocumentVerdictFold";
 import type { RuleType, AccessDecision } from "./accesscontrol/types";
 import { AccessDeniedError } from "./accesscontrol/AccessDeniedError";
 import { grantForSigningKey, signingKeysEqual } from "./accesscontrol/DirectoryStateNode";
@@ -335,6 +341,7 @@ import {
 } from "./query/compareAt";
 import { createEphemeralSummaryView } from "./query/queryView";
 import { HistoryIndex } from "./history/HistoryIndex";
+import { UnreadableEntryError, type HistoryAccessControl } from "./history/historyAccess";
 import { getHistoryTable, MemoryHistoryTable, type HistoryTable } from "./history/HistoryTable";
 import {
   HISTORY_SETUP_FIELD,
@@ -2503,12 +2510,94 @@ export class BaseMindooDB implements MindooDB {
             return [];
           }
         },
+        accessControl: () => this.historyAccessControl(),
         isDeleted: (replayEntries) => this.computeIsDeletedFromMetadata(replayEntries),
         isExcludedDoc: (docId) => docId === DB_SETUP_DOC_ID,
         now: () => semanticNow(),
       });
     }
     return this.historyIndex;
+  }
+
+  /** Access control for the history index, `null` when none is enforced. */
+  private async historyAccessControl(): Promise<HistoryAccessControl | null> {
+    if (!(await this.isAclEnforced())) return null;
+    const directory = await this.tenant.openDirectory();
+    const { evaluateClientAccess, writeRulesReadContentAt, getWriteVerdictStamp, getWriteVerdictRevisions, getSignerVerdictState } = directory;
+    if (!evaluateClientAccess || !writeRulesReadContentAt || !getWriteVerdictStamp || !getWriteVerdictRevisions || !getSignerVerdictState) {
+      throw new Error("The history index cannot follow the access rules of this directory.");
+    }
+    const dbid = this.store.getId();
+    return {
+      stamp: () => getWriteVerdictStamp.call(directory),
+      revisions: () => getWriteVerdictRevisions.call(directory, dbid),
+      signerState: (signingKey) => getSignerVerdictState.call(directory, signingKey),
+      readsContent: async (metas) => {
+        for (const meta of metas) {
+          if (await writeRulesReadContentAt.call(directory, meta.entryType as RuleType, dbid, verdictTime(meta))) return true;
+        }
+        return false;
+      },
+      judge: (docId, content) => {
+        // A document may be judged for several points in time: every question
+        // and every check of an entry once.
+        const remember = <A extends unknown[], R>(ask: (...args: A) => Promise<R>, key: (...args: A) => string) => {
+          const answers = new Map<string, Promise<R>>();
+          return (...args: A): Promise<R> => {
+            const id = key(...args);
+            let answer = answers.get(id);
+            if (!answer) answers.set(id, (answer = ask(...args)));
+            return answer;
+          };
+        };
+        const ask = directory as VerdictDirectory;
+        const verdicts: VerdictDirectory = {
+          evaluateClientAccess:
+            content === "check"
+              ? (input) => ask.evaluateClientAccess(input)
+              : remember(
+                  (input) => ask.evaluateClientAccess(input),
+                  (input) => `${input.op} ${input.trustedTime} ${input.isAuthor} ${input.signingKey}`,
+                ),
+          ...(ask.getTrustedWitnessKeysAt ? { getTrustedWitnessKeysAt: remember((T) => ask.getTrustedWitnessKeysAt!(T), String) } : {}),
+          ...(ask.isSamePerson
+            ? {
+                isSamePerson: remember(
+                  (input) => ask.isSamePerson!(input),
+                  (input) => `${input.creatorTrustedTime} ${input.signerTrustedTime} ${input.creatorSigningKey} ${input.signerSigningKey}`,
+                ),
+              }
+            : {}),
+        };
+        const options: Parameters<BaseMindooDB["createVerdictFold"]>[2] = {
+          content,
+          trustedAuthorKey: remember(
+            (publicKey: string, trustedTime: number) => this.getOrImportPublicKey(publicKey, trustedTime),
+            (publicKey, trustedTime) => `${trustedTime} ${publicKey}`,
+          ),
+          verifySignature: remember(
+            (key: CryptoKey, entry: StoreEntry) => this.verifyEntrySignatureWithKey(key, entry),
+            (_key, entry) => entry.id,
+          ),
+          decrypt: remember(
+            async (entry: StoreEntry) => {
+              try {
+                return await this.tenant.decryptPayload(entry.encryptedData, entry.decryptionKeyId);
+              } catch (error) {
+                throw new UnreadableEntryError(`${error}`);
+              }
+            },
+            (entry) => entry.id,
+          ),
+        };
+        return () => this.createVerdictFold(verdicts, docId, options);
+      },
+      run: (judge) => this.withoutDirectorySync(judge),
+      toInput: async (entry) => {
+        const { encryptedData, ...meta } = entry;
+        return { meta, data: encryptedData, requireMetadataSignature: await this.requiresMetadataSignature(entry) };
+      },
+    };
   }
 
   private getHistoryTableForIndex(): HistoryTable {
@@ -2563,7 +2652,7 @@ export class BaseMindooDB implements MindooDB {
       return {
         state: "disabled", fields: [], timeBasis: "trusted", entriesDone: 0, entriesTotal: 0, docsDone: 0, docsTotal: 0,
         etaMs: null, coveredFrom: null, coveredUntil: null, docs: 0, versions: 0, rows: 0, sizeBytes: null,
-        storage: "memory", lastError: null,
+        storage: "memory", undecidedDocs: 0, lastError: null,
       };
     }
     const index = this.getHistoryIndex();
@@ -2584,9 +2673,6 @@ export class BaseMindooDB implements MindooDB {
    */
   async updateHistoryIndex(options?: HistoryIndexUpdateOptions): Promise<HistoryIndexStatus> {
     this.assertNotDraft("updateHistoryIndex");
-    if (await this.isAclEnforced()) {
-      throw new Error("The history index is not available for databases with access control lists yet.");
-    }
     return this.getHistoryIndex().update(options);
   }
 
@@ -2625,7 +2711,6 @@ export class BaseMindooDB implements MindooDB {
       try {
         do {
           this.historyAutoUpdatePending = false;
-          if (await this.isAclEnforced()) return;
           await this.getHistoryIndex().update();
         } while (this.historyAutoUpdatePending && this.summaryAutoUpdateEnabled);
       } catch (error) {
@@ -3242,10 +3327,17 @@ export class BaseMindooDB implements MindooDB {
     // Merged changes (coalesceSeconds, agent runs) do not stop it: documents
     // whose merged changes span t are replayed (historyRowsAt).
     if (!setup?.enabled || (setup.timeBasis ?? "trusted") !== timeBasis) return null;
-    if (await this.isAclEnforced()) return null;
-    await this.getHistoryIndex().update();
+    try {
+      await this.getHistoryIndex().update();
+    } catch (error) {
+      // With access control the update needs the directory. While that cannot
+      // answer, a time-travel instance does what it can.
+      if (!(await this.isAclEnforced())) throw error;
+      this.logger.warn(`History index not up to date, answering from a time-travel instance: ${error}`);
+      return null;
+    }
     const source = this.getHistoryIndex().querySource();
-    if (!source || source.status.state !== "ready") return null;
+    if (!source || source.status.state !== "ready" || source.status.undecidedDocs > 0) return null;
     if (!fields.every((field) => field !== undefined && source.config.fields.includes(field))) return null;
     if (!filterCovered(filter, source.config.fields)) return null;
     if (source.status.coveredFrom !== null && t < source.status.coveredFrom) return null;
@@ -19202,10 +19294,15 @@ export class BaseMindooDB implements MindooDB {
    *   accepted / the document is absent), or `undefined` when access control is
    *   not enforced (caller uses the optimized fast path).
    */
-  private async maybeMaterializeWithAccessControl(
+  private maybeMaterializeWithAccessControl(
     docId: string,
     allEntryMetadata: StoreEntryMetadata[],
   ): Promise<{ doc: InternalDoc | null; cacheable: boolean } | undefined> {
+    return this.withoutDirectorySync(() => this.materializeWithAccessControl(docId, allEntryMetadata));
+  }
+
+  /** Run `judge` (access-control verdicts) with directory syncs of this tenant returning at once. */
+  private async withoutDirectorySync<T>(judge: () => Promise<T>): Promise<T> {
     // The rules are read from `directory`, and every directory lookup syncs it
     // first. Materialization runs inside a sync run (of `directory` itself, or
     // of `userdirectory` started from the directory's own run through the
@@ -19216,10 +19313,36 @@ export class BaseMindooDB implements MindooDB {
     const tenant = this.ownerTenant as object;
     aclMaterializeDepth.set(tenant, (aclMaterializeDepth.get(tenant) ?? 0) + 1);
     try {
-      return await this.materializeWithAccessControl(docId, allEntryMetadata);
+      return await judge();
     } finally {
       aclMaterializeDepth.set(tenant, (aclMaterializeDepth.get(tenant) ?? 1) - 1);
     }
+  }
+
+  /** The access-control judgment of one document's entries (docs/accesscontrol.md §10). */
+  private createVerdictFold(
+    directory: VerdictDirectory,
+    docId: string,
+    options: Partial<VerdictFoldHost> & { content?: "check" | "assume-valid" } = {},
+  ): DocumentVerdictFold {
+    const { content, ...overrides } = options;
+    return new DocumentVerdictFold(
+      {
+        dbid: this.store.getId(),
+        logger: this.logger,
+        subtle: this.getSubtle(),
+        directory,
+        now: () => semanticNow(),
+        trustedAuthorKey: (publicKey, trustedTime) => this.getOrImportPublicKey(publicKey, trustedTime),
+        guestKey: (entry) => this.guestTicketVerifyKey(entry),
+        verifySignature: (key, entry) => this.verifyEntrySignatureWithKey(key, entry),
+        decrypt: (entry) => this.tenant.decryptPayload(entry.encryptedData, entry.decryptionKeyId),
+        toJs: (doc) => this.convertAutomergeToJS(doc) as unknown as Record<string, unknown>,
+        ...overrides,
+      },
+      docId,
+      content,
+    );
   }
 
   private async materializeWithAccessControl(
@@ -19228,308 +19351,41 @@ export class BaseMindooDB implements MindooDB {
   ): Promise<{ doc: InternalDoc | null; cacheable: boolean } | undefined> {
     if (!(await this.isAclEnforced())) return undefined;
 
-    // Fail-closed self-healing (audit finding #2): when a validation step cannot
-    // be completed (directory/witness adapter threw), we quarantine the affected
-    // entry for THIS pass but must not cache the result, so the next load retries
-    // and recovers once the dependency is healthy again. `cacheable` is flipped
-    // to false the moment any transient failure occurs.
-    let cacheable = true;
-
-    const dbid = this.store.getId();
     const directory = await this.tenant.openDirectory();
-    // Capture bound locals: these optional members are called later inside an
-    // await-heavy loop, where TS would otherwise lose the property narrowing.
-    const evaluateClientAccess =
-      directory.evaluateClientAccess?.bind(directory);
-    if (!evaluateClientAccess) return undefined;
-    const getTrustedWitnessKeysAt =
-      directory.getTrustedWitnessKeysAt?.bind(directory);
+    if (!directory.evaluateClientAccess) return undefined;
 
-    // One verifier per materialization enforces per-witness `receivedAt`
-    // monotonicity across the entries we accept, in trusted-time order (§5.4).
-    // A verify-only provider (no signer) routes receipts to the right scheme.
-    const subtle = this.getSubtle();
-    const receiptVerifier = new Ed25519WitnessProvider({
-      subtle,
-    }).createVerifier();
-    const nowMs = semanticNow();
-
-    // Lifecycle entries only, folded in deterministic causal order. Un-witnessed
-    // entries (versioned or legacy) order by their author time `createdAt`, NOT
-    // the provisional `now`: this fold computes per-step before/after states for
-    // Tier 2 evaluation, so it must preserve authoring order rather than
-    // collapsing every still-provisional entry onto a single `now` (which would
-    // tie-break by entry id and scramble causal sequence). The version-aware
-    // head/`now` selection only matters for the changefeed stamp and the
-    // judgment-site node selection below, not for this fold order.
+    // Lifecycle entries only, folded in deterministic causal order (see
+    // compareVerdictOrder). The version-aware head/`now` selection only matters
+    // for the changefeed stamp and the directory state an entry is judged
+    // against, not for this order.
     const dataEntries = allEntryMetadata
       .filter((m) => this.isDocumentReplayEntry(m))
-      .sort((a, b) =>
-        (a.receivedAt ?? a.createdAt) === (b.receivedAt ?? b.createdAt)
-          ? a.id.localeCompare(b.id)
-          : (a.receivedAt ?? a.createdAt) - (b.receivedAt ?? b.createdAt),
-      );
+      .sort(compareVerdictOrder);
     if (dataEntries.length === 0) {
       // Nothing left to judge (e.g. the history was purged), so no verdict can
       // stand either.
       this.commitQuarantineForDoc(docId, []);
-      return { doc: null, cacheable };
+      return { doc: null, cacheable: true };
     }
-
-    const createMeta = dataEntries.find((m) => m.entryType === "doc_create");
-    const creatorKey = createMeta?.createdByPublicKey ?? null;
-    const creatorTrustedTime = createMeta
-      ? (createMeta.receivedAt ?? createMeta.createdAt)
-      : 0;
-    const isSamePersonFn = directory.isSamePerson?.bind(directory);
 
     const fetched = await this.store.getEntries(dataEntries.map((m) => m.id));
     const entryById = new Map(fetched.map((e) => [e.id, e]));
 
-    let currentDoc: AutomergeTypes.Doc<MindooDocPayload> | null = null;
-    let createdAt: number | null = null;
-    let decryptionKeyId = "default";
-    const acceptedMeta: StoreEntryMetadata[] = [];
-    const quarantined = new Set<string>();
-    // Collected for the whole pass and committed once at the end, so the log
-    // holds this document's current verdict rather than the union of every
-    // verdict ever reached for it. See commitQuarantineForDoc.
-    const quarantineRecords: QuarantineRecord[] = [];
-
-    const quarantine = (
-      meta: StoreEntryMetadata,
-      reason: QuarantineRecord["reason"],
-      detail: string,
-    ): void => {
-      quarantined.add(meta.id);
-      quarantineRecords.push({
-        entryId: meta.id,
-        docId,
-        dbid,
-        entryType: meta.entryType,
-        reason,
-        detail,
-        // Audit record: the entry's own (stable) time — receipt time if
-        // witnessed, else author time. Not the provisional head `now`.
-        trustedTime: meta.receivedAt ?? meta.createdAt,
-        recordedAt: semanticNow(),
-      });
-    };
-
-    for (const meta of dataEntries) {
-      const entry = entryById.get(meta.id);
-      if (!entry) continue;
-
-      // Admin-only DBs are exempt (handled by isAclEnforced); here we honor the
-      // tenant admin key as always-trusted via the directory identity set.
-
-      // Cascade: any quarantined dependency taints this entry (§10).
-      if (meta.dependencyIds.some((dep) => quarantined.has(dep))) {
-        quarantine(
-          meta,
-          "cascade_dependent",
-          "causally depends on a quarantined entry",
-        );
-        continue;
-      }
-
-      // Verify the author signature over the encrypted payload. Trust the
-      // signing key at the entry's trusted time (not HEAD) so a later revoke
-      // does not rewrite history.
-      const trustedTimeForTrust = isProvisional(meta)
-        ? Number.MAX_SAFE_INTEGER
-        : (meta.receivedAt ?? meta.createdAt);
-      const cryptoKey = await this.getOrImportPublicKey(
-        entry.createdByPublicKey,
-        trustedTimeForTrust,
-      );
-      // A delivery by a guest ticket (docs/accesscontrol.md §6.14) is not
-      // signed by a grant key; the tenant's entry check knows its shape.
-      const verifyKey = cryptoKey ?? (await this.guestTicketVerifyKey(entry));
-      if (!verifyKey) {
-        // Author key not (yet) trusted by the directory. Remember it so a
-        // later grantaccess sync can re-materialize the doc (reconcileAuthorTrust).
-        this.recordPendingUntrustedAuthor(entry.createdByPublicKey, docId);
-        quarantine(
-          meta,
-          "invalid_signature",
-          "author key not trusted by directory",
-        );
-        continue;
-      }
-      if (!(await this.verifyEntrySignatureWithKey(verifyKey, entry))) {
-        quarantine(meta, "invalid_signature", "signature verification failed");
-        continue;
-      }
-
-      // Validate the witness receipt, if any (§5.4): a present receipt must come
-      // from a currently-trusted witness, carry a valid signature, and respect
-      // per-witness monotonicity and the future-time bound. Entries with no
-      // receipt are local/not-yet-witnessed and pass this check.
-      if (
-        getTrustedWitnessKeysAt &&
-        (meta.receivedAt !== undefined || meta.receivedByPublicKey)
-      ) {
-        try {
-          const trustedWitnessKeys = await getTrustedWitnessKeysAt(
-            meta.receivedAt ?? meta.createdAt,
-          );
-          const receiptResult = await receiptVerifier.validate(meta, {
-            dbid,
-            trustedWitnessKeys,
-            nowMs,
-          });
-          if (!receiptResult.ok) {
-            quarantine(
-              meta,
-              "invalid_witness_receipt",
-              receiptResult.reason ?? "invalid witness receipt",
-            );
-            continue;
-          }
-        } catch (error) {
-          // Fail closed (audit finding #2): a malformed receipt or adapter bug
-          // must NOT bypass the witness check. Quarantine this entry for now and
-          // mark the result non-cacheable so a later load retries once the
-          // verifier is healthy again.
-          this.logger.warn(
-            `[ACL] receipt validation failed for ${meta.id}, quarantining (will retry): ${error}`,
-          );
-          cacheable = false;
-          quarantine(
-            meta,
-            "directory_unavailable",
-            `witness receipt validation error: ${error}`,
-          );
-          continue;
+    // `fold.cacheable` is the fail-closed self-healing (audit finding #2): when
+    // a validation step cannot be completed (directory/witness adapter threw),
+    // the affected entry is quarantined for THIS pass, but the result must not
+    // be cached, so the next load retries and recovers.
+    const fold = this.createVerdictFold(directory as VerdictDirectory, docId, {
+      onUntrustedAuthor: (publicKey) => this.recordPendingUntrustedAuthor(publicKey, docId),
+      onAccepted: (entry) => {
+        const parsed = parseDocEntryId(entry.id);
+        if (parsed) {
+          this.registerAutomergeHashMapping(docId, parsed.automergeHash, entry.id);
         }
-      }
-
-      const isGenesis = currentDoc === null;
-      if (isGenesis && meta.entryType !== "doc_create") {
-        // Not a valid document start (mirrors the fast path); skip.
-        continue;
-      }
-      // Op-type defense in depth (§10): a doc_create must be a genesis change.
-      if (meta.entryType === "doc_create" && !isGenesis) {
-        quarantine(
-          meta,
-          "op_type_mismatch",
-          "signed doc_create but not a genesis change",
-        );
-        continue;
-      }
-
-      // Decrypt and compute the candidate (after) state.
-      const decrypted = await this.tenant.decryptPayload(
-        entry.encryptedData,
-        entry.decryptionKeyId,
-      );
-      const baseDoc = currentDoc ?? Automerge.init<MindooDocPayload>();
-      let afterDoc: AutomergeTypes.Doc<MindooDocPayload>;
-      try {
-        afterDoc = Automerge.loadIncremental(
-          Automerge.clone(baseDoc),
-          decrypted,
-        );
-      } catch (error) {
-        quarantine(
-          meta,
-          "op_type_mismatch",
-          `failed to decode change: ${error}`,
-        );
-        continue;
-      }
-
-      const beforeJS = currentDoc
-        ? (this.convertAutomergeToJS(currentDoc) as unknown as Record<
-            string,
-            unknown
-          >)
-        : null;
-      const afterJS = this.convertAutomergeToJS(afterDoc) as unknown as Record<
-        string,
-        unknown
-      >;
-
-      const trustedTime = isProvisional(meta)
-        ? Number.MAX_SAFE_INTEGER
-        : (meta.receivedAt ?? meta.createdAt);
-
-      let isAuthor = false;
-      if (creatorKey !== null) {
-        if (isSamePersonFn) {
-          try {
-            isAuthor = await isSamePersonFn({
-              creatorSigningKey: creatorKey,
-              signerSigningKey: entry.createdByPublicKey,
-              creatorTrustedTime,
-              signerTrustedTime: trustedTime,
-            });
-          } catch (error) {
-            this.logger.debug(
-              `[ACL] grant-level $author resolution failed during materialization: ${error}`,
-            );
-            isAuthor = entry.createdByPublicKey === creatorKey;
-          }
-        } else {
-          isAuthor = entry.createdByPublicKey === creatorKey;
-        }
-      }
-
-      let decision: AccessDecision;
-      try {
-        decision = await evaluateClientAccess({
-          op: meta.entryType as RuleType,
-          dbid,
-          signingKey: entry.createdByPublicKey,
-          trustedTime,
-          isAuthor,
-          beforeDoc: beforeJS,
-          afterDoc: afterJS,
-        });
-      } catch (error) {
-        // Fail closed (audit finding #2): a transient directory error must not
-        // silently materialize an entry the policy might reject. Quarantine it
-        // for this pass and mark the result non-cacheable so the next load
-        // retries and self-heals once the directory is reachable again.
-        this.logger.warn(
-          `[ACL] evaluation failed for ${meta.id}, quarantining (will retry): ${error}`,
-        );
-        cacheable = false;
-        quarantine(
-          meta,
-          "directory_unavailable",
-          `directory unavailable during evaluation: ${error}`,
-        );
-        continue;
-      }
-
-      if (!decision.allowed) {
-        quarantine(
-          meta,
-          decision.tier === "tier2" ? "tier2_denied" : "tier1_recheck_denied",
-          decision.reason,
-        );
-        continue;
-      }
-
-      // Accept the entry.
-      currentDoc = afterDoc;
-      if (isGenesis) {
-        createdAt = meta.createdAt;
-        decryptionKeyId = meta.decryptionKeyId;
-      }
-      acceptedMeta.push(meta);
-      const parsed = parseDocEntryId(entry.id);
-      if (parsed) {
-        this.registerAutomergeHashMapping(
-          docId,
-          parsed.automergeHash,
-          entry.id,
-        );
-      }
-    }
+      },
+    });
+    await fold.judge(dataEntries, entryById);
+    const { doc: currentDoc, accepted: acceptedMeta, records: quarantineRecords, cacheable } = fold;
 
     // The pass is over and `quarantineRecords` is this document's full verdict,
     // including the empty verdict that retires an earlier one.
@@ -19552,9 +19408,10 @@ export class BaseMindooDB implements MindooDB {
       doc: {
         id: docId,
         doc: currentDoc,
-        createdAt: createdAt ?? lastModified,
+        // The first accepted entry is the document's doc_create.
+        createdAt: acceptedMeta[0]?.createdAt ?? lastModified,
         lastModified,
-        decryptionKeyId,
+        decryptionKeyId: acceptedMeta[0]?.decryptionKeyId ?? "default",
         isDeleted,
         awaitingWitness: witnessState.awaitingWitness,
         witnessed: witnessState.witnessed,
