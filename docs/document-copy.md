@@ -108,6 +108,37 @@ const result = await sourceDb.copyDocumentTo(docId, targetDb, {
 });
 ```
 
+#### A past state: whose clock counts
+
+By default `atTimestamp` is compared with the time each author's device wrote on
+its entries. That answers "what had Anna written by then", but an author can
+backdate an entry and so bring it into the copy. When the copy has to be
+trustworthy, for example to start over from the state before a device or an agent
+was compromised, use the time a server witnessed the entries:
+
+```typescript
+const retry = await tenant.openDB("research-attempt-2");
+await db.copyDocumentTo(jobId, retry, {
+  atTimestamp: mondayEvening,
+  timeBasis: "trusted",
+});
+```
+
+The copy then holds, with its attachments, what
+`openDB(id, { timeTravelDate: mondayEvening, timeBasis: "trusted" })` shows for
+this document, without opening such an instance:
+
+- Entries that no server had witnessed by then are left out, whatever their author's
+  clock says.
+- With access control, only entries that the rules accept are copied. The author
+  clock (`getDocumentAtTimestamp()`) does not check the rules for past states.
+- `"trusted"` takes entries witnessed *before* `atTimestamp`, like `openDB`;
+  `"author"` takes those up to *and including* it, like `getDocumentAtTimestamp()`.
+- A document that was deleted by then throws a `DocumentDeletedError`.
+
+`_provenance` records the clock as `sourceTimeBasis`. `timeBasis` is ignored where
+there is no `atTimestamp` to compare: without it, and in `history` mode.
+
 **Caveat — text collapses.** Materializing an Automerge document to plain JS
 turns its text fields into ordinary strings. A flattened copy therefore loses
 character-level text CRDT structure, and later concurrent edits to those fields
@@ -535,6 +566,7 @@ Every option is documented in TSDoc on `CopyDocumentOptions`; the highlights:
 | `decryptionKeyId` | source key, else `"default"` | Changing it forces re-encryption |
 | `provenance` | `true` | Verifiable origin record on each entry |
 | `atTimestamp` | — | Flatten only |
+| `timeBasis` | `"author"` | Clock for `atTimestamp`; `"trusted"` counts the witness time — see [A past state](#a-past-state-whose-clock-counts) |
 | `includeAttachments` | `true` | |
 | `signingKeyPair` / `signingKeyPassword` | current user | Attribute a migration to a service identity |
 | `onProgress` | — | `CopyProgress`, shaped like `SyncProgress` |

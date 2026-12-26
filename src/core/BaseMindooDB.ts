@@ -21470,7 +21470,13 @@ export class BaseMindooDB implements MindooDB {
    * @internal Not part of the supported API; may change without notice.
    */
   getCopyEngineHost(): CopyEngineHost {
+    /** One reader per cutoff: a bulk copy asks for many documents. */
+    let reader: BaseMindooDB | null = null;
     return {
+      getDocumentAtTrustedTime: (docId, timeTravelDate) => {
+        if (reader?.timeTravelDate !== timeTravelDate) reader = this.createTrustedTimeReader(timeTravelDate);
+        return reader.getDocument(docId);
+      },
       db: this,
       tenant: this.tenant,
       store: this.store,
@@ -21512,6 +21518,29 @@ export class BaseMindooDB implements MindooDB {
       remapAttachmentPointers: (docId, lastChunkIdByAttachmentId, signing) =>
         this.remapAttachmentPointers(docId, lastChunkIdByAttachmentId, signing),
     };
+  }
+
+  /**
+   * A time-travel instance on the trusted clock that is not opened: it has no
+   * lists, but `getDocument()` works and reads only the entries of that
+   * document, by the same code as an instance from `openDB`.
+   */
+  private createTrustedTimeReader(timeTravelDate: number): BaseMindooDB {
+    const reader = new BaseMindooDB(
+      this.ownerTenant,
+      this.store,
+      this.attachmentStore,
+      { chunkSizeBytes: this.chunkSizeBytes },
+      undefined,
+      undefined,
+      this._isAdminOnlyDb,
+      this.logger,
+      this.performanceCallback,
+      timeTravelDate,
+      "trusted",
+    );
+    if (this.draft) reader.setDraftContext(this.draft);
+    return reader;
   }
 
   /** Obtain the copy seam from another database, with a clear error if absent. */

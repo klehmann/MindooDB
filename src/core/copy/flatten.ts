@@ -23,6 +23,8 @@
  */
 
 import { CUSTOM_DOC_ID_REGEX } from "../types";
+import { DocumentNotFoundError } from "../errors";
+import type { TimeBasis } from "../query/types";
 import type { MindooDoc, MindooDocPayload } from "../types";
 import type { CopyEngineHost } from "./host";
 import type { CopyContext } from "./feasibility";
@@ -52,6 +54,8 @@ export interface FlattenedDocumentProvenance {
    * for a specific one via {@link CopyDocumentOptions.atTimestamp}.
    */
   sourceAtTimestamp?: number;
+  /** The clock {@link sourceAtTimestamp} refers to; missing in older copies: `"author"`. */
+  sourceTimeBasis?: TimeBasis;
   /** Signing key of the user who made the copy. */
   copiedByPublicKey: string;
 }
@@ -75,6 +79,23 @@ function copyablePayload(payload: MindooDocPayload): Record<string, unknown> {
   return copy;
 }
 
+/** The state to copy; null if the document did not exist at `atTimestamp`. */
+async function readSource(
+  source: CopyEngineHost,
+  docId: string,
+  atTimestamp: number | undefined,
+  timeBasis: TimeBasis,
+): Promise<MindooDoc | null> {
+  if (atTimestamp == null) return source.db.getDocument(docId);
+  if (timeBasis === "author") return source.db.getDocumentAtTimestamp(docId, atTimestamp);
+  try {
+    return await source.getDocumentAtTrustedTime(docId, atTimestamp);
+  } catch (error) {
+    if (error instanceof DocumentNotFoundError) return null;
+    throw error;
+  }
+}
+
 /** Flatten one document into the target database. */
 export async function flattenDocument(
   source: CopyEngineHost,
@@ -86,10 +107,11 @@ export async function flattenDocument(
   const { sourceDocId, targetDocId } = context;
 
   reporter.emit("planning", `Reading ${sourceDocId} for a flattened copy`);
-  const sourceDoc =
-    options.atTimestamp != null
-      ? await source.db.getDocumentAtTimestamp(sourceDocId, options.atTimestamp)
-      : await source.db.getDocument(sourceDocId);
+  const timeBasis = options.timeBasis ?? "author";
+  if (timeBasis !== "author" && timeBasis !== "trusted") {
+    throw new Error(`Invalid timeBasis "${String(timeBasis)}": use "author" or "trusted"`);
+  }
+  const sourceDoc = await readSource(source, sourceDocId, options.atTimestamp, timeBasis);
   if (!sourceDoc) {
     throw new Error(
       options.atTimestamp != null
@@ -128,6 +150,7 @@ export async function flattenDocument(
       // Automerge rejects an explicit `undefined`, so optional fields have to be
       // left out entirely rather than assigned an absent value.
       provenance.sourceAtTimestamp = options.atTimestamp;
+      provenance.sourceTimeBasis = timeBasis;
     }
   }
 
