@@ -531,6 +531,11 @@ timeBasis })` closes one). The trusted clock is checked in memory, so its
 store scans are not bounded by the cutoff, and `persistTimeTravelCache` is
 only available with the author clock.
 
+To take single documents from a past state into another database,
+`copyDocumentTo(id, target, { atTimestamp, timeBasis: "trusted" })` reads them on
+the trusted clock without opening an instance
+([Copying documents](document-copy.md#a-past-state-whose-clock-counts)).
+
 ### Shorthand: `asOf`
 
 `db.query()`, `db.aggregate()` and `db.queryView()` take the point in time

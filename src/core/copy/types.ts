@@ -18,6 +18,7 @@
  */
 
 import type { SigningKeyPair } from "../types";
+import type { TimeBasis } from "../query/types";
 
 /**
  * How much of the source document's history the copy carries over.
@@ -300,6 +301,25 @@ export interface CopyDocumentOptions {
    * whole revision graph.
    */
   atTimestamp?: number;
+
+  /**
+   * Clock {@link atTimestamp} is compared with (see
+   * {@link OpenDBOptions.timeBasis}):
+   *
+   * - `"author"`: the time the author's device wrote on each entry, up to and
+   *   including `atTimestamp`. An author can backdate an entry into the copy.
+   * - `"trusted"`: the time a server witnessed the entry. The copy holds what
+   *   `openDB(id, { timeTravelDate: atTimestamp, timeBasis: "trusted" })` shows:
+   *   entries witnessed before `atTimestamp`, and with access control only
+   *   those the rules accept. An entry nobody witnessed yet is not part of a
+   *   past state. A document that was deleted by then is not copied
+   *   ({@link DocumentDeletedError}).
+   *
+   * Like `atTimestamp` ignored in `history` mode, and without `atTimestamp`.
+   *
+   * @defaultValue `"author"`
+   */
+  timeBasis?: TimeBasis;
 
   /**
    * Copy the document's attachments as well as its content.
