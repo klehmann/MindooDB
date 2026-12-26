@@ -34,7 +34,8 @@ export type CandidateRow = MindooQueryRow & {
 /**
  * Effective sort keys of a query: an explicit `sortBy` wins; a `text`
  * clause without one defaults to relevance ranking (best score first), a
- * `near` clause to the nearest first.
+ * `near` clause to the nearest first, a `geo` clause with a point to the
+ * shortest distance first.
  */
 export function effectiveSortKeys(query: ParsedMindooQuery): MindooQuerySortKey[] {
   if (query.sortBy && query.sortBy.length > 0) {
@@ -42,6 +43,9 @@ export function effectiveSortKeys(query: ParsedMindooQuery): MindooQuerySortKey[
   }
   if (query.near) {
     return [{ special: "nearness", direction: "descending" }];
+  }
+  if (query.geo?.around) {
+    return [{ special: "distance", direction: "ascending" }];
   }
   if (query.text) {
     return [{ special: "textScore", direction: "descending" }];
@@ -58,7 +62,8 @@ export function computeSortValues(
   context: ExpressionEvaluationContext,
   textScore?: number,
   related?: Record<string, MindooQueryRelatedFigures>,
-  nearness?: number
+  nearness?: number,
+  distance?: number
 ): unknown[] {
   return sortKeys.map((sortKey) => {
     if (sortKey.related !== undefined) {
@@ -75,6 +80,9 @@ export function computeSortValues(
     }
     if (sortKey.special === "nearness") {
       return nearness ?? 0;
+    }
+    if (sortKey.special === "distance") {
+      return distance ?? 0;
     }
     if (sortKey.expression) {
       return evaluateExpression(sortKey.expression, context);
@@ -105,10 +113,11 @@ export function compareCandidates(
 }
 
 /** A candidate as a result row (without the scan bookkeeping). */
-export function toResultRow({ docId, fields, lastModified, textScore, nearness, related }: CandidateRow): MindooQueryRow {
+export function toResultRow({ docId, fields, lastModified, textScore, nearness, distance, related }: CandidateRow): MindooQueryRow {
   const row: MindooQueryRow = { docId, fields, lastModified };
   if (textScore !== undefined) row.textScore = textScore;
   if (nearness !== undefined) row.nearness = nearness;
+  if (distance !== undefined) row.distance = distance;
   if (related !== undefined) row.related = related;
   return row;
 }

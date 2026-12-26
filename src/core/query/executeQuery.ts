@@ -30,6 +30,7 @@ import {
 import { buildSummaryEvaluationDoc } from "../indexing/summary/extractSummaryFields";
 import type { DocumentFullTextIndex } from "../indexing/fulltext/DocumentFullTextIndex";
 import { DEFAULT_NEAR_LIMIT, MAX_VECTOR_LENGTH } from "../indexing/fulltext/VectorIndex";
+import { prepareGeo, type GeoCondition } from "./geo";
 import type { FulltextSqlSource } from "../cache/FulltextTable";
 import type { SummaryTableSelect } from "../cache/SummaryTable";
 import {
@@ -366,7 +367,8 @@ async function selectWithSql(
   idPrefixes: string[] | undefined,
   toCandidate: (entry: DocumentSummaryEntry, textScore?: number) => CandidateRow | null,
   text: FulltextSqlSource | null = null,
-  rowsLeftOutInJs = false
+  rowsLeftOutInJs = false,
+  geo: GeoCondition | null = null
 ): Promise<QueryPage | null> {
   if (summary.getSize() < getSummarySqlMinEntries() || typeof summary.syncTable !== "function") {
     return null;
@@ -401,8 +403,12 @@ async function selectWithSql(
   if (filter && (filter.exact || filter.sql !== "1")) {
     conditions.push(filter);
   }
-  // Rows left out in JavaScript (related figures) make SQL's count and page wrong.
-  const filterExact = (filter === null || filter.exact) && !rowsLeftOutInJs;
+  const place = geo?.sql((field) => sortFields.has(field) && sqlContext.isPlainField(field), table.collation) ?? null;
+  if (place) {
+    conditions.push(place);
+  }
+  // Rows left out in JavaScript (related figures, places) make SQL's count and page wrong.
+  const filterExact = (filter === null || filter.exact) && !rowsLeftOutInJs && !geo;
   const sqlSortKeys = toSqlSortKeys(sortKeys, sqlContext);
 
   // SQL only pays off where an index finds the rows: a scan of the table is
@@ -411,7 +417,7 @@ async function selectWithSql(
   const indexed =
     text !== null ||
     idPrefixes !== undefined ||
-    (filter?.pinned ?? []).some((field) => leadingFields.has(field)) ||
+    [...(filter?.pinned ?? []), ...(place?.pinned ?? [])].some((field) => leadingFields.has(field)) ||
     (filterExact && sqlSortKeys !== null && sqlSortKeys.length > 0 && leadingFields.has(sqlSortKeys[0].key));
   if (!indexed) {
     return null;
@@ -499,6 +505,10 @@ export async function checkSummaryQuery(
       referencedPaths.add(sortKey.field);
     }
   }
+  const geo = prepareGeo(query.geo);
+  for (const path of geo ? [geo.fields.lat, geo.fields.lng] : []) {
+    referencedPaths.add(path);
+  }
   for (const path of referencedPaths) {
     if (!summary.isFieldCovered(path)) {
       throw new MindooQueryError(
@@ -544,6 +554,14 @@ export async function executeQuery(
   options?: MindooQueryOptions
 ): Promise<MindooQueryResult> {
   const query = parseQuery(input);
+  for (const { special } of query.sortBy ?? []) {
+    if (special === "nearness" && !query.near) {
+      throw new MindooQueryError(`Query sorts by nearness, but has no near clause.`);
+    }
+    if (special === "distance" && !query.geo?.around) {
+      throw new MindooQueryError(`Query sorts by distance, but has no geo clause with a point (around).`);
+    }
+  }
   const expressions = collectQueryExpressions(query);
 
   if (options?.allowFullScan) {
@@ -584,10 +602,6 @@ export async function executeQuery(
 
   const origin = queryOrigin(db);
   const sortKeys = effectiveSortKeys(query);
-  const usesNearness = sortKeys.some((key) => key.special === "nearness");
-  if (usesNearness && !query.near) {
-    throw new MindooQueryError(`Query sorts by nearness, but has no near clause.`);
-  }
 
   // Figures about related documents, before any row is selected: they can
   // leave rows out and order them.
@@ -625,6 +639,11 @@ export async function executeQuery(
       return null;
     }
 
+    const place = geo?.test(entry.fields);
+    if (place === null) {
+      return null;
+    }
+
     const evaluationDoc = buildSummaryEvaluationDoc(entry.fields, entry.lastModified);
     const context: ExpressionEvaluationContext = {
       doc: evaluationDoc,
@@ -651,13 +670,15 @@ export async function executeQuery(
       lastModified: entry.lastModified,
       textScore,
       ...(near !== undefined ? { nearness: near } : {}),
-      sortValues: computeSortValues(sortKeys, context, textScore, figures, near),
+      ...(place?.distance !== undefined ? { distance: place.distance } : {}),
+      sortValues: computeSortValues(sortKeys, context, textScore, figures, near, place?.distance),
       evaluationDoc,
       ...(figures ? { related: figures } : {}),
     };
   };
 
   const rowsLeftOutInJs = related?.selects ?? false;
+  const geo = prepareGeo(query.geo);
 
   /** Everything the query asks for, except for the nearest vectors. */
   const selectPage = async (query: ParsedMindooQuery, sortKeys: MindooQuerySortKey[]): Promise<QueryPage> => {
@@ -672,7 +693,7 @@ export async function executeQuery(
       }
       page = sortAndPage(candidates, query, sortKeys);
     } else if (!textIndex) {
-      page = await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, null, rowsLeftOutInJs);
+      page = await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, null, rowsLeftOutInJs, geo);
     } else {
       // Full-text matches, filter, order (also by score) and page in one SQL
       // query when the index and the summary are tables of one database.
@@ -681,7 +702,7 @@ export async function executeQuery(
         source === "none"
           ? { rows: [], total: 0, paged: [] }
           : source
-            ? await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, source, rowsLeftOutInJs)
+            ? await selectWithSql(summary, query, sortKeys, idPrefixes, toCandidate, source, rowsLeftOutInJs, geo)
             : null;
       if (!page) {
         textScores = await searchTextScores(textIndex, query);
@@ -704,7 +725,7 @@ export async function executeQuery(
     const near = { ...query.near!, limit: query.near!.limit ?? DEFAULT_NEAR_LIMIT };
     // The nearest of the documents that everything else allows.
     let among: string[] | null = null;
-    if (query.filter || idPrefixes || textIndex || rowsLeftOutInJs) {
+    if (query.filter || idPrefixes || textIndex || rowsLeftOutInJs || geo) {
       const { sortBy: _sortBy, limit: _limit, offset: _offset, after: _after, ...rest } = query;
       const allowed = await selectPage({ ...rest, fields: [] }, []);
       among = allowed.paged.map((candidate) => candidate.docId);
@@ -803,6 +824,7 @@ async function executeFullScanQuery(
 
   const origin = queryOrigin(db);
   const sortKeys = effectiveSortKeys(query);
+  const geo = prepareGeo(query.geo);
   const decryptRequests: DecryptRequest[] = [];
   for (const expression of expressions) {
     decryptRequests.push(...collectDecryptRequests(expression));
@@ -839,6 +861,10 @@ async function executeFullScanQuery(
     }
 
     const data = mindooDoc.getData() as Record<string, unknown>;
+    const place = geo?.test(data);
+    if (place === null) {
+      continue;
+    }
     const baseContext: ExpressionEvaluationContext = {
       doc: data,
       values: {},
@@ -863,7 +889,8 @@ async function executeFullScanQuery(
       fields: projectFields(data, query.fields),
       lastModified: mindooDoc.getLastModified(),
       textScore,
-      sortValues: computeSortValues(sortKeys, context, textScore),
+      ...(place?.distance !== undefined ? { distance: place.distance } : {}),
+      sortValues: computeSortValues(sortKeys, context, textScore, undefined, undefined, place?.distance),
       evaluationDoc: data,
     });
   }

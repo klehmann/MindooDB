@@ -46,8 +46,8 @@ Without it, only the vectors are indexed.
 1 to 8192 numbers. The length of the vector does not matter, only its direction
 (cosine similarity). Anything else in the field, and a vector of zeros, is
 ignored. The index rounds each number, which does not matter among hundreds of
-them. It is not made for a handful of exact numbers such as coordinates: filter
-those by value. A field may be nested (`"meta.meaning"`); a document has one vector
+them. It is not made for a handful of exact numbers such as coordinates: use
+[Geo Search](geo-search.md) for those. A field may be nested (`"meta.meaning"`); a document has one vector
 per field, and a setup can name several fields.
 
 ## The `near` clause

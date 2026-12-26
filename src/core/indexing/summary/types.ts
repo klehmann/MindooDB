@@ -104,7 +104,8 @@ export interface SummaryConfig {
    * `SummaryTable` (see docs/cachesupport.md). Each entry is a top-level
    * field or a list of fields (a composite index, e.g.
    * `["folder", "receivedAt"]` for "one folder, newest first"). Queries that
-   * filter a leading field with `eq` or sort by it run in SQL on the index;
+   * filter a leading field with `eq`, sort by it or look for places by it
+   * (`["lat", "lng"]`, see docs/geo-search.md) run in SQL on the index;
    * all others scan the summary in memory. `type` and `_lastModified` are
    * always indexed.
    *

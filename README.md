@@ -347,6 +347,7 @@ See: [Use Cases Documentation](./docs/usecases/README.md)
 - [Virtual Views](./docs/virtualview.md) — Aggregations and cross-database views
 - [Folders (Filing)](./docs/folders.md) — File documents into folders without changing them: sidecar documents, private and cross-database folders, folder views, comparison with HCL Domino folders
 - [Ad-hoc Queries & Reactive Updates](./docs/adhoc-queries.md) — Summary buffer, `db.query()`, nested `include` lookups, ephemeral views, live queries and change listeners
+- [Geo Search](./docs/geo-search.md) — Find documents by place: circles, map sections and distances, the query `geo` clause
 - [Vector Search](./docs/vector-search.md) — Find documents by meaning: embeddings as encrypted document fields, the query `near` clause
 - [Full-Text Search](./docs/fulltext-search.md) — Client-side encrypted full-text index, `db.searchText()`, the query `text` clause, attachment text extraction
 - [Data Indexing](./docs/dataindexing.md) — Incremental indexing and search integration

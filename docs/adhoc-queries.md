@@ -570,6 +570,9 @@ the relevance score explicitly via `{ special: "textScore", direction: "descendi
 A `near` clause finds the documents with the nearest vectors, among those that
 the rest of the query allows: see [Vector Search](vector-search.md).
 
+A `geo` clause finds documents in a circle or box on the map and sorts them by
+distance: see [Geo Search](geo-search.md).
+
 ### Cost model
 
 - `db.query()` first brings the summary up to date (incremental changefeed
@@ -581,7 +584,8 @@ the rest of the query allows: see [Vector Search](vector-search.md).
   (`indexes: [["folder", "receivedAt"], "subject"]`, also in `summarySetup`);
   `type` and `_lastModified` are always indexed. An index is used when the
   filter pins its first field with `eq` (outside `or`/`not`), when the query
-  sorts by its first field, or for `idPrefix`. Without an index the in-memory
+  sorts by its first field, for `idPrefix`, or for a `geo` clause on its first
+  field. Without an index the in-memory
   scan is faster than a scan of the table, so it stays.
 - The filter is compiled to an SQL condition that is never stricter than the
   filter: `and`, `or`, `not`, `eq`/`neq` against literals,

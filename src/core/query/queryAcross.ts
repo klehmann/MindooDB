@@ -151,6 +151,7 @@ function toRow(candidate: Candidate, fields: string[] | undefined): MindooQueryR
   };
   if (candidate.textScore !== undefined) row.textScore = candidate.textScore;
   if (candidate.nearness !== undefined) row.nearness = candidate.nearness;
+  if (candidate.distance !== undefined) row.distance = candidate.distance;
   return row;
 }
 
@@ -182,7 +183,7 @@ async function mergeAcross(
         decryptionKeyId: null,
         variables: {},
       };
-      candidates.push({ ...row, origin: source.origin, sortValues: computeSortValues(sortKeys, context, row.textScore, undefined, row.nearness) });
+      candidates.push({ ...row, origin: source.origin, sortValues: computeSortValues(sortKeys, context, row.textScore, undefined, row.nearness, row.distance) });
     }
   }
   if (query.near) {
@@ -216,7 +217,7 @@ async function selectAcrossWithSql(
   query: MindooQuery,
   options?: MindooQueryOptions
 ): Promise<MindooQueryResult | null> {
-  if (query.near || sources.some((source) => source.query.text)) return null;
+  if (query.near || query.geo || sources.some((source) => source.query.text)) return null;
   // The same checks as db.query(), for every source.
   const parsed = sources.map((source) => parseQuery(source.query));
   const idPrefixesBySource: Array<string[] | undefined> = [];

@@ -12,6 +12,9 @@ export {
   type MindooQuerySortKey,
   type MindooQueryTextClause,
   type MindooQueryNearClause,
+  type MindooQueryGeoClause,
+  type MindooGeoPoint,
+  type MindooGeoBox,
   type MindooQueryErrorCode,
   type MindooQueryOptions,
   type MindooQueryRow,
@@ -51,3 +54,4 @@ export {
   type MindooQuerySubscription,
 } from "./queryLive";
 export { queryAcross, type MindooQueryAcrossSource } from "./queryAcross";
+export { distanceBetween } from "./geo";
