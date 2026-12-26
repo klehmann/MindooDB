@@ -343,7 +343,8 @@ full-text states.
 | Short scalars — status, type, owner, dates, amounts | Summary buffer | `db.query()`, `db.queryView()`, `db.queryLive()` |
 | Long text — Markdown bodies, mail, rich text, extracted attachment text | Full-text index | `db.searchText()`, or a `text` clause inside `db.query()` |
 | Meaning — similar texts or pictures, passages for an assistant | Vectors in the full-text index | a `near` clause inside `db.query()`, see [4.8](#48-find-by-meaning-with-vectors) |
-| All at once | All | `db.query({ text, near, filter, sortBy })` |
+| Places — sites, customers, trees on a map | Summary buffer | a `geo` clause inside `db.query()`, see [4.9](#49-find-by-place) |
+| All at once | All | `db.query({ text, near, geo, filter, sortBy })` |
 
 The summary buffer is on by default; the full-text index is **opt-in**
 (`enabled: false`) because it costs indexing time and memory, so enable it only
@@ -478,6 +479,33 @@ const { rows } = await db.query({
   your own data, and show nothing rather than something unrelated.
 - **Keep the word search.** Names, numbers and codes are found by words, not by
   meaning. Show both, or merge them by rank.
+
+### 4.9 Find by place
+
+The `geo` clause of a query finds documents in a circle or on a part of the map,
+and sorts by distance ([Geo Search](geo-search.md)).
+
+```typescript
+await db.query({ geo: { around: { ...here, radius: 5000 } }, filter, limit: 50 });
+await db.query({ geo: { within: { south, west, north, east } }, limit: 500 });
+```
+
+- **Store latitude and longitude as two numbers** at the top level, in degrees.
+  Text such as `"52,52"` is not found, and swapped coordinates are found in the
+  sea: GeoJSON and many map libraries put the longitude first.
+- **Change both in one change.** When two people move the same marker at the
+  same time, each number merges on its own and the result can be a mix of two
+  places. Where that matters, keep both in an object that is replaced as a whole
+  ([7.7](#77-keep-fields-that-belong-together-consistent)) and name its `fields`
+  in the clause.
+- **Give a radius** when one makes sense, and a `limit` always. A map that is
+  zoomed out holds every document.
+- **Follow the map when it rests**, not on every frame, and ask for a slightly
+  larger box, so that a small move needs no new query.
+- **Declare the index** `["lat", "lng"]` for tens of thousands of documents.
+- **A place is personal data.** Do not write the position of a device into
+  documents because it is there. The history keeps every one of them
+  ([6.3](#63-plan-for-growth-before-you-need-to)).
 
 ## 5. Read Access Is Encryption, Not Filtering
 
@@ -1420,6 +1448,8 @@ Protocol](network-sync-protocol.md).
   `text` clause
 - [Vector Search](vector-search.md) — the nearest documents in meaning, the
   `near` clause
+- [Geo Search](geo-search.md) — circles, map sections and distances, the `geo`
+  clause
 - [Virtual Views](virtualview.md) — persistent views, summary-first resolution
 - [Data Indexing](dataindexing.md) — `iterateChangesSince()` and custom indexers
 - [DB Open and Sync Optimization](db-open-and-sync-optimization.md) — causal

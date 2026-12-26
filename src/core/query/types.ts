@@ -50,8 +50,10 @@ export interface MindooQuerySortKey {
    * `sortBy` was given.
    *
    * `"nearness"`: the same for the query's `near` clause.
+   * `"distance"`: meters to the point of the query's `geo` clause; the
+   * nearest place first is `ascending`.
    */
-  special?: "textScore" | "nearness";
+  special?: "textScore" | "nearness" | "distance";
   /**
    * Sort by a figure of a {@link MindooQuery.related} entry (named here):
    * its {@link total} or, without one, its document count.
@@ -105,6 +107,44 @@ export interface MindooQueryNearClause {
    * and `offset`, which page through them). Default: 100.
    */
   limit?: number;
+}
+
+/** A place in degrees (WGS 84, as GPS gives it). */
+export interface MindooGeoPoint {
+  /** Latitude, -90 to 90. */
+  lat: number;
+  /** Longitude, -180 to 180. */
+  lng: number;
+}
+
+/**
+ * A box on the map. `west` may be greater than `east` (or `east` beyond 180):
+ * the box then crosses the 180th meridian.
+ */
+export interface MindooGeoBox {
+  south: number;
+  west: number;
+  north: number;
+  east: number;
+}
+
+/**
+ * Place clause of a {@link MindooQuery}: only documents at a place inside a
+ * circle, inside a box, or both. The document has latitude and longitude as
+ * numbers in two fields that the summary covers; documents without a valid
+ * place never match. See docs/geo-search.md.
+ */
+export interface MindooQueryGeoClause {
+  /** The fields with the coordinates. Default: `lat` and `lng`. */
+  fields?: { lat: string; lng: string };
+  /**
+   * A point, and how far from it documents may be, in meters. Without a
+   * radius every document with a place matches. Rows get their distance
+   * (`MindooQueryRow.distance`), and without `sortBy` the nearest come first.
+   */
+  around?: MindooGeoPoint & { radius?: number };
+  /** For example the part of the map that is on the screen. */
+  within?: MindooGeoBox;
 }
 
 /**
@@ -255,6 +295,8 @@ export interface MindooQuery {
    * come first. Cannot be combined with `allowFullScan`.
    */
   near?: MindooQueryNearClause;
+  /** Place clause: only documents in a circle or box on the map. */
+  geo?: MindooQueryGeoClause;
   /**
    * Restrict the query to documents whose id matches this prefix or one of
    * these prefixes (boundary-aware: `"m_r3"` matches `m_r3` and `m_r3_…`;
@@ -438,6 +480,11 @@ export interface MindooQueryRow<TIncludes extends MindooQueryIncludeSlots = Mind
    * query had one.
    */
   nearness?: number;
+  /**
+   * Meters between the row's place and the point of the query's `geo`
+   * clause. Only present when the query had one with `around`.
+   */
+  distance?: number;
   /**
    * The source a row comes from, in a query across several databases
    * (`queryAcross`): the source's `origin`. Absent in single-database

@@ -304,6 +304,9 @@ export function validateQueryIncludes(
     }
 
     for (const sortKey of include.sortBy ?? []) {
+      if (sortKey.special === "distance") {
+        throw new MindooQueryError(`Include "${label}" sorts by distance, but includes have no geo clause.`);
+      }
       if (sortKey.special === "nearness") {
         throw new MindooQueryError(`Include "${label}" sorts by nearness, but includes have no near clause.`);
       }
