@@ -57,7 +57,7 @@ export function setHistoryBatchEntriesForTesting(entries: number): number {
 const PROGRESS_INTERVAL_MS = 500;
 
 /** Marks an index whose entries the access rules accepted (and the version of doing so). */
-const ACCESS_FINGERPRINT = "|access-1";
+const ACCESS_FINGERPRINT = "|access-2";
 
 /** What the index needs of its database. */
 export interface HistoryIndexHost {

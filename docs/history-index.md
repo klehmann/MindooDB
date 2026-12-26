@@ -143,7 +143,7 @@ that `openDB(id, { timeTravelDate: t, timeBasis })` shows on the same device
 with the same directory. The verdicts come from the code that builds
 documents (`DocumentVerdictFold`), so there is one implementation of the
 rules. As in a time-travel instance, every entry is judged with the
-policies, rules and grants of its own trusted time, and an entry without a
+policies, rules, group members and grants of its own trusted time, and an entry without a
 receipt with those of now. On the trusted clock one pass over a document
 gives its whole history. On the author clock an entry can appear between
 others that were judged already (written early, accepted late); the
@@ -171,8 +171,8 @@ and judges again only the documents whose verdicts can differ:
 
 | Change | Judged again |
 |---|---|
-| Policy, rule for this database, grant, trusted witness, admin key | documents with an entry at or after the time the change counts from: usually none, for a change that arrives late those written since |
-| Group membership, names, device certificates, guest access of a signer | documents this signer wrote to |
+| Policy, rule for this database, group members, grant, trusted witness, admin key | documents with an entry at or after the time the change counts from: usually none, for a change that arrives late those written since |
+| Names, device certificates, guest access of a signer | documents this signer wrote to |
 | A receipt for an entry | its document (the entry is delivered again) |
 | Access control switched on or off, `requireMetadataSignatureSince` | all documents |
 

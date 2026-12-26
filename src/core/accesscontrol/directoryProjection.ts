@@ -278,6 +278,11 @@ export function projectDirectoryRevision(
 ): void {
   const { docId, data, deleted, trustedTime } = input;
 
+  const isGroup = data.form === "group" && data.type === "group" && typeof data.groupName === "string";
+  // A document that stopped being a group takes its members with it (a no-op
+  // for every document that never was one).
+  if (!isGroup) builder.removeGroupDoc(docId, trustedTime);
+
   // Grant documents (`useroperation`/`grantaccess`). Revocation is expressed by
   // removing keys from the grant in place (§6.5), so a contribution with an
   // empty key array deactivates that document's share of the user. Multiple
@@ -318,8 +323,8 @@ export function projectDirectoryRevision(
   // Group documents (§8.1): each document's members contribute to the
   // union-by-name group snapshot, keyed by the document id so revisions and
   // deletions are tracked per document.
-  if (data.form === "group" && data.type === "group" && typeof data.groupName === "string") {
-    const name = input.normalizeGroupName(data.groupName);
+  if (isGroup) {
+    const name = input.normalizeGroupName(data.groupName as string);
     if (deleted) {
       builder.removeGroupDoc(docId, trustedTime);
     } else {

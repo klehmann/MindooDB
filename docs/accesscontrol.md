@@ -2572,6 +2572,13 @@ also throws synchronously).
   3. the set of **causally-prior _accepted_ entries** (which defines the `before`
      state for `when: "before"` clauses).
 
+  Group memberships are part of (2), nested groups and wildcard members included,
+  for rules that name a group as well as for `memberOfFieldGroup`, `${user.groups}`
+  and `${user.usernames}`. Somebody who leaves a group keeps the changes accepted
+  while they were a member, and joining a group does not validate changes that were
+  rejected before. An entry without a receipt is judged with the current members, so
+  a removed member cannot bring in changes with an old local clock.
+
   Because all three inputs are identical on every honest replica that has synced up
   to the same point, every replica computes the **same accepted set** and the **same
   `before` state**, and therefore the same verdict. There is no wall-clock input
@@ -2595,6 +2602,18 @@ also throws synchronously).
   and the underlying heads are materialized from their individual trusted entries
   instead. Authoring a snapshot is governed by `denyDocSnapshot` (admin-only by
   default).
+- **What uses the current members instead.** Whatever decides what somebody may do
+  *now*: the read gate (`doc_read`), the read scope (`doc_read_all`), deposits
+  (`doc_deposit`), the server's check of a push, team databases, guest tickets,
+  assistant use, and the recipients of keys, apps and setup policies. Leaving a group
+  takes effect there at once.
+- **Update from versions that judged with the current members.** The first open of a
+  database finds the entries whose signer was in other groups at their trusted time
+  than today and judges only their documents again: cached copies are dropped and the
+  documents are emitted again, so views, the summary and the full-text index follow,
+  and the quarantine log is corrected when they are read. Changes that were rejected
+  only because their author left a group later come back; changes that were visible
+  only because their author joined a group later are quarantined.
 - **History index.** Trends, spans, agent runs and past states from the history
   index only know entries that pass this judgment; when a change of the directory
   can alter a verdict, the affected documents are judged again

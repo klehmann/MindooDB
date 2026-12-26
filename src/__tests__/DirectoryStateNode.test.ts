@@ -263,6 +263,16 @@ describe("DirectoryStateNode group-doc merge", () => {
     );
   });
 
+  it("moves a document's members to the new name when it is renamed", () => {
+    const b = new DirectoryStateChainBuilder();
+    b.applyGroupDoc("gdoc1", "team", ["x"], 100);
+    b.applyGroupDoc("gdoc2", "team", ["y"], 150);
+    b.applyGroupDoc("gdoc1", "crew", ["x"], 200);
+    expect(b.getHead().groupsByName.get("team")?.memberHashes).toEqual(["y"]);
+    expect(b.getHead().groupsByName.get("crew")?.memberHashes).toEqual(["x"]);
+    expect(new Set(b.getStateAt(150).groupsByName.get("team")!.memberHashes)).toEqual(new Set(["x", "y"]));
+  });
+
   it("drops the group entirely when its last document is removed", () => {
     const b = new DirectoryStateChainBuilder();
     b.applyGroupDoc("gdoc1", "team", ["x"], 100);
