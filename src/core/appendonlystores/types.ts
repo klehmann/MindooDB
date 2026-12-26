@@ -662,6 +662,14 @@ export interface ContentAddressedStore {
   getStoreHead?(): Promise<StoreHead>;
 
   /**
+   * Optional record of a completed copy of this store into another one: the
+   * epoch of the target, or `null`. Kept by stores that data is moved out of
+   * (see `migrateStoreEntries`).
+   */
+  getMigratedTo?(): Promise<string | null>;
+  setMigratedTo?(targetEpoch: string): Promise<void>;
+
+  /**
    * Plan causal materialization for a single document.
    * This allows callers to fetch only required entries instead of scanning/applying
    * full history every time.

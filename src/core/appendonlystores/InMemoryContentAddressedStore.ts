@@ -489,6 +489,16 @@ export class InMemoryContentAddressedStore implements ContentAddressedStore {
     };
   }
 
+  private migratedTo: string | null = null;
+
+  async getMigratedTo(): Promise<string | null> {
+    return this.migratedTo;
+  }
+
+  async setMigratedTo(targetEpoch: string): Promise<void> {
+    this.migratedTo = targetEpoch;
+  }
+
   async planDocumentMaterialization(
     docId: string,
     options?: MaterializationPlanOptions

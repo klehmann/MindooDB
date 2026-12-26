@@ -70,6 +70,7 @@ const RECEIPT_ORDER_COUNTER_KEY = "receiptOrderCounter";
 const TOTAL_CONTENT_BYTES_KEY = "total_content_bytes";
 const TOTAL_METADATA_BYTES_KEY = "total_metadata_bytes";
 const STORE_EPOCH_KEY = "storeEpoch";
+const MIGRATED_TO_KEY = "migratedTo";
 const RECONNECT_RETRY_DELAYS_MS = [50, 250, 1000];
 
 interface MetaValueRecord {
@@ -1172,6 +1173,27 @@ export class IndexedDBContentAddressedStore implements ContentAddressedStore {
         (await readNumericMetaValue(metaOS, RECEIPT_ORDER_COUNTER_KEY)) ?? 0;
       await txToPromise(tx);
       return { epoch, maxReceiptOrder };
+    });
+  }
+
+  /** Epoch of the store this one was completely copied into, if any. */
+  async getMigratedTo(): Promise<string | null> {
+    return this.runWithReconnect("getMigratedTo", async () => {
+      const db = await this.ensureOpen();
+      const tx = db.transaction(META_STORE, "readonly");
+      const record = (await reqToPromise(
+        tx.objectStore(META_STORE).get(MIGRATED_TO_KEY)
+      )) as MetaStringValueRecord | undefined;
+      return typeof record?.value === "string" ? record.value : null;
+    });
+  }
+
+  async setMigratedTo(targetEpoch: string): Promise<void> {
+    return this.runWithReconnect("setMigratedTo", async () => {
+      const db = await this.ensureOpen();
+      const tx = db.transaction(META_STORE, "readwrite");
+      tx.objectStore(META_STORE).put({ key: MIGRATED_TO_KEY, value: targetEpoch } satisfies MetaStringValueRecord);
+      await txToPromise(tx);
     });
   }
 
