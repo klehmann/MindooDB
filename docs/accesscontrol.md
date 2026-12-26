@@ -2614,6 +2614,11 @@ also throws synchronously).
   and the quarantine log is corrected when they are read. Changes that were rejected
   only because their author left a group later come back; changes that were visible
   only because their author joined a group later are quarantined.
+- **Lists.** Document ids, queries, totals, views, the changefeed and full text agree
+  with `getDocument()` about what is deleted, in the live database and in time travel:
+  a refused deletion does not remove a document from them, a refused undeletion does
+  not bring one back. The index behind them is built from metadata; only documents
+  with a deletion or undeletion are judged from their contents when they arrive.
 - **History index.** Trends, spans, agent runs and past states from the history
   index only know entries that pass this judgment; when a change of the directory
   can alter a verdict, the affected documents are judged again

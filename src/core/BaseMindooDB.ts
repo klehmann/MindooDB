@@ -397,6 +397,10 @@ import {
   type DocStateTable,
 } from "./cache/DocStateTable";
 
+/** Entries that delete or restore a document. */
+const isLifecycleSwitch = (entry: StoreEntryMetadata): boolean =>
+  entry.entryType === "doc_delete" || entry.entryType === "doc_undelete";
+
 /**
  * Default chunk size for attachments: 256KB
  */
@@ -1151,6 +1155,8 @@ export class BaseMindooDB implements MindooDB {
    * ({@link reemitOwnSealedDocumentsOnce}).
    */
   private sealedTrustHealReemitPending = false;
+  /** The restored checkpoint took deletions from metadata alone (see {@link repairRefusedDeletionsOnce}). */
+  private refusedDeletionRepairPending = false;
   /**
    * Set while restoring a metadata checkpoint written when access rules for
    * groups were judged with the current group members instead of those at the
@@ -4113,6 +4119,9 @@ export class BaseMindooDB implements MindooDB {
     if (!this.groupVerdictRejudgePending) {
       checkpoint.groupVerdictsAtTrustedTime = true;
     }
+    if (!this.refusedDeletionRepairPending) {
+      checkpoint.deletionsJudged = true;
+    }
 
     // Persist the unreadable-document tally (additive field). Written even
     // when empty, for the same reason as above: the field's PRESENCE marks
@@ -4391,6 +4400,7 @@ export class BaseMindooDB implements MindooDB {
       }
       this.sealedTrustHealReemitPending = checkpoint.sealedTrustHealReemitted !== true;
       this.groupVerdictRejudgePending = checkpoint.groupVerdictsAtTrustedTime !== true;
+      this.refusedDeletionRepairPending = checkpoint.deletionsJudged !== true;
       // Unreadable-document tally. Missing field means the checkpoint predates
       // it: the count would otherwise stay at zero for as long as the KeyBag
       // is unchanged, because that is exactly when the visibility scan is
@@ -5466,6 +5476,51 @@ export class BaseMindooDB implements MindooDB {
   }
 
   /**
+   * Whether the index lists a document as deleted. The index is built from
+   * metadata, but with access control the rules may refuse a deletion or an
+   * undeletion, and then it has no effect (docs/accesscontrol.md §10). So a
+   * document with such an entry is judged here like when it is loaded; all
+   * others stay metadata-only.
+   *
+   * @param metadata All entries of the document.
+   */
+  private async isDeletedForIndex(docId: string, metadata: StoreEntryMetadata[]): Promise<boolean> {
+    const byMetadata = this.computeIsDeletedFromMetadata(metadata);
+    if (!metadata.some(isLifecycleSwitch) || !(await this.isAclEnforced())) return byMetadata;
+    const judged = await this.materializeWithAccessControl(docId, metadata);
+    return judged?.doc ? judged.doc.isDeleted : byMetadata;
+  }
+
+  /**
+   * One-time repair of an index restored from a checkpoint that took deletions
+   * from metadata alone (see {@link isDeletedForIndex}): corrects the documents
+   * whose deletion or undeletion the access rules refuse and emits them again,
+   * so views, the summary and the full-text index follow. Tried again at the
+   * next open when it fails.
+   */
+  private async repairRefusedDeletionsOnce(): Promise<void> {
+    if (!this.refusedDeletionRepairPending) return;
+    try {
+      if (await this.isAclEnforced()) {
+        const switches = await this.scanAllMetadata(this.store, { entryTypes: ["doc_delete", "doc_undelete"] });
+        for (const docId of new Set(switches.map((entry) => entry.docId))) {
+          const listed = this.index.get(docId);
+          if (listed?.accessState !== "visible") continue;
+          const metadata = await this.scanAllMetadata(this.store, { docId });
+          const isDeleted = await this.isDeletedForIndex(docId, metadata);
+          if (isDeleted === listed.isDeleted) continue;
+          this.updateIndex(docId, listed.lastModified, isDeleted, listed.decryptionKeyId, "visible", listed.awaitingWitness, listed.witnessed, true);
+        }
+      }
+      this.refusedDeletionRepairPending = false;
+      this.cacheMetaDirty = true;
+      this.cacheManager?.markDirty();
+    } catch (error) {
+      this.logger.warn(`Checking the listed deletions against the access rules failed, trying again at the next open: ${error}`);
+    }
+  }
+
+  /**
    * Initialize the database instance.
    * If a cache store is available, attempts to restore from cache first,
    * then processes only the delta. Falls back to full rebuild on cache miss.
@@ -5532,6 +5587,7 @@ export class BaseMindooDB implements MindooDB {
         if (this.groupVerdictRejudgePending) {
           await this.rejudgeGroupVerdictsOnce();
         }
+        await this.repairRefusedDeletionsOnce();
 
         this.probeFulltextSetupAtOpen();
         this.probeSummarySetupAtOpen();
@@ -5722,7 +5778,7 @@ export class BaseMindooDB implements MindooDB {
         this.updateIndex(
           docId,
           visibility.lastModified,
-          visibility.isDeleted,
+          await this.isDeletedForIndex(docId, metadata),
           visibility.decryptionKeyId,
           "visible",
           awaitingWitness,
@@ -5824,8 +5880,6 @@ export class BaseMindooDB implements MindooDB {
    *   would be replayed for this doc (or, if none exist, the lifecycle
    *   entries themselves). This matches the user-visible timestamp the
    *   existing read path produces.
-   * - `isDeleted` is the lifecycle state derived from the same metadata
-   *   {@link syncStoreChanges} would have observed.
    *
    * Returns `null` when there are no lifecycle entries for the doc,
    * meaning there is nothing to reconcile.
@@ -5833,7 +5887,6 @@ export class BaseMindooDB implements MindooDB {
   private deriveDocumentVisibilityMetadata(metadata: StoreEntryMetadata[]): {
     decryptionKeyId: string;
     lastModified: number;
-    isDeleted: boolean;
   } | null {
     const lifecycleEntries = metadata.filter(
       (entry) =>
@@ -5862,7 +5915,6 @@ export class BaseMindooDB implements MindooDB {
       lastModified: Math.max(
         ...entriesForLastModified.map((entry) => entry.createdAt),
       ),
-      isDeleted: this.computeIsDeletedFromMetadata(metadata),
     };
   }
 
@@ -6217,7 +6269,7 @@ export class BaseMindooDB implements MindooDB {
           this.updateIndex(
             docId,
             visibility.lastModified,
-            visibility.isDeleted,
+            await this.isDeletedForIndex(docId, metadataByDoc.get(docId)!),
             visibility.decryptionKeyId,
             "visible",
             awaitingWitness,
@@ -6405,7 +6457,7 @@ export class BaseMindooDB implements MindooDB {
       this.updateIndex(
         docId,
         visibility.lastModified,
-        visibility.isDeleted,
+        await this.isDeletedForIndex(docId, metadata),
         visibility.decryptionKeyId,
         "visible",
         awaitingWitness,
@@ -6552,7 +6604,10 @@ export class BaseMindooDB implements MindooDB {
     if (!(await this.tenant.hasDecryptionKey(visibility.decryptionKeyId))) return;
     // Whether a deletion counts is up to the verdict, and a time-travel
     // instance knows only part of the entries: ask the document itself.
-    let state: Pick<DocumentIndexEntry, "lastModified" | "isDeleted" | "decryptionKeyId"> = visibility;
+    let state: Pick<DocumentIndexEntry, "lastModified" | "isDeleted" | "decryptionKeyId"> = {
+      ...visibility,
+      isDeleted: this.computeIsDeletedFromMetadata(metadata),
+    };
     if (this.isTimeTravelMode() || metadata.some((meta) => meta.entryType === "doc_delete")) {
       const doc = await this.loadDocumentInternal(docId);
       if (doc) state = doc;
@@ -6994,8 +7049,10 @@ export class BaseMindooDB implements MindooDB {
               const lastModified = Math.max(
                 ...entriesForLastModified.map((e) => e.createdAt),
               );
-              const isDeleted =
-                this.computeIsDeletedFromMetadata(allDocMetadata);
+              const isDeleted = await this.isDeletedForIndex(
+                docId,
+                allDocMetadata,
+              );
               const { awaitingWitness, witnessed } =
                 metadataWitnessState(allDocMetadata);
               // Force the re-emit only when the batch contains actual replay
