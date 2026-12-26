@@ -210,6 +210,9 @@ function unionStrings(existing: string[], added: string[]): string[] {
   return Array.from(new Set([...existing, ...added]));
 }
 
+/** The groups of one directory state (§8). */
+type GroupsByName = DirectoryStateNode["groupsByName"];
+
 /** One group document's contribution to its (normalized) group name. */
 interface GroupDocEntry {
   normalizedName: string;
@@ -1890,14 +1893,16 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    * @param opts.isAuthor Whether the acting user authored the target document
    *   (the caller resolves this by mapping the document's creator key and the
    *   change signer key to the same grant; see §6.3 `$author`).
+   * @param opts.groupsByName The groups of the directory state to resolve
+   *   memberships in (§8); the current groups when omitted.
    */
   async buildIdentitySet(
     username: string,
-    opts: { isAdmin?: boolean; isAuthor?: boolean } = {},
+    opts: { isAdmin?: boolean; isAuthor?: boolean; groupsByName?: GroupsByName } = {},
   ): Promise<IdentitySet> {
-    await this.updateUnifiedCache();
-    const usernames = await this.getUserNamesList(username);
-    const groups = await this.resolveGroupsForUser(username);
+    if (!opts.groupsByName) await this.updateUnifiedCache();
+    const groups = await this.resolveGroupsForUser(username, opts.groupsByName);
+    const usernames = Array.from(new Set([...this.generateUsernameVariants(username), ...groups]));
 
     const hashes = new Set<string>();
     for (const h of await this.usernameHashCandidates(username)) {
@@ -1924,6 +1929,10 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    * tier of the policy at `trustedTime`. Tier 2 (content) rules are deferred to
    * clients — `evaluateAccess` is called with `isServer: true`, so a gate that
    * only a Tier 2 rule could decide is treated as allowed here.
+   *
+   * This decides what somebody may do *now* (push, pull, deposit), so group
+   * membership is the current one, whatever `trustedTime` says. The verdict on
+   * an entry that is already there is {@link evaluateClientAccess}.
    *
    * @param input.op The operation (entry type) being pushed.
    * @param input.dbid The database the entry targets (witness binds this).
@@ -1960,6 +1969,10 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    * materialization (docs/accesscontrol.md §7, §10). Unlike the server path,
    * the client can read decrypted content, so it evaluates `withfields` clauses
    * against the supplied `before`/`after` document states.
+   *
+   * Everything counts as of `trustedTime` (§8), group memberships included:
+   * leaving or joining a group later does not change the verdict. An entry
+   * that is not witnessed yet is judged at the head (`MAX_SAFE_INTEGER`).
    */
   async evaluateClientAccess(input: {
     op: RuleType;
@@ -1970,10 +1983,11 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     beforeDoc: Record<string, unknown> | null;
     afterDoc: Record<string, unknown> | null;
   }): Promise<AccessDecision> {
-    const node = await this.getDirectoryStateAt(input.trustedTime);
+    const node = await this.syncedDirectoryStateAt(input.trustedTime);
     const identity = await this.identitySetForSigningKey(input.signingKey, node, {
       isAuthor: input.op === "doc_create" || input.isAuthor,
       trustedTime: input.trustedTime,
+      groupsByName: node.groupsByName,
     });
     return evaluateAccess({
       op: input.op,
@@ -1984,6 +1998,43 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       afterDoc: input.afterDoc,
       isServer: false,
     });
+  }
+
+  /** {@link getDirectoryStateAt} including directory entries that are stored but not indexed yet. */
+  private async syncedDirectoryStateAt(T: number): Promise<DirectoryStateNode> {
+    await (await this.getDirectoryDB()).syncStoreChanges();
+    return this.getDirectoryStateAt(T);
+  }
+
+  /** The hashes a group can list a person under: their name and its wildcard variants. */
+  private async nameHashesForLookup(lookup: DirectoryUserLookup): Promise<Set<string>> {
+    const hashes = await this.identityHashesForLookup(lookup);
+    if (lookup.details !== null && lookup.username) {
+      for (const variant of this.generateUsernameVariants(lookup.username)) {
+        for (const hash of await this.usernameHashCandidates(variant)) hashes.add(hash);
+      }
+    }
+    return hashes;
+  }
+
+  /**
+   * The trusted time from which on the signer's group memberships are the
+   * current ones: an entry of theirs from before it is judged with other
+   * memberships than the current ones (`-Infinity`: no such entry).
+   */
+  async getGroupMembershipStableSince(signingKey: string): Promise<number> {
+    const lookup = await this.getUserBySigningPublicKey(signingKey);
+    if (!lookup) return -Infinity;
+    const hashes = await this.nameHashesForLookup(lookup);
+    const membershipIn = async (node: DirectoryStateNode) =>
+      JSON.stringify((await this.resolveGroupsFromVariantHashes(hashes, node.groupsByName)).sort());
+    let node = await this.syncedDirectoryStateAt(Number.MAX_SAFE_INTEGER);
+    const current = await membershipIn(node);
+    for (; node.prev; node = node.prev) {
+      if (node.prev.groupsByName === node.groupsByName) continue;
+      if ((await membershipIn(node.prev)) !== current) return node.trustedTimeUpperBound;
+    }
+    return -Infinity;
   }
 
   /**
@@ -3367,9 +3418,8 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
 
   /**
    * The directory revisions that write verdicts in `dbid` depend on by time:
-   * a verdict at `T` reads the policies, rules, grants, witnesses and admin
-   * keys up to `T` (§8). Group membership is missing on purpose: it is
-   * resolved at the head state, see {@link getSignerVerdictState}.
+   * a verdict at `T` reads the policies, rules, groups, grants, witnesses and
+   * admin keys up to `T` (§8).
    */
   async getWriteVerdictRevisions(dbid: string): Promise<{
     revisions: AccessRevision[];
@@ -3380,6 +3430,8 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     const revisions: AccessRevision[] = [];
     /** Rules that apply to `dbid` at this point of the log. */
     const matching = new Set<string>();
+    /** Name and members per group document at this point of the log. */
+    const groupDocs = new Map<string, string>();
     const policyKey = (policy: DefaultAccessPolicyDoc): unknown => [
       policy.disableAllAccessChecksAndPolicies ?? null,
       policy.denyDocCreate ?? null,
@@ -3416,10 +3468,18 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
           content = [id, null];
           break;
         }
-        case "groupDoc":
+        case "groupDoc": {
+          content = [delta.docId, delta.name, [...delta.memberHashes].sort()];
+          // A revision of something else, e.g. the group's mail address.
+          const members = JSON.stringify(content);
+          if (groupDocs.get(delta.docId) === members) continue;
+          groupDocs.set(delta.docId, members);
+          break;
+        }
         case "removeGroupDoc":
-        case "setGroups":
-          continue;
+          if (!groupDocs.delete(delta.docId)) continue;
+          content = [delta.docId, null];
+          break;
         default: {
           const { op: _op, t: _t, ...rest } = delta;
           content = rest;
@@ -3435,18 +3495,13 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
 
   /**
    * What write verdicts read about a signer regardless of the entry's time:
-   * the person's names and groups (resolved at the head state), the
-   * certificates of the device, a guest's ticket or admission, and whether a
+   * the person's names, the certificates of the device, a guest's ticket or admission, and whether a
    * delegated admin key counts now. As a digest; a different one means that
    * verdicts on any entry of this signer may differ.
    */
   async getSignerVerdictState(signingKey: string): Promise<string> {
     const lookup = await this.getUserBySigningPublicKey(signingKey);
-    const identity = !lookup
-      ? null
-      : lookup.details !== null && lookup.username
-        ? await this.buildIdentitySet(lookup.username)
-        : await this.buildIdentitySetFromHashes(await this.identityHashesForLookup(lookup), {});
+    const names = lookup && [lookup.username ?? null, lookup.details !== null, [...(await this.nameHashesForLookup(lookup))].sort()];
     // An un-witnessed certificate counts from "now", a moving time: note only that.
     const timeOf = (meta: StoreEntryMetadata) => (isProvisional(meta) ? null : entryTrustedTime(meta, 0));
     const certificates = ((await this.loadDeviceCertificateIndex()).get(normalizePublicKeyPem(signingKey)) ?? []).map((record) => [
@@ -3458,7 +3513,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     ]);
     return accessDigest(
       JSON.stringify([
-        identity && [identity.username, [...identity.usernames].sort(), [...identity.groups].sort(), [...identity.hashes].sort()],
+        names,
         certificates,
         await this.getGuestTicketForSigningKey(signingKey),
         await this.getGuestAdmissionForSigningKey(signingKey),
@@ -4961,8 +5016,11 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     at: number,
     candidateDoc?: Record<string, unknown>,
   ): Promise<AccessDecision> {
-    const node = await this.getDirectoryStateAt(at);
-    const identity = await this.buildIdentitySet(username, { isAuthor: op === "doc_create" });
+    const node = await this.syncedDirectoryStateAt(at);
+    const identity = await this.buildIdentitySet(username, {
+      isAuthor: op === "doc_create",
+      groupsByName: node.groupsByName,
+    });
     return evaluateAccess({
       op,
       dbid,
@@ -6343,11 +6401,15 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   /**
    * Resolve the identity set for a signing key (admin, granted user, or trusted
    * non-user key), shared by the server and client evaluation paths.
+   *
+   * With `groupsByName`, group memberships are resolved in those groups (the
+   * verdict on a stored entry), else in the current ones (what somebody may do
+   * now: read gates, deposits, pushes, team databases, assistant use).
    */
   private async identitySetForSigningKey(
     signingKey: string,
     node: DirectoryStateNode,
-    opts: { isAuthor?: boolean; trustedTime?: number },
+    opts: { isAuthor?: boolean; trustedTime?: number; groupsByName?: GroupsByName },
   ): Promise<IdentitySet> {
     // The tenant admin key is the root of trust and is resolved even without a
     // grant document (it authors the directory itself). Delegated admin keys
@@ -6392,7 +6454,11 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     // the full identity set, including the cleartext usernames/groups needed for
     // Tier 2 `${user.*}` placeholder resolution.
     if (lookup.details !== null && lookup.username) {
-      return this.buildIdentitySet(lookup.username, { isAdmin, isAuthor: opts.isAuthor });
+      return this.buildIdentitySet(lookup.username, {
+        isAdmin,
+        isAuthor: opts.isAuthor,
+        groupsByName: opts.groupsByName,
+      });
     }
 
     // A $publicinfos-only sync server can NEVER decrypt `user_details_encrypted`
@@ -6407,7 +6473,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     // usernames/groups are never read here.
     return this.buildIdentitySetFromHashes(
       await this.identityHashesForLookup(lookup),
-      { isAdmin, isAuthor: opts.isAuthor },
+      { isAdmin, isAuthor: opts.isAuthor, groupsByName: opts.groupsByName },
     );
   }
 
@@ -6436,11 +6502,11 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    */
   private async buildIdentitySetFromHashes(
     userHashes: Set<string>,
-    opts: { isAdmin?: boolean; isAuthor?: boolean },
+    opts: { isAdmin?: boolean; isAuthor?: boolean; groupsByName?: GroupsByName },
   ): Promise<IdentitySet> {
-    await this.updateUnifiedCache();
+    if (!opts.groupsByName) await this.updateUnifiedCache();
     const hashes = new Set<string>(userHashes);
-    const groups = await this.resolveGroupsFromVariantHashes(userHashes);
+    const groups = await this.resolveGroupsFromVariantHashes(userHashes, opts.groupsByName);
     for (const group of groups) {
       for (const h of await this.usernameHashCandidates(group)) {
         hashes.add(h);
@@ -6494,8 +6560,10 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    * Recursively resolve all groups that contain the given username (directly or via nested groups).
    * This resolves upwards: if user is in group A, and group A is in group B, then user is also in group B.
    * Stops on cycles with a console warning.
+   *
+   * @param groupsByName Groups of a past directory state; the current ones when omitted.
    */
-  private async resolveGroupsForUser(username: string): Promise<string[]> {
+  private async resolveGroupsForUser(username: string, groupsByName?: GroupsByName): Promise<string[]> {
     // Generate username variants for matching and compute their hashes.
     // Include both legacy (v1) and salted (v2) hash forms for every variant so
     // membership written under either scheme is matched (docs/accesscontrol.md §6.5).
@@ -6503,7 +6571,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     const variantHashes = new Set(
       (await Promise.all(usernameVariants.map(v => this.usernameHashCandidates(v)))).flat()
     );
-    return this.resolveGroupsFromVariantHashes(variantHashes);
+    return this.resolveGroupsFromVariantHashes(variantHashes, groupsByName);
   }
 
   /**
@@ -6514,18 +6582,27 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    * key-based reader using the precomputed `identity_hashes` bundle — no
    * cleartext username required (docs/accesscontrol.md §6.5).
    */
-  private async resolveGroupsFromVariantHashes(variantHashes: Set<string>): Promise<string[]> {
+  private async resolveGroupsFromVariantHashes(
+    variantHashes: Set<string>,
+    groupsByName?: GroupsByName,
+  ): Promise<string[]> {
     const resultGroups = new Set<string>();
 
-    // Sync changes and update cache
-    const directoryDB = await this.getDirectoryDB();
-    await directoryDB.syncStoreChanges();
-    await this.updateUnifiedCache();
+    let groups: Array<[name: string, memberHashes: readonly string[]]>;
+    if (groupsByName) {
+      groups = Array.from(groupsByName, ([name, group]) => [name, group.memberHashes]);
+    } else {
+      // Sync changes and update cache
+      const directoryDB = await this.getDirectoryDB();
+      await directoryDB.syncStoreChanges();
+      await this.updateUnifiedCache();
+      groups = Array.from(this.groupsCache, ([name, group]) => [name, group.members_hashes]);
+    }
 
     // First pass: find all groups that directly contain the user or username variants (by hash)
     const directGroups = new Set<string>();
-    for (const [groupName, groupData] of this.groupsCache.entries()) {
-      for (const memberHash of groupData.members_hashes) {
+    for (const [groupName, memberHashes] of groups) {
+      for (const memberHash of memberHashes) {
         if (variantHashes.has(memberHash)) {
           directGroups.add(groupName);
           resultGroups.add(groupName);
@@ -6555,12 +6632,12 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
         const childGroupHashes = await this.usernameHashCandidates(childGroup);
         
         // Find all groups that contain this child group as a member (by hash)
-        for (const [parentGroupName, parentGroupData] of this.groupsCache.entries()) {
+        for (const [parentGroupName, parentMemberHashes] of groups) {
           if (resultGroups.has(parentGroupName)) {
             continue; // Already found this group
           }
           
-          if (childGroupHashes.some(h => parentGroupData.members_hashes.includes(h))) {
+          if (childGroupHashes.some(h => parentMemberHashes.includes(h))) {
             resultGroups.add(parentGroupName);
             nextGroups.add(parentGroupName);
           }

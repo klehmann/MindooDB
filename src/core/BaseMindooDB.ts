@@ -1151,6 +1151,14 @@ export class BaseMindooDB implements MindooDB {
    */
   private sealedTrustHealReemitPending = false;
   /**
+   * Set while restoring a metadata checkpoint written when access rules for
+   * groups were judged with the current group members instead of those at the
+   * trusted time of the entry. The cached documents may hold such verdicts;
+   * the ones that can are judged again once, at open
+   * ({@link rejudgeGroupVerdictsOnce}).
+   */
+  private groupVerdictRejudgePending = false;
+  /**
    * Ids of documents that exist in the local store but cannot be read with
    * the current KeyBag, so they are absent from the index and from every
    * document listing.
@@ -4098,6 +4106,11 @@ export class BaseMindooDB implements MindooDB {
     if (!this.sealedTrustHealReemitPending) {
       checkpoint.sealedTrustHealReemitted = true;
     }
+    // Marks the cached verdicts as judged with the group members at the
+    // trusted time of each entry (see groupVerdictRejudgePending).
+    if (!this.groupVerdictRejudgePending) {
+      checkpoint.groupVerdictsAtTrustedTime = true;
+    }
 
     // Persist the unreadable-document tally (additive field). Written even
     // when empty, for the same reason as above: the field's PRESENCE marks
@@ -4375,6 +4388,7 @@ export class BaseMindooDB implements MindooDB {
         this.legacyCheckpointNeedsAuthorTrustScan = true;
       }
       this.sealedTrustHealReemitPending = checkpoint.sealedTrustHealReemitted !== true;
+      this.groupVerdictRejudgePending = checkpoint.groupVerdictsAtTrustedTime !== true;
       // Unreadable-document tally. Missing field means the checkpoint predates
       // it: the count would otherwise stay at zero for as long as the KeyBag
       // is unchanged, because that is exactly when the visibility scan is
@@ -5513,6 +5527,9 @@ export class BaseMindooDB implements MindooDB {
         // one-time legacy heal scan for checkpoints that predate the
         // pending-untrusted-author tracking.
         await this.reconcileAuthorTrustAtOpen();
+        if (this.groupVerdictRejudgePending) {
+          await this.rejudgeGroupVerdictsOnce();
+        }
 
         this.probeFulltextSetupAtOpen();
         this.probeSummarySetupAtOpen();
@@ -6477,6 +6494,79 @@ export class BaseMindooDB implements MindooDB {
     }
     this.cacheMetaDirty = true;
     this.cacheManager?.markDirty();
+  }
+
+  /**
+   * One-time repair (see {@link groupVerdictRejudgePending}): drop the cached
+   * state of every document with an entry from a time when its signer was in
+   * other groups than now, and emit the document again, so that reads, the
+   * summary, views and the full-text index take the new verdict. After a
+   * failure (e.g. the directory cannot be read) the next open tries again.
+   */
+  private async rejudgeGroupVerdictsOnce(): Promise<void> {
+    try {
+      if (await this.isAclEnforced()) {
+        const directory = await this.tenant.openDirectory();
+        const stableSince = new Map<string, number>();
+        const affected = new Map<string, StoreEntryMetadata[]>();
+        const byDoc = new Map<string, StoreEntryMetadata[]>();
+        for (const meta of await this.scanAllMetadata(this.store)) {
+          const entries = byDoc.get(meta.docId);
+          if (entries) entries.push(meta);
+          else byDoc.set(meta.docId, [meta]);
+          // Provisional entries are judged at the head, now as before.
+          if (!this.isDocumentReplayEntry(meta) || isProvisional(meta)) continue;
+          const signer = meta.createdByPublicKey;
+          let since = stableSince.get(signer);
+          if (since === undefined) {
+            since = (await directory.getGroupMembershipStableSince?.(signer)) ?? -Infinity;
+            stableSince.set(signer, since);
+          }
+          if ((meta.receivedAt ?? meta.createdAt) < since) affected.set(meta.docId, byDoc.get(meta.docId)!);
+        }
+        for (const docId of [...affected.keys()].sort((a, b) => a.localeCompare(b))) {
+          await this.rejudgeDocument(docId, affected.get(docId)!);
+        }
+        if (affected.size > 0) {
+          this.logger.info(`Judged ${affected.size} document(s) again with the group members at the time of each entry`);
+        }
+      }
+      this.groupVerdictRejudgePending = false;
+      this.cacheMetaDirty = true;
+      this.cacheManager?.markDirty();
+    } catch (error) {
+      this.logger.warn(`Judging documents again after the group membership fix failed, will retry at the next open: ${error}`);
+    }
+  }
+
+  /** Drop every cached form of a document and emit it again (see {@link rejudgeGroupVerdictsOnce}). */
+  private async rejudgeDocument(docId: string, metadata: StoreEntryMetadata[]): Promise<void> {
+    await this.purgeMaterializedDocument(docId);
+    const visibility = this.deriveDocumentVisibilityMetadata(metadata);
+    if (!visibility) return;
+    if (isSealedKeyId(visibility.decryptionKeyId)) {
+      await this.ingestSealedKeyFromEntries(metadata);
+    }
+    if (!(await this.tenant.hasDecryptionKey(visibility.decryptionKeyId))) return;
+    // Whether a deletion counts is up to the verdict, and a time-travel
+    // instance knows only part of the entries: ask the document itself.
+    let state: Pick<DocumentIndexEntry, "lastModified" | "isDeleted" | "decryptionKeyId"> = visibility;
+    if (this.isTimeTravelMode() || metadata.some((meta) => meta.entryType === "doc_delete")) {
+      const doc = await this.loadDocumentInternal(docId);
+      if (doc) state = doc;
+      else if (this.isTimeTravelMode()) return;
+    }
+    const { awaitingWitness, witnessed } = metadataWitnessState(metadata);
+    this.updateIndex(
+      docId,
+      state.lastModified,
+      state.isDeleted,
+      state.decryptionKeyId,
+      "visible",
+      awaitingWitness,
+      witnessed,
+      true,
+    );
   }
 
   /**

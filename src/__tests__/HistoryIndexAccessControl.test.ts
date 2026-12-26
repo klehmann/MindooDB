@@ -379,7 +379,8 @@ describe("history index with access control", () => {
     const all = ["ben 0", "ben 1", "ben 2", "ben 3", "ben 4", "ben 5"];
     expect(await lastStages()).toEqual(all);
 
-    // Nothing to do for a rule of another database, a new group, or a rule that counts from now on.
+    // Nothing to do for a rule of another database, or for a group and a rule that count from now on.
+    await s.directory(() => s.dir.addUsersToGroup("editors", [s.ben.name], ...s.admin));
     await s.directory(() => s.dir.createAccessRule({ ruleId: "other", type: "doc_change", dbid: "other", action: "deny", users_hashes: ["$everyone"] }, ...s.admin));
     await s.directory(() => s.dir.createAccessRule({ ruleId: "no-create", type: "doc_create", dbid: "deals", action: "deny", usernames: [s.ben.name] }, ...s.admin));
     clock.advance(MIN);
@@ -410,9 +411,40 @@ describe("history index with access control", () => {
     expect(stages((await indexDocs(s.db))[0])).toEqual(["won"]);
     await s.directory(() => s.dir.removeUsersFromGroup("sales", [s.ben.name], ...s.admin));
     clock.advance(MIN);
+    // Leaving the group counts from now on: the older change stays, and nothing is judged again.
+    expect((await s.db.updateHistoryIndex!()).docsTotal).toBe(0);
+    await update(s.db, deal, { stage: "refused" }, s.ben.as);
+    await s.witness();
+    clock.advance(MIN);
     await s.db.updateHistoryIndex!();
     const docs = await indexDocs(s.db);
-    // Whatever membership means for older entries: the same as for the documents.
+    expect(stages(docs[0])).toEqual(["won"]);
+    expect(stateFromIndex(docs, clock.now())).toEqual(await stateFromTimeTravel(s, clock.now(), "trusted", [deal.getId()]));
+    expect(plain(docs)).toEqual(plain(await rebuilt(s.db)));
+  }, 60_000);
+
+  it("judges again when a group change arrives late", async () => {
+    const s = await setup(clock, { timeBasis: "trusted" });
+    await s.directory(() => s.dir.setDatabaseAccessPolicy("deals", { denyDocChange: true }, ...s.admin));
+    await s.directory(() => s.dir.createAccessRule({ ruleId: "sales", type: "doc_change", dbid: "deals", action: "allow", groups: ["sales"] }, ...s.admin));
+    clock.advance(MIN);
+    const joined = clock.now();
+    clock.advance(MIN);
+    const deal = await s.db.createDocument({ ...s.anna.as, initialValues: { stage: "lead" } });
+    await s.witness();
+    clock.advance(MIN);
+    await update(s.db, deal, { stage: "won" }, s.ben.as);
+    await s.witness();
+    clock.advance(MIN);
+    await s.db.updateHistoryIndex!();
+    expect(stages((await indexDocs(s.db))[0])).toEqual(["lead"]);
+    // Ben was in the group before, and has left it by now: today's members say nothing about it.
+    await s.directory(() => s.dir.addUsersToGroup("sales", [s.ben.name], ...s.admin), joined);
+    await s.directory(() => s.dir.removeUsersFromGroup("sales", [s.ben.name], ...s.admin));
+    clock.advance(MIN);
+    expect((await s.db.updateHistoryIndex!()).docsTotal).toBe(1);
+    const docs = await indexDocs(s.db);
+    expect(stages(docs[0])).toEqual(["lead", "won"]);
     expect(stateFromIndex(docs, clock.now())).toEqual(await stateFromTimeTravel(s, clock.now(), "trusted", [deal.getId()]));
     expect(plain(docs)).toEqual(plain(await rebuilt(s.db)));
   }, 60_000);

@@ -611,8 +611,13 @@ export class DirectoryStateChainBuilder {
     memberHashes: string[],
     trustedTime: number
   ): void {
+    const previous = this.groupContributions.get(docId);
     this.deltaLog.push({ op: "groupDoc", t: trustedTime, docId, name, memberHashes });
     this.groupContributions.set(docId, { name, memberHashes: [...memberHashes] });
+    // A renamed document no longer contributes to its old name.
+    if (previous && previous.name !== name) {
+      this.recomputeGroup(previous.name, trustedTime);
+    }
     this.recomputeGroup(name, trustedTime);
   }
 

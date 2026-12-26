@@ -4034,6 +4034,13 @@ export interface MindooTenantDirectory {
   }): Promise<AccessDecision>;
 
   /**
+   * The trusted time from which on the signer's group memberships are the
+   * current ones, `-Infinity` when they never were different. Lets a database
+   * find the entries whose verdict depends on an earlier membership.
+   */
+  getGroupMembershipStableSince?(signingKey: string): Promise<number>;
+
+  /**
    * Whether two signing keys belong to the same person (same `username_hash`
    * grant) when resolved at the given trusted times. Used to evaluate `$author`
    * at grant level rather than device-key equality.
