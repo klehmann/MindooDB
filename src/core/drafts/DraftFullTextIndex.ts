@@ -2,6 +2,7 @@ import type { CacheManager, ICacheable } from "../cache/CacheManager";
 import type { FulltextSqlSource } from "../cache/FulltextTable";
 import type { LocalCacheStore } from "../cache/LocalCacheStore";
 import type { DocumentFullTextIndex } from "../indexing/fulltext/DocumentFullTextIndex";
+import { DEFAULT_NEAR_LIMIT, type VectorHit, type VectorSearch } from "../indexing/fulltext/VectorIndex";
 import type {
   FulltextConfig,
   FulltextCoverage,
@@ -57,6 +58,14 @@ export class DraftFullTextIndex implements ICacheable {
 
   isEnabled(): boolean {
     return this.base.isEnabled();
+  }
+
+  isActive(): boolean {
+    return this.base.isActive();
+  }
+
+  hasVectors(field: string): boolean {
+    return this.base.hasVectors(field);
   }
 
   setConfig(config?: FulltextConfig): void {
@@ -120,6 +129,21 @@ export class DraftFullTextIndex implements ICacheable {
       this.inner.searchHits(query, options),
     ]);
     return this.merge(base, own, options?.limit);
+  }
+
+  async nearest(search: VectorSearch, among: Iterable<string> | null = null): Promise<VectorHit[]> {
+    const limit = search.limit ?? DEFAULT_NEAR_LIMIT;
+    const all = among ? [...among] : null;
+    const [base, own] = await Promise.all([
+      // Enough to fill the limit after dropping touched documents.
+      all
+        ? this.base.nearest(search, all.filter((docId) => !this.touched.has(docId)))
+        : this.base.nearest({ ...search, limit: limit + this.touched.ids().length }),
+      this.inner.nearest(search, all),
+    ]);
+    const hits = base.filter((hit) => !this.touched.has(hit.docId)).concat(own);
+    hits.sort((a, b) => b.nearness - a.nearness || (a.docId < b.docId ? -1 : a.docId > b.docId ? 1 : 0));
+    return hits.slice(0, limit);
   }
 
   searchSync(query: string, options?: FulltextSearchOptions): FulltextSearchResult {

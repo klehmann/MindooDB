@@ -35,7 +35,8 @@ export type TimeRounding = "minute" | "hour" | "day";
  * One sort key of a {@link MindooQuery}. Either a plain summary field
  * path, a computed expression (evaluated per row before comparison), or a
  * special pseudo-key (`{ special: "textScore" }` sorts by the full-text
- * relevance score of the {@link MindooQuery.text} clause).
+ * relevance score of the {@link MindooQuery.text} clause, `"nearness"` by
+ * that of the {@link MindooQuery.near} clause).
  */
 export interface MindooQuerySortKey {
   field?: string;
@@ -47,8 +48,10 @@ export interface MindooQuerySortKey {
    * usually want `descending` (best match first), which is also the
    * implicit default ordering when a `text` clause is present and no
    * `sortBy` was given.
+   *
+   * `"nearness"`: the same for the query's `near` clause.
    */
-  special?: "textScore";
+  special?: "textScore" | "nearness";
   /**
    * Sort by a figure of a {@link MindooQuery.related} entry (named here):
    * its {@link total} or, without one, its document count.
@@ -83,6 +86,25 @@ export interface MindooQueryTextClause {
   fuzzy?: boolean | number;
   /** How multiple terms combine: `"AND"` (default) or `"OR"`. */
   combineWith?: "AND" | "OR";
+}
+
+/**
+ * Vector clause of a {@link MindooQuery}: only the documents whose vector
+ * is nearest to this one, of those that everything else in the query
+ * allows. Needs the field in the `vectors` of the database's full-text
+ * setup, otherwise the query fails with `fulltext-not-enabled`. See
+ * docs/vector-search.md.
+ */
+export interface MindooQueryNearClause {
+  /** The document field with the vector. */
+  field: string;
+  /** What to look for, from the same model as the stored vectors. */
+  vector: number[] | Float32Array;
+  /**
+   * At most this many documents are found (before the query's own `limit`
+   * and `offset`, which page through them). Default: 100.
+   */
+  limit?: number;
 }
 
 /**
@@ -226,6 +248,13 @@ export interface MindooQuery {
    * explicit `sortBy`, results are ordered best score first.
    */
   text?: MindooQueryTextClause;
+  /**
+   * Vector clause: of the documents that all other conditions allow, only
+   * those with the nearest vectors. Adds the nearness per row
+   * (`MindooQueryRow.nearness`); without an explicit `sortBy`, the nearest
+   * come first. Cannot be combined with `allowFullScan`.
+   */
+  near?: MindooQueryNearClause;
   /**
    * Restrict the query to documents whose id matches this prefix or one of
    * these prefixes (boundary-aware: `"m_r3"` matches `m_r3` and `m_r3_…`;
@@ -404,6 +433,12 @@ export interface MindooQueryRow<TIncludes extends MindooQueryIncludeSlots = Mind
    */
   textScore?: number;
   /**
+   * How near the row's vector is to that of the query's `near` clause: 1
+   * for the same direction, 0 for nothing in common. Only present when the
+   * query had one.
+   */
+  nearness?: number;
+  /**
    * The source a row comes from, in a query across several databases
    * (`queryAcross`): the source's `origin`. Absent in single-database
    * queries.
@@ -459,7 +494,7 @@ export interface MindooQueryResult<TIncludes extends MindooQueryIncludeSlots = M
 /**
  * Machine-readable reason codes for {@link MindooQueryError}. Currently
  * only `"fulltext-not-enabled"` (a `text` clause on a database without an
- * enabled full-text index) is distinguished; other failures carry no code.
+ * enabled full-text index, or a `near` clause on a field that is not indexed) is distinguished; other failures carry no code.
  */
 export type MindooQueryErrorCode = "fulltext-not-enabled";
 

@@ -13,6 +13,7 @@ import {
   type CompiledSqlCondition,
 } from "../indexing/summary/summarySql";
 import type { SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
+import { DEFAULT_NEAR_LIMIT } from "../indexing/fulltext/VectorIndex";
 import { matchesAnyDocIdPrefix } from "../utils/idGeneration";
 import { MindooQueryError, type MindooQuery, type MindooQueryOptions, type MindooQueryResult, type MindooQueryRow, type MindooQueryTextClause } from "./types";
 import { checkSummaryQuery, executeQuery, parseQuery } from "./executeQuery";
@@ -149,6 +150,7 @@ function toRow(candidate: Candidate, fields: string[] | undefined): MindooQueryR
     origin: candidate.origin,
   };
   if (candidate.textScore !== undefined) row.textScore = candidate.textScore;
+  if (candidate.nearness !== undefined) row.nearness = candidate.nearness;
   return row;
 }
 
@@ -180,8 +182,13 @@ async function mergeAcross(
         decryptionKeyId: null,
         variables: {},
       };
-      candidates.push({ ...row, origin: source.origin, sortValues: computeSortValues(sortKeys, context, row.textScore) });
+      candidates.push({ ...row, origin: source.origin, sortValues: computeSortValues(sortKeys, context, row.textScore, undefined, row.nearness) });
     }
+  }
+  if (query.near) {
+    // Each source found its nearest: keep the nearest of all of them.
+    candidates.sort((a, b) => b.nearness! - a.nearness! || (a.docId < b.docId ? -1 : a.docId > b.docId ? 1 : 0));
+    candidates.splice(Math.max(0, query.near.limit ?? DEFAULT_NEAR_LIMIT));
   }
   candidates.sort((a, b) => compareAcross(a, b, sortKeys));
   const total = candidates.length;
@@ -209,7 +216,7 @@ async function selectAcrossWithSql(
   query: MindooQuery,
   options?: MindooQueryOptions
 ): Promise<MindooQueryResult | null> {
-  if (sources.some((source) => source.query.text)) return null;
+  if (query.near || sources.some((source) => source.query.text)) return null;
   // The same checks as db.query(), for every source.
   const parsed = sources.map((source) => parseQuery(source.query));
   const idPrefixesBySource: Array<string[] | undefined> = [];

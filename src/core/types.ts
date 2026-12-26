@@ -2621,7 +2621,7 @@ export interface IterateChangesOptions {
 
   /**
    * @internal As {@link bulkSummary}, for a full-text build: `{ config,
-   * extractors }`. The prepared value is `{ fields, attachmentText }`;
+   * extractors }`. The prepared value is `{ fields, attachmentText, vectors }`;
    * documents whose attachments an extractor would read are loaded as usual.
    */
   bulkFulltext?: unknown;

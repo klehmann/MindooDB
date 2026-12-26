@@ -311,6 +311,7 @@ import type {
 } from "./indexing/fulltext/types";
 import {
   sanitizeFulltextConfig,
+  wantsFulltextIndex,
   FULLTEXT_SETUP_FIELD,
 } from "./indexing/fulltext/types";
 import {
@@ -2744,8 +2745,9 @@ export class BaseMindooDB implements MindooDB {
    * backfill re-indexes all documents on the next `update()`.
    *
    * Note that indexing is OPT-IN: without `enabled: true` (in the setup
-   * document or the explicit config) the index stays empty and
-   * {@link searchText} throws.
+   * document or the explicit config) no words are indexed and
+   * {@link searchText} throws. Vectors (`vectors`, for the `near` clause of
+   * a query) are indexed without it.
    */
   getFullTextIndex(config?: FulltextConfig): DocumentFullTextIndex {
     if (!this.fulltextIndex) {
@@ -2967,7 +2969,7 @@ export class BaseMindooDB implements MindooDB {
     try {
       const config = await this.getFulltextSetup();
       if (
-        config?.enabled !== true ||
+        !wantsFulltextIndex(config) ||
         this.fulltextIndex ||
         !this.fulltextAutoUpdateEnabled
       ) {
@@ -16696,7 +16698,7 @@ export class BaseMindooDB implements MindooDB {
       if (bulk.fulltext) {
         bulk.results.set(item.docId, {
           changeSeq,
-          value: { fields: result.fulltextFields ?? {}, attachmentText: result.attachmentText ?? null },
+          value: { fields: result.fulltextFields ?? {}, attachmentText: result.attachmentText ?? null, vectors: result.vectors ?? [] },
         });
         return;
       }
@@ -18295,7 +18297,7 @@ export class BaseMindooDB implements MindooDB {
     const startedAt = Date.now();
     const catchUp = (async () => {
       await this.summaryStore?.update({ signal });
-      if (!signal.aborted && this.fulltextIndex?.isEnabled()) {
+      if (!signal.aborted && this.fulltextIndex?.isActive()) {
         await this.fulltextIndex.update({ signal });
       }
     })();

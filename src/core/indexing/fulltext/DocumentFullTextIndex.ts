@@ -19,11 +19,13 @@ import {
   computeFulltextConfigFingerprint,
   resolveFulltextConfig,
   sanitizeFulltextConfig,
+  wantsFulltextIndex,
 } from "./types";
 import { extractFulltextFields } from "./extractFulltextText";
 import { MiniSearchAdapter, type SearchEngineAdapter } from "./SearchEngineAdapter";
 import { TableSearchEngine } from "./TableSearchEngine";
-import { getFulltextTable, type FulltextSqlSource, type FulltextTable } from "../../cache/FulltextTable";
+import { getFulltextTable, type FulltextSqlSource, type FulltextTable, type FulltextVectorRow } from "../../cache/FulltextTable";
+import { extractVectorRows, VectorIndex, type VectorHit, type VectorSearch } from "./VectorIndex";
 
 /**
  * Index builds read every document once: keep what they materialize out of
@@ -33,6 +35,7 @@ import { getFulltextTable, type FulltextSqlSource, type FulltextTable } from "..
 interface PreparedFulltext {
   fields: Record<string, string>;
   attachmentText: string | null;
+  vectors: FulltextVectorRow[];
 }
 
 const SCAN = { persistLoadedDocuments: false } as const;
@@ -76,6 +79,10 @@ export class DocumentFullTextIndex implements ICacheable {
   private setupDocSeeded: boolean = false;
 
   private engine: SearchEngineAdapter;
+  /** The vectors of the same documents (`config.vectors`); replaced together with the engine. */
+  private vectors: VectorIndex;
+  /** The cache holds no record of vectors (index in memory). */
+  private vectorRecordRemoved = false;
   private cursor: ProcessChangesCursor | null = null;
 
   /**
@@ -130,6 +137,7 @@ export class DocumentFullTextIndex implements ICacheable {
     this.configFingerprint = computeFulltextConfigFingerprint(this.config);
     this.getAttachmentExtractors = options?.getAttachmentExtractors ?? (() => []);
     this.engine = this.createEngine();
+    this.vectors = this.createVectors();
   }
 
   /**
@@ -143,6 +151,10 @@ export class DocumentFullTextIndex implements ICacheable {
       return engine;
     }
     return new MiniSearchAdapter(this.config.language, this.config.include);
+  }
+
+  private createVectors(): VectorIndex {
+    return new VectorIndex(this.config.vectors, this.table !== null);
   }
 
   private tableEngine(): TableSearchEngine | null {
@@ -176,6 +188,16 @@ export class DocumentFullTextIndex implements ICacheable {
     return this.config.enabled && !this.overMemoryLimit;
   }
 
+  /** Whether the index has anything to do: words ({@link isEnabled}) or vectors. */
+  isActive(): boolean {
+    return wantsFulltextIndex(this.config) && !this.overMemoryLimit;
+  }
+
+  /** Whether the vectors of this field are indexed. */
+  hasVectors(field: string): boolean {
+    return !this.overMemoryLimit && this.config.vectors.includes(field);
+  }
+
   /**
    * Replace the full-text configuration. When the fingerprint changes,
    * the engine is recreated (tokenizer/language and field extraction may
@@ -206,8 +228,9 @@ export class DocumentFullTextIndex implements ICacheable {
     // Unlike the summary the engine state is tokenizer-dependent, so a
     // config change always starts over with a fresh engine.
     this.engine = this.createEngine();
+    this.vectors = this.createVectors();
     this.engineDirty = true;
-    if (hadContent && this.config.enabled) {
+    if (hadContent && wantsFulltextIndex(this.config)) {
       this.scheduleBackfill();
     }
     this.metaDirty = true;
@@ -341,6 +364,19 @@ export class DocumentFullTextIndex implements ICacheable {
   }
 
   /**
+   * The documents with the nearest vectors, best first, without a catch-up
+   * run; only of `among` when given.
+   */
+  async nearest(search: VectorSearch, among: Iterable<string> | null = null): Promise<VectorHit[]> {
+    if (!this.table) return this.vectors.nearest(search, among, null);
+    if (typeof this.table.readVectorBits !== "function" || typeof this.table.readVectors !== "function") {
+      throw new Error("The full-text table of this cache store cannot store vectors.");
+    }
+    await this.syncTable();
+    return this.vectors.nearest(search, among, { table: this.table, indexKey: this.getCachePrefix() });
+  }
+
+  /**
    * Search without a catch-up run — evaluates against the current index
    * state. Used by the query engine, which coordinates update passes
    * itself.
@@ -360,7 +396,7 @@ export class DocumentFullTextIndex implements ICacheable {
    * Bring the index up to date with the changefeed. Restores persisted
    * state on first use, then consumes `iterateChangesSince` from the
    * saved cursor and finally works down a pending configuration backfill.
-   * While the configuration has `enabled: false` this is a cheap no-op
+   * While the configuration wants neither words nor vectors this is a cheap no-op
    * (one setup-document read to detect a later enable).
    *
    * Accepts the same batching/progress/cancellation options as summary
@@ -391,7 +427,7 @@ export class DocumentFullTextIndex implements ICacheable {
 
   /** Whether the last run consumed the whole changefeed and no backfill is pending. */
   private isCaughtUp(): boolean {
-    if (!this.restored || this.needsBackfill || !this.config.enabled) {
+    if (!this.restored || this.needsBackfill || !wantsFulltextIndex(this.config)) {
       return false;
     }
     const remaining = this.db.countChangesSince?.(this.cursor, this.docFilter ? { docFilter: this.docFilter } : undefined);
@@ -414,6 +450,7 @@ export class DocumentFullTextIndex implements ICacheable {
     }
     this.overMemoryLimit = over;
     this.engine = this.createEngine();
+    this.vectors = this.createVectors();
     this.cursor = null;
     this.needsBackfill = false;
     this.backfillCursor = null;
@@ -424,6 +461,7 @@ export class DocumentFullTextIndex implements ICacheable {
     if (store) {
       const prefix = this.getCachePrefix();
       await store.delete("fulltext", `${prefix}/engine`).catch(() => undefined);
+      await store.delete("fulltext", `${prefix}/vectors`).catch(() => undefined);
       await store.delete("fulltext", `${prefix}/meta`).catch(() => undefined);
     }
     return over;
@@ -432,12 +470,12 @@ export class DocumentFullTextIndex implements ICacheable {
   private async runUpdate(options?: VirtualViewUpdateOptions): Promise<void> {
     await this.seedConfigFromSetupDoc();
 
-    if (!this.config.enabled) {
+    if (!wantsFulltextIndex(this.config)) {
       // Disabled: don't touch the changefeed (that would materialize
       // documents for nothing). Re-check the setup document so an enable
       // arriving via sync is picked up by the next update call.
       await this.reloadConfigFromSetupDoc();
-      if (!this.config.enabled) {
+      if (!wantsFulltextIndex(this.config)) {
         return;
       }
     }
@@ -445,7 +483,7 @@ export class DocumentFullTextIndex implements ICacheable {
     if (await this.checkMemoryLimit()) {
       // As above: the changefeed is not read, so look for a changed limit here.
       await this.reloadConfigFromSetupDoc();
-      if (!this.config.enabled || (await this.checkMemoryLimit())) {
+      if (!wantsFulltextIndex(this.config) || (await this.checkMemoryLimit())) {
         return;
       }
     }
@@ -492,7 +530,7 @@ export class DocumentFullTextIndex implements ICacheable {
           return;
         }
       }
-      if (!this.config.enabled) {
+      if (!wantsFulltextIndex(this.config)) {
         // A dbsetup change in the feed disabled the index: stop consuming.
         return;
       }
@@ -526,7 +564,7 @@ export class DocumentFullTextIndex implements ICacheable {
             return;
           }
         }
-        if (!this.config.enabled) {
+        if (!wantsFulltextIndex(this.config)) {
           return;
         }
       }
@@ -550,7 +588,7 @@ export class DocumentFullTextIndex implements ICacheable {
       ...(this.docFilter ? { docFilter: this.docFilter } : {}),
       bulkFulltext: {
         config: this.config,
-        extractors: this.config.attachments && this.getAttachmentExtractors().length > 0,
+        extractors: this.config.enabled && this.config.attachments && this.getAttachmentExtractors().length > 0,
       },
     };
   }
@@ -561,15 +599,21 @@ export class DocumentFullTextIndex implements ICacheable {
     if (prepared.attachmentText !== null) {
       fields[FULLTEXT_ATTACHMENT_FIELD] = prepared.attachmentText;
     }
-    if (Object.keys(fields).length === 0) {
-      if (this.engine.has(docId)) {
-        this.engine.remove(docId);
-        this.markEngineDirty();
-      }
-      return;
+    this.index(docId, fields, prepared.vectors);
+  }
+
+  /** Replace what is indexed of a document; without fields and vectors it is removed. */
+  private index(docId: string, fields: Record<string, string>, vectors: FulltextVectorRow[]): void {
+    if (this.vectors.put(docId, vectors)) {
+      this.markEngineDirty();
     }
-    this.engine.add(docId, fields);
-    this.markEngineDirty();
+    if (Object.keys(fields).length > 0) {
+      this.engine.add(docId, fields);
+      this.markEngineDirty();
+    } else if (this.engine.has(docId)) {
+      this.engine.remove(docId);
+      this.markEngineDirty();
+    }
   }
 
   private async applyDocument(docId: string, doc: MindooDoc): Promise<void> {
@@ -584,41 +628,23 @@ export class DocumentFullTextIndex implements ICacheable {
           : sanitizeFulltextConfig(doc.getData()[FULLTEXT_SETUP_FIELD]);
         this.applyConfig(config);
       }
-      if (this.engine.has(docId)) {
-        this.engine.remove(docId);
-        this.markEngineDirty();
-      }
+      this.index(docId, {}, []);
       return;
     }
 
     if (doc.isDeleted()) {
-      if (this.engine.has(docId)) {
-        this.engine.remove(docId);
-        this.markEngineDirty();
-      }
+      this.index(docId, {}, []);
       return;
     }
 
-    const fields = extractFulltextFields(
-      doc.getData() as Record<string, unknown>,
-      this.config
-    );
-
-    const attachmentText = await this.collectAttachmentText(doc);
+    const data = doc.getData() as Record<string, unknown>;
+    const vectors = extractVectorRows(data, this.config.vectors);
+    const fields = this.config.enabled ? extractFulltextFields(data, this.config) : {};
+    const attachmentText = this.config.enabled ? await this.collectAttachmentText(doc) : null;
     if (attachmentText !== null) {
       fields[FULLTEXT_ATTACHMENT_FIELD] = attachmentText;
     }
-
-    if (Object.keys(fields).length === 0) {
-      if (this.engine.has(docId)) {
-        this.engine.remove(docId);
-        this.markEngineDirty();
-      }
-      return;
-    }
-
-    this.engine.add(docId, fields);
-    this.markEngineDirty();
+    this.index(docId, fields, vectors);
   }
 
   /**
@@ -711,9 +737,8 @@ export class DocumentFullTextIndex implements ICacheable {
    * but only on the next update run).
    */
   removeDocument(docId: string): void {
-    if (this.engine.has(docId)) {
-      this.engine.remove(docId);
-      this.markEngineDirty();
+    this.index(docId, {}, []);
+    if (this.engineDirty) {
       this.cacheManager?.markDirty();
     }
   }
@@ -721,6 +746,7 @@ export class DocumentFullTextIndex implements ICacheable {
   /** Drop all indexed content and cursors (e.g. after the underlying store was cleared). */
   reset(): void {
     this.engine.clear();
+    this.vectors = this.createVectors();
     this.cursor = null;
     this.needsBackfill = false;
     this.backfillCursor = null;
@@ -748,6 +774,7 @@ export class DocumentFullTextIndex implements ICacheable {
       const hadContent = this.engine.getDocumentCount() > 0 || this.cursor !== null;
       this.table = table;
       this.engine = this.createEngine(!hadContent);
+      this.vectors = this.createVectors();
       if (hadContent) {
         this.cursor = null;
         this.needsBackfill = false;
@@ -775,6 +802,8 @@ export class DocumentFullTextIndex implements ICacheable {
     const prefix = this.getCachePrefix();
     // Changes and meta are taken together, synchronously (see flushToCache).
     const taken = engine.takePending();
+    const vectorIndex = this.vectors;
+    const vectors = vectorIndex.takePending();
     const meta: FulltextMetaPayload = {
       cursor: this.cursor,
       configFingerprint: this.configFingerprint,
@@ -786,14 +815,20 @@ export class DocumentFullTextIndex implements ICacheable {
     if (fromCacheManager) this.flushHandledDirty = true;
     const write = this.tableWrites.then(async () => {
       try {
-        await table.write(prefix, { metaJson: JSON.stringify(meta), ...taken });
+        await table.write(prefix, {
+          metaJson: JSON.stringify(meta),
+          ...taken,
+          ...(vectorIndex.fields.length > 0 ? { vectors: [...vectors] } : {}),
+        });
       } catch (error) {
         engine.restorePending(taken);
+        vectorIndex.restorePending(vectors);
         this.engineDirty = true;
         this.metaDirty = true;
         if (fromCacheManager) this.flushHandledDirty = false;
         throw error;
       }
+      vectorIndex.confirmWrite(vectors);
       engine.setStoredCount(await table.count(prefix));
       return taken.upserts.length + taken.deletes.length + 1;
     });
@@ -849,6 +884,7 @@ export class DocumentFullTextIndex implements ICacheable {
     // while the writes are in flight must stay dirty for the next flush.
     const prefix = this.getCachePrefix();
     const engineBytes = this.engineDirty ? this.engine.serialize() : null;
+    const vectorBytes = this.engineDirty && this.vectors.fields.length > 0 ? this.vectors.serialize() : null;
     const meta: FulltextMetaPayload = {
       cursor: this.cursor,
       configFingerprint: this.configFingerprint,
@@ -865,6 +901,14 @@ export class DocumentFullTextIndex implements ICacheable {
         await store.put("fulltext", `${prefix}/engine`, engineBytes);
         written++;
       }
+      if (vectorBytes) {
+        await store.put("fulltext", `${prefix}/vectors`, vectorBytes);
+        written++;
+      } else if (engineBytes && !this.vectorRecordRemoved) {
+        // Those of an earlier configuration must not stay behind.
+        await store.delete("fulltext", `${prefix}/vectors`);
+      }
+      if (engineBytes) this.vectorRecordRemoved = vectorBytes === null;
       await store.put("fulltext", `${prefix}/meta`, new TextEncoder().encode(JSON.stringify(meta)));
       written++;
     } catch (error) {
@@ -932,8 +976,10 @@ export class DocumentFullTextIndex implements ICacheable {
 
     try {
       const engineBytes = await store.get("fulltext", `${prefix}/engine`);
-      if (engineBytes) {
+      const vectorBytes = this.vectors.fields.length > 0 ? await store.get("fulltext", `${prefix}/vectors`) : null;
+      if (engineBytes && (vectorBytes || this.vectors.fields.length === 0)) {
         this.engine.load(engineBytes);
+        if (vectorBytes) this.vectors.restore(vectorBytes);
       } else if (meta.cursor) {
         // A position without the content it belongs to: index everything again.
         this.scheduleBackfill();
@@ -943,6 +989,7 @@ export class DocumentFullTextIndex implements ICacheable {
     } catch {
       // A corrupt blob only loses the cached index; rebuild from the feed.
       this.engine = this.createEngine();
+      this.vectors = this.createVectors();
       this.cursor = null;
       this.scheduleBackfill();
       this.metaDirty = true;

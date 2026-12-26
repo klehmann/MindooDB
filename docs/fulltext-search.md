@@ -50,6 +50,7 @@ const index = db.getFullTextIndex({ enabled: true, include: ["body", "meta.notes
 | `include`       | `[]`      | Dot-separated field paths to index. Empty = **auto mode**: every non-underscore top-level field whose extracted plain text is non-empty.       |
 |                 |           | An entry may name alternatives: `"htmlBody\|textBody"` indexes the first of them that has text.                                                |
 | `html`          | `[]`      | Field paths that hold HTML: indexed without tags, scripts, styles and hidden elements (see below). Does not select fields.                     |
+| `vectors`       | `[]`      | Field paths that hold a vector each, for the `near` clause of a query ([Vector Search](vector-search.md)). Does not need `enabled`.          |
 | `attachments`   | `false`   | Extract and index attachment text through registered `AttachmentTextExtractor`s (indexed under the synthetic `_attachments` field).            |
 | `language`      | `"und"`   | BCP-47 tag steering the tokenizer (`Intl.Segmenter` locale). Changing it rebuilds the index.                                                   |
 | `maxFieldBytes` | `256 KiB` | Per-field cap for extracted text. Longer values are truncated, not skipped.                                                                    |
@@ -385,6 +386,6 @@ Two engines, chosen by the cache store:
 The in-memory index runs on **MiniSearch** behind a narrow `SearchEngineAdapter` seam
 (`add/remove/search/serialize/load`). Everything engine-specific — including
 the serialization format — stays behind that interface, so a future engine
-swap (Orama, vector search, …) is a format-version bump that triggers a
+swap (Orama, …) is a format-version bump that triggers a
 rebuild, not an API change. Apps that built their own FlexSearch indexes can
 keep them; the core index is the supported path going forward.

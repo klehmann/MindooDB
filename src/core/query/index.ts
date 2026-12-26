@@ -11,6 +11,7 @@ export {
   type MindooQueryRelatedFigures,
   type MindooQuerySortKey,
   type MindooQueryTextClause,
+  type MindooQueryNearClause,
   type MindooQueryErrorCode,
   type MindooQueryOptions,
   type MindooQueryRow,

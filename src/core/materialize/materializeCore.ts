@@ -20,6 +20,8 @@ import { snapshotHeadsMatch } from "../accesscontrol/materializationGuard";
 import { extractSummaryFields } from "../indexing/summary/extractSummaryFields";
 import type { ResolvedSummaryConfig } from "../indexing/summary/types";
 import { extractFulltextFields } from "../indexing/fulltext/extractFulltextText";
+import { extractVectorRows } from "../indexing/fulltext/VectorIndex";
+import type { FulltextVectorRow } from "../cache/FulltextTable";
 import type { ResolvedFulltextConfig } from "../indexing/fulltext/types";
 import type { StoreEntryMetadata } from "../types";
 import { automergeDocToJs, automergeValueToJs } from "./automergeToJs";
@@ -95,6 +97,7 @@ export type MaterializeResult =
       /** Full-text fields, the attachment text under `attachmentText`. */
       fulltextFields?: Record<string, string>;
       attachmentText?: string | null;
+      vectors?: FulltextVectorRow[];
       /** An attachment needs an extractor: index this document in the main thread. */
       fulltextNeedsDocument?: boolean;
       /** History task: the values after each `emitAfter` entry. */
@@ -202,7 +205,14 @@ function fulltextOf(
   doc: unknown,
   data: Record<string, unknown>,
   options: { config: ResolvedFulltextConfig; extractors: boolean },
-): { fulltextFields: Record<string, string>; attachmentText: string | null; fulltextNeedsDocument?: boolean } {
+): {
+  fulltextFields: Record<string, string>;
+  attachmentText: string | null;
+  vectors: FulltextVectorRow[];
+  fulltextNeedsDocument?: boolean;
+} {
+  const vectors = extractVectorRows(data, options.config.vectors);
+  if (!options.config.enabled) return { fulltextFields: {}, attachmentText: null, vectors };
   const fulltextFields = extractFulltextFields(data, options.config);
   const attachments = ((doc as { _attachments?: unknown })._attachments ?? []) as Array<{
     extractedText?: unknown;
@@ -225,10 +235,10 @@ function fulltextOf(
     if (attachment.extractionStatus !== undefined) continue;
     if (options.extractors && (attachment.size ?? 0) <= MAX_ATTACHMENT_EXTRACT_BYTES) {
       // An extractor may read it: only the main thread can.
-      return { fulltextFields, attachmentText: null, fulltextNeedsDocument: true };
+      return { fulltextFields, attachmentText: null, vectors, fulltextNeedsDocument: true };
     }
   }
-  return { fulltextFields, attachmentText: parts.length > 0 ? parts.join(" ") : null };
+  return { fulltextFields, attachmentText: parts.length > 0 ? parts.join(" ") : null, vectors };
 }
 
 /** The value of a field path of an Automerge document, as the summary stores it. */
