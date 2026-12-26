@@ -19,7 +19,7 @@ import {
   USER_DIRECTORY_DB_ID,
 } from "./types";
 import { DocumentDeletedError, DocumentNotFoundError } from "./errors";
-import { entryTrustedTime } from "./storeEntryTime";
+import { entryTrustedTime, isProvisional } from "./storeEntryTime";
 import {
   PERSONAL_SHARES_DOC_ID_PREFIX,
   SEND_ON_BEHALF_DOC_ID_PREFIXES,
@@ -125,6 +125,7 @@ import {
 } from "./accesscontrol/DirectoryStateNode";
 import { DirectoryTimeTravelIndex, ProjectRevisionFn } from "./accesscontrol/DirectoryTimeTravelIndex";
 import { projectDirectoryRevision } from "./accesscontrol/directoryProjection";
+import { accessDigest, type AccessRevision } from "./accesscontrol/accessTimeline";
 import {
   ACCESS_CONTROL_FORM,
   ACL_DEFAULT_POLICY_DOC_ID,
@@ -152,6 +153,7 @@ import {
   aclDbPolicyDocId,
   aclKeyDistributionDocId,
   effectivePolicy,
+  ruleMatchesDbid,
   validateAccessPolicy,
   isValidMediaGatewayUrl,
   isValidEventGatewayUrl,
@@ -198,6 +200,10 @@ import {
 
 const DIRECTORY_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const MAX_UNKNOWN_KEYS_TRACKED = 1000;
+const MAX_USERNAME_HASHES_CACHED = 5000;
+
+/** The rule types that decide about document entries (reads and database creation do not). */
+const WRITE_VERDICT_OPS: ReadonlySet<RuleType> = new Set<RuleType>(["doc_create", "doc_change", "doc_delete", "doc_undelete"]);
 
 /** De-duplicated union of two string lists, preserving first-seen order. */
 function unionStrings(existing: string[], added: string[]): string[] {
@@ -434,6 +440,8 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   // legacy (v1) entry during the pass asks for the storage-format floor, which
   // reads the head; waiting for the head there would wait for the pass itself.
   private timeTravelPassRunning = false;
+  /** Results of {@link usernameHashCandidates}, which only depend on the name and the tenant. */
+  private usernameHashCandidatesCache = new Map<string, string[]>();
   private logger: Logger;
 
   constructor(tenant: BaseMindooTenant, logger?: Logger) {
@@ -3312,6 +3320,150 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     const rules = node.rulesByType.get(op) ?? [];
     return rules.some(
       (r) => (r.dbid === dbid || r.dbid === "*") && (r.withfields?.length ?? 0) > 0,
+    );
+  }
+
+  /**
+   * Whether judging `op` in `dbid` at trusted time `T` may read document
+   * contents: some Tier 2 (`withfields`) rule existed for it then. Without one,
+   * {@link evaluateClientAccess} never looks at `beforeDoc`/`afterDoc`.
+   */
+  async writeRulesReadContentAt(op: RuleType, dbid: string, T: number): Promise<boolean> {
+    const node = await this.getDirectoryStateAt(T);
+    return (node.rulesByType.get(op) ?? []).some(
+      (rule) => (rule.withfields?.length ?? 0) > 0 && ruleMatchesDbid(rule.dbid, dbid),
+    );
+  }
+
+  /**
+   * Changes whenever the inputs of write verdicts may have changed: cheap to
+   * compare, so a derived index only looks closer
+   * ({@link getWriteVerdictRevisions}, {@link getSignerVerdictState}) when it
+   * differs. `null` when this cannot be told (always look).
+   */
+  async getWriteVerdictStamp(): Promise<string | null> {
+    const directoryDB = await this.getDirectoryDB();
+    await directoryDB.syncStoreChanges();
+    const head = await this.getDirectoryStateHead();
+    const changeSeq = directoryDB.getLatestChangeCursor?.()?.changeSeq ?? null;
+    const directoryHead = await directoryDB.getStore().getStoreHead?.();
+    if (!directoryHead) return null;
+    // Certificates and guest admissions live in `userdirectory`.
+    let userDirectory = "none";
+    const baseTenant = this.tenant as BaseMindooTenant;
+    if (typeof baseTenant.getDocStoreForDb === "function") {
+      const storeHead = await baseTenant.getDocStoreForDb(USER_DIRECTORY_DB_ID).getStoreHead?.();
+      if (!storeHead) return null;
+      userDirectory = `${storeHead.epoch}:${storeHead.maxReceiptOrder}`;
+    }
+    // The window of a delegated admin key opens and closes without any change.
+    const now = semanticNow();
+    const admins = [...(head.adminKeys ?? new Map<string, AdminKeySnapshot>())]
+      .filter(([, snapshot]) => isAdminKeySnapshotValidAt(snapshot, now))
+      .map(([key]) => key)
+      .sort();
+    return JSON.stringify([changeSeq, `${directoryHead.epoch}:${directoryHead.maxReceiptOrder}`, userDirectory, admins]);
+  }
+
+  /**
+   * The directory revisions that write verdicts in `dbid` depend on by time:
+   * a verdict at `T` reads the policies, rules, grants, witnesses and admin
+   * keys up to `T` (§8). Group membership is missing on purpose: it is
+   * resolved at the head state, see {@link getSignerVerdictState}.
+   */
+  async getWriteVerdictRevisions(dbid: string): Promise<{
+    revisions: AccessRevision[];
+    /** Entries from this trusted time on need the metadata signature. */
+    metadataSignatureSince: number | null;
+  }> {
+    const index = await this.ensureTimeTravelCurrent();
+    const revisions: AccessRevision[] = [];
+    /** Rules that apply to `dbid` at this point of the log. */
+    const matching = new Set<string>();
+    const policyKey = (policy: DefaultAccessPolicyDoc): unknown => [
+      policy.disableAllAccessChecksAndPolicies ?? null,
+      policy.denyDocCreate ?? null,
+      policy.denyDocChange ?? null,
+      policy.denyDocDelete ?? null,
+      policy.denyDocUndelete ?? null,
+    ];
+    for (const delta of index.builder.exportDeltaLog()) {
+      let content: unknown;
+      switch (delta.op) {
+        case "defaultPolicy":
+          content = policyKey(delta.policy);
+          break;
+        case "dbPolicy":
+          if (delta.dbid !== dbid) continue;
+          content = policyKey(delta.policy);
+          break;
+        case "rule": {
+          const { rule } = delta;
+          const id = `${rule.type}/${rule.ruleId}`;
+          if (WRITE_VERDICT_OPS.has(rule.type) && ruleMatchesDbid(rule.dbid, dbid)) {
+            matching.add(id);
+            content = [id, rule.dbid, rule.action, rule.users_hashes, rule.withfields ?? null];
+          } else {
+            // A rule for other databases: of interest only where it replaces a matching one.
+            if (!matching.delete(id)) continue;
+            content = [id, null];
+          }
+          break;
+        }
+        case "removeRule": {
+          const id = `${delta.ruleType}/${delta.ruleId}`;
+          if (!matching.delete(id)) continue;
+          content = [id, null];
+          break;
+        }
+        case "groupDoc":
+        case "removeGroupDoc":
+        case "setGroups":
+          continue;
+        default: {
+          const { op: _op, t: _t, ...rest } = delta;
+          content = rest;
+        }
+      }
+      revisions.push({ t: delta.t, key: JSON.stringify([delta.op, content]) });
+    }
+    return {
+      revisions,
+      metadataSignatureSince: (await this.getRequireMetadataSignatureSince()) ?? null,
+    };
+  }
+
+  /**
+   * What write verdicts read about a signer regardless of the entry's time:
+   * the person's names and groups (resolved at the head state), the
+   * certificates of the device, a guest's ticket or admission, and whether a
+   * delegated admin key counts now. As a digest; a different one means that
+   * verdicts on any entry of this signer may differ.
+   */
+  async getSignerVerdictState(signingKey: string): Promise<string> {
+    const lookup = await this.getUserBySigningPublicKey(signingKey);
+    const identity = !lookup
+      ? null
+      : lookup.details !== null && lookup.username
+        ? await this.buildIdentitySet(lookup.username)
+        : await this.buildIdentitySetFromHashes(await this.identityHashesForLookup(lookup), {});
+    // An un-witnessed certificate counts from "now", a moving time: note only that.
+    const timeOf = (meta: StoreEntryMetadata) => (isProvisional(meta) ? null : entryTrustedTime(meta, 0));
+    const certificates = ((await this.loadDeviceCertificateIndex()).get(normalizePublicKeyPem(signingKey)) ?? []).map((record) => [
+      record.docId,
+      record.cert.username_hash,
+      record.cert.selfGrantPublicKey,
+      timeOf(record.createMeta),
+      record.deleteMetas.map(timeOf),
+    ]);
+    return accessDigest(
+      JSON.stringify([
+        identity && [identity.username, [...identity.usernames].sort(), [...identity.groups].sort(), [...identity.hashes].sort()],
+        certificates,
+        await this.getGuestTicketForSigningKey(signingKey),
+        await this.getGuestAdmissionForSigningKey(signingKey),
+        await this.tenant.isAdminSigningKeyAt(signingKey, semanticNow()),
+      ]),
     );
   }
 
@@ -7376,12 +7528,18 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    * so that documents written under any scheme are found. Deduplicated.
    */
   private async usernameHashCandidates(username: string): Promise<string[]> {
+    // Every access decision hashes the names and groups of its signer again.
+    const known = this.usernameHashCandidatesCache.get(username);
+    if (known) return known.slice();
     const [legacy, salted, saltedNormalized] = await Promise.all([
       this.hashUsername(username),
       this.hashUsernameSalted(username),
       this.hashUsernameSaltedNormalized(username),
     ]);
-    return Array.from(new Set([legacy, salted, saltedNormalized]));
+    const hashes = Array.from(new Set([legacy, salted, saltedNormalized]));
+    if (this.usernameHashCandidatesCache.size >= MAX_USERNAME_HASHES_CACHED) this.usernameHashCandidatesCache.clear();
+    this.usernameHashCandidatesCache.set(username, hashes);
+    return hashes.slice();
   }
 
   /** Hex-encoded SHA-256 of a UTF-8 string. */

@@ -308,6 +308,7 @@ export interface HistoryQuerySource {
 function coverageOf(source: HistoryQuerySource, a: number | null, b: number | null): HistoryCoverage {
   const { status } = source;
   if (status.state !== "ready" && status.coveredUntil === null) return "building";
+  if (status.undecidedDocs > 0) return "partial";
   if (status.coveredFrom !== null && (a === null || a < status.coveredFrom)) return "partial";
   if (status.coveredUntil !== null && b !== null && b > status.coveredUntil) return "partial";
   return status.state === "ready" ? "full" : "partial";

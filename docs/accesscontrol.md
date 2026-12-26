@@ -2595,6 +2595,10 @@ also throws synchronously).
   and the underlying heads are materialized from their individual trusted entries
   instead. Authoring a snapshot is governed by `denyDocSnapshot` (admin-only by
   default).
+- **History index.** Trends, spans, agent runs and past states from the history
+  index only know entries that pass this judgment; when a change of the directory
+  can alter a verdict, the affected documents are judged again
+  ([History index, "Access control"](history-index.md#access-control)).
 - **Purge.** Purging document history (`purgeDocHistory()` /
   `publishDocHistoryPurge()`) is an inherently admin-only operation: a purge
   request is only honored when it carries the tenant admin's signature, so it

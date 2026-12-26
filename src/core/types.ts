@@ -49,6 +49,7 @@ import type {
   AccessDecision,
 } from "./accesscontrol/types";
 import type { DirectoryStateNode } from "./accesscontrol/DirectoryStateNode";
+import type { AccessRevision } from "./accesscontrol/accessTimeline";
 import type { QuarantineRecord } from "./accesscontrol/materializationGuard";
 import type { SummaryConfig } from "./indexing/summary/types";
 import type { DocumentSummaryStore } from "./indexing/summary/DocumentSummaryStore";
@@ -4089,6 +4090,33 @@ export interface MindooTenantDirectory {
    * @returns `true` if at least one matching Tier 2 (`withfields`) rule exists, otherwise `false`.
    */
   hasWriteContentRules?(op: RuleType, dbid: string): Promise<boolean>;
+
+  /**
+   * Whether judging `op` in `dbid` at trusted time `T` may read document
+   * contents (a Tier 2 rule existed for it then). Used by the history index
+   * to judge entries without decrypting them.
+   */
+  writeRulesReadContentAt?(op: RuleType, dbid: string, T: number): Promise<boolean>;
+
+  /**
+   * A value that differs whenever the inputs of write verdicts may have
+   * changed; `null` when this cannot be told.
+   */
+  getWriteVerdictStamp?(): Promise<string | null>;
+
+  /**
+   * The directory revisions write verdicts in `dbid` depend on, with the
+   * trusted time each counts from (docs/history-index.md, "Access control").
+   */
+  getWriteVerdictRevisions?(
+    dbid: string,
+  ): Promise<{ revisions: AccessRevision[]; metadataSignatureSince: number | null }>;
+
+  /**
+   * A digest of what write verdicts read about a signer regardless of the
+   * entry's time (names, groups, device certificates, guest access).
+   */
+  getSignerVerdictState?(signingKey: string): Promise<string>;
 
   /**
    * The effective `defaultCreateKeyId` for `dbid` at the current head state, or
