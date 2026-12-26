@@ -52,7 +52,9 @@ await db.query({ geo: { within: { south: 52.4, west: 13.2, north: 52.6, east: 13
   east: -170` or, as many maps give it after they were turned, `east: 190`.
 
 Distances are those on a sphere, which is at most about 0.6 % off. That is less
-than most positions are off for things nearby, but it is no survey.
+than most positions are off for things nearby, but it is no survey. The same
+calculation is there as `distanceBetween(a, b)`, for example for a marker that
+moves.
 
 ## Nested fields
 

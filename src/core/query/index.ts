@@ -54,3 +54,4 @@ export {
   type MindooQuerySubscription,
 } from "./queryLive";
 export { queryAcross, type MindooQueryAcrossSource } from "./queryAcross";
+export { distanceBetween } from "./geo";
