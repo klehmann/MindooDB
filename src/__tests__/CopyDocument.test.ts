@@ -148,6 +148,42 @@ describe("copyDocumentTo", () => {
       expect(targetCount).toBeLessThan(sourceCount);
     }, 30000);
 
+    // getData() returns nested objects behind read-only proxies, which the copy
+    // once handed to structuredClone(): any document with an object failed.
+    it.each([
+      ["a new id", {}],
+      ["a new id, as of a point in time", { atTimestamp: Number.MAX_SAFE_INTEGER }],
+      ["an explicit id", { targetDocId: "nested_copy_id" }],
+      ["an explicit unique id", { targetDocId: "nested_copy_id", assumeUniqueTargetDocId: true }],
+    ])("copies nested values under %s", async (_label, options) => {
+      const fields = {
+        address: {
+          city: "Rome",
+          geo: { lat: 41.9, tags: ["old", { note: null }] },
+          since: new Date(1_700_000_000_000),
+        },
+        lines: [{ product: { name: "Milk" }, count: 2 }, ["a", ["b"]]],
+        due: new Date(1_800_000_000_000),
+        raw: new Uint8Array([1, 2, 3]),
+        empty: {},
+        none: [],
+      };
+      const docId = await seedDocument(sourceDb, fields);
+
+      const result = await sourceDb.copyDocumentTo(docId, targetDb, options);
+
+      const copy = await targetDb.getDocument(result.targetDocId);
+      expect(copy.getData()).toMatchObject(fields);
+      expect(copy.getData().due).toEqual(fields.due);
+
+      // The copy is a document of its own: changing it leaves the source alone.
+      await targetDb.changeDoc(copy, (draft) => {
+        (draft.getData().address as Record<string, unknown>).city = "Oslo";
+      });
+      const source = await sourceDb.getDocument(docId);
+      expect((source.getData().address as Record<string, unknown>).city).toBe("Rome");
+    }, 30000);
+
     it("copies the state as of a past timestamp when asked", async () => {
       const clock = installManualSemanticClock();
       try {
