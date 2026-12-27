@@ -64,6 +64,26 @@ export interface FlattenedDocumentProvenance {
 const PROVENANCE_FIELD = "_provenance";
 
 /**
+ * A deep, plain copy of one value read from the source document.
+ *
+ * `getData()` hands out nested objects behind read-only proxies, which
+ * `structuredClone` refuses ("could not be cloned"), so the value is walked
+ * instead. Counters and atomic strings already read as numbers and strings
+ * there; what is left besides plain JSON are dates and bytes.
+ */
+function plainCopy(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Date) return new Date(value.getTime());
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (Array.isArray(value)) return Array.from(value, plainCopy);
+  const copy: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    copy[key] = plainCopy(entry);
+  }
+  return copy;
+}
+
+/**
  * Materialize the source payload as plain data the target can accept.
  *
  * `_`-prefixed keys are MindooDB's own namespace (`_attachments`,
@@ -74,7 +94,7 @@ function copyablePayload(payload: MindooDocPayload): Record<string, unknown> {
   const copy: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(payload)) {
     if (key.startsWith("_")) continue;
-    copy[key] = structuredClone(value);
+    copy[key] = plainCopy(value);
   }
   return copy;
 }
