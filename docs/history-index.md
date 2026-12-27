@@ -149,11 +149,6 @@ gives its whole history. On the author clock an entry can appear between
 others that were judged already (written early, accepted late); the
 verdicts are then reached again for the entries visible from there on.
 
-One difference is known: a time-travel instance derives its *lists*
-(`query()`, `aggregate()`) from the metadata of all entries, so a document
-whose deletion is quarantined can be missing there although `getDocument()`
-returns it. The index goes by the document.
-
 **Where the work is done.** Whether content (Tier 2, `withfields`) rules
 apply decides the cost:
 
