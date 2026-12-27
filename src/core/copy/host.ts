@@ -17,6 +17,7 @@ import type { AccessDecision, RuleType } from "../accesscontrol/types";
 import type { EntryProvenance } from "../crypto/EntrySignature";
 import type {
   MindooDB,
+  MindooDoc,
   MindooDocPayload,
   MindooTenant,
   SigningKeyPair,
@@ -85,6 +86,13 @@ export interface CopyEngineHost {
     payload: Uint8Array,
     decryptionKeyId: string,
   ): Promise<Uint8Array>;
+
+  /**
+   * The document as `openDB` with this `timeTravelDate` and `timeBasis:
+   * "trusted"` shows it, without opening such an instance. Throws like
+   * `getDocument` when it did not exist or was deleted then.
+   */
+  getDocumentAtTrustedTime(docId: string, timeTravelDate: number): Promise<MindooDoc>;
 
   /** Materialize newly written store entries into the in-memory document state. */
   syncStoreChanges(): Promise<void>;
