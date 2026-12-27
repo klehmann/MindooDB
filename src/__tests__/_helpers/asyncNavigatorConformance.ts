@@ -699,6 +699,42 @@ export function describeAsyncNavigatorConformance(factory: NavigatorBackendFacto
     });
 
     for (const parts of [["Inbox"], ["Ärger", 2022], ["Projekte", "Beta"], ["Zebra", 2099], ["nope"]]) {
+      it(`pages below a category by the positions its entries give (${parts.join("\\")})`, async () => {
+        const { oracle, nav } = await both({ ...ALL, rootCategoryParts: parts });
+        oracle.expandAll();
+        nav.expandAll();
+        const all = await navWalk(nav, false);
+        const top = all[0].parentPosition;
+        for (const { position } of all) {
+          expect(snap(await nav.getPos(position))?.position).toBe(position);
+          for (const own of [oracle, nav]) {
+            expect(await own.gotoPos(position)).toBe(true);
+            expect(snap((await own.getCurrentEntry()) as ViewEntry | null)?.position).toBe(position);
+          }
+        }
+        for (const backwards of [false, true]) {
+          const expected = backwards ? [...all].reverse() : all;
+          const pages: ViewEntrySnapshot[] = [];
+          for (let start: string | null = expected[0].position; start; ) {
+            expect(await nav.gotoPos(start)).toBe(true);
+            const read: ViewEntry[] = await nav.readEntries({ count: 4, backwards, includeCurrent: true });
+            pages.push(...snapAll(read.slice(0, 3)));
+            start = read[3]?.getPositionStr() ?? null;
+          }
+          expect(pages).toEqual(expected);
+        }
+        // The category itself and what lies outside of it are not part of the navigator.
+        if (!top) return; // "nope" starts at the top of the view.
+        const outside = (await navWalk(buildNavigator((await both(ALL)).backend.view, ALL).expandAll(), false))
+          .map((entry) => entry.position)
+          .filter((position) => !position.startsWith(`${top}.`));
+        expect(outside).toContain(top);
+        for (const position of outside.filter((at, i) => at === top || i % 11 === 0)) {
+          expect(await nav.getPos(position)).toBeNull();
+          expect(oracle.getPos(position)).toBeNull();
+        }
+      });
+
       it(`starts below a category like fromCategory (${parts.join("\\")})`, async () => {
         const options = { ...ALL, rootCategoryParts: parts };
         const { oracle, nav } = await both(options);

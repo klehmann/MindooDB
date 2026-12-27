@@ -20,6 +20,11 @@ export interface ViewNavigator {
   gotoLastChild(): Promise<boolean>;
   gotoNextSelected(): Promise<boolean>;
   gotoPrevSelected(): Promise<boolean>;
+  /**
+   * Positions count from the top of the view, as `entry.getPositionStr()`
+   * gives them, also when the navigator starts below a category. Entries
+   * outside of that category are not found.
+   */
   gotoPos(posStr: string): Promise<boolean>;
   gotoPosArray(pos: number[]): Promise<boolean>;
   getPos(posStr: string): Promise<ViewEntry | null>;

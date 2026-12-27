@@ -568,7 +568,8 @@ export class VirtualViewTreeCursor {
   }
 
   /**
-   * Move to a specific position (e.g., "1.2.3")
+   * Move to a specific position (e.g., "1.2.3"), counted from the top of the
+   * view (as `entry.getPositionStr()` does) also below a category
    */
   gotoPos(posStr: string): boolean {
     const pos = posStr.split(".").map(p => parseInt(p, 10));
@@ -587,7 +588,12 @@ export class VirtualViewTreeCursor {
       return false;
     }
 
-    for (let i = 0; i < pos.length; i++) {
+    const top = this.topEntry.isRoot() ? [] : this.topEntry.getPosition();
+    if (top.length > 0 && (pos.length <= top.length || top.some((index, i) => index !== pos[i]))) {
+      return false;
+    }
+
+    for (let i = top.length; i < pos.length; i++) {
       const targetSiblingIndex = pos[i];
       
       // Find entry with matching sibling index

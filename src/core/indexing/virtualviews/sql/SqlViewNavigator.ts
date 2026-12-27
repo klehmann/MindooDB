@@ -898,7 +898,10 @@ export class SqlViewNavigator implements ViewNavigator {
   async gotoPosArray(pos: number[]): Promise<boolean> {
     this.stack = [{ parent: await this.topNode(), current: null, atEnd: false }];
     let level = this.stack[0];
-    for (let i = 0; i < pos.length; i++) {
+    // Positions count from the top of the view, also below a category.
+    const top = level.parent.entry?.getPosition() ?? [];
+    if (top.length > 0 && (pos.length <= top.length || top.some((index, i) => index !== pos[i]))) return false;
+    for (let i = top.length; i < pos.length; i++) {
       const child = await this.childAt(level.parent, pos[i]);
       if (!child || !this.isVisible(child)) return false;
       level.current = child;

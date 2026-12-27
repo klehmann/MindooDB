@@ -476,6 +476,8 @@ console.log(entry?.getLevel());        // 2
 console.log(entry?.isCategory());      // true/false
 ```
 
+Positions always count from the top of the view, also in a navigator that starts below a category (`fromCategory`, `fromEntry`): pass on what `entry.getPositionStr()` returned, for example as the start of the next page. The category itself and entries outside of it are not found there.
+
 ### Reading Several Categories as One List
 
 `VirtualViewFactory.createMergedNavigator(view, rootCategoryPaths)` reads the documents of several categories of one view as a single list, merged by the document sort columns (a k-way merge), each document once — e.g. the inbox folders of several mail accounts from one "mail by folder" view:
