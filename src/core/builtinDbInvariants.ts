@@ -1,4 +1,5 @@
 import { Automerge } from "./automerge-adapter";
+import { assertAutomergeBytes } from "./automergeChunkGuard";
 import { signingKeysEqual } from "./accesscontrol/DirectoryStateNode";
 import { isRootOnlyDirectoryDocId } from "./accesscontrol/adminKeys";
 import { DIRECTORY_DB_ID, USER_DIRECTORY_DB_ID } from "./types";
@@ -444,12 +445,26 @@ function usernameHashFromRecord(doc: Record<string, unknown>): string | null {
 }
 
 /**
+ * Whether the payload is one a record of a few fields can have. Servers read
+ * these payloads while entries are written.
+ */
+function isReadableRecord(changeBytes: Uint8Array): boolean {
+  try {
+    assertAutomergeBytes(changeBytes, { isRecord: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * `username_hash` from a decrypted `doc_create` payload. Create entries are
  * usually a single Automerge change; some writers persist a full document
  * binary instead. The server must accept both — otherwise every later change
  * is denied as "not the owning person" because the hash looks missing.
  */
 export function recordFromCreateChangeBytes(changeBytes: Uint8Array): Record<string, unknown> | null {
+  if (!isReadableRecord(changeBytes)) return null;
   try {
     const [doc] = Automerge.applyChanges(
       Automerge.init<Record<string, unknown>>(),
@@ -470,6 +485,7 @@ export function recordFromCreateChangeBytes(changeBytes: Uint8Array): Record<str
 }
 
 export function usernameHashFromCreateChangeBytes(changeBytes: Uint8Array): string | null {
+  if (!isReadableRecord(changeBytes)) return null;
   try {
     const [doc] = Automerge.applyChanges(
       Automerge.init<Record<string, unknown>>(),
@@ -592,6 +608,7 @@ export function isPurgeRequestDocId(docId: string): boolean {
  * payload (`$publicinfos`), or null when the payload is not a purge request.
  */
 export function purgeRequestDocIdsFromCreateBytes(changeBytes: Uint8Array): string[] | null {
+  if (!isReadableRecord(changeBytes)) return null;
   const fromRecord = (record: Record<string, unknown> | null): string[] | null => {
     if (!record || record.form !== PURGE_REQUEST_FORM || !Array.isArray(record.docIds)) return null;
     const ids = record.docIds.map((id) => String(id)).filter((id) => id.length > 0);
