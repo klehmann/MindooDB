@@ -1,4 +1,4 @@
-import { entryTrustedTime, isProvisional } from "../core/storeEntryTime";
+import { entryTrustedTime, isProvisional, isVersioned } from "../core/storeEntryTime";
 import { CURRENT_STORE_ENTRY_VERSION, StoreEntryMetadata } from "../core/types";
 
 /**
@@ -38,6 +38,16 @@ describe("isProvisional", () => {
 
   it("is true for a versioned un-witnessed entry (waiting to be pushed)", () => {
     expect(isProvisional(meta({ receivedAt: undefined, entryVersion: CURRENT_STORE_ENTRY_VERSION }))).toBe(true);
+  });
+});
+
+describe("an entry with signed metadata but no entryVersion", () => {
+  it("counts as written in the witness era", () => {
+    const signed = meta({ entryVersion: undefined, metadataSignature: new Uint8Array([1]), createdAt: 1_000 });
+    expect(isVersioned(signed)).toBe(true);
+    expect(isProvisional(signed)).toBe(true);
+    expect(entryTrustedTime(signed, 9_000)).toBe(9_000);
+    expect(entryTrustedTime({ ...signed, receivedAt: 500 }, 9_000)).toBe(500);
   });
 });
 

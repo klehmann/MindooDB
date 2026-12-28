@@ -226,6 +226,35 @@ describe("peer device documents", () => {
     expect(records.some((record) => record.irohEndpointId === "ff".repeat(32))).toBe(false);
   });
 
+  it("lets a device publish although somebody else has taken its id", async () => {
+    const carol = await addPerson(fixture, "carol", "tablet");
+    await syncAll(fixture, "directory");
+    const key = carol.user.userSigningKeyPair.publicKey;
+    const usualId = peerDeviceDocumentId(await fingerprintPublicKeyPem(key, subtle));
+    const bobDb = await bob.tenant.openDB(USER_DIRECTORY_DB_ID);
+    const carolDb = await carol.tenant.openDB(USER_DIRECTORY_DB_ID);
+    await writeRawPeerDeviceDoc(bobDb, usualId, { irohEndpointId: "ee".repeat(32), signingPublicKey: key });
+    // An older server has taken it.
+    await carolDb.pullChangesFrom(bobDb.getStore());
+
+    const publish = (label: string) =>
+      publishPeerDeviceRecord({ db: carolDb, signingPublicKey: key, irohEndpointId: "c3".repeat(32), label, subtle });
+    const doc = await publish("Carol tablet");
+    expect(doc.getId()).toMatch(new RegExp(`^${usualId}_[0-9a-f]{24}$`));
+    expect((await publish("renamed")).getId()).toBe(doc.getId());
+
+    await bobDb.pullChangesFrom(carolDb.getStore());
+    const seen = async () =>
+      (await listPeerDeviceRecords({ db: bobDb, directory: await directoryOf(bob), subtle })).filter(
+        (record) => record.signingPublicKey === key,
+      );
+    expect(await seen()).toMatchObject([{ irohEndpointId: "c3".repeat(32), label: "renamed" }]);
+
+    await removePeerDeviceRecord({ db: carolDb, signingPublicKey: key, subtle });
+    await bobDb.pullChangesFrom(carolDb.getStore());
+    expect(await seen()).toEqual([]);
+  });
+
   it("discards a record whose id does not match the key it names", async () => {
     // Bob signs his own record correctly but files it under a made-up id, so
     // the id can no longer be used to look a device up by fingerprint.

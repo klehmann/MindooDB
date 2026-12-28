@@ -21,16 +21,19 @@ import type { StoreEntryMetadata } from "./types";
  * trusted time is stable at `createdAt`.
  */
 export function isProvisional(meta: StoreEntryMetadata): boolean {
-  return meta.receivedAt === undefined && meta.entryVersion !== undefined;
+  return meta.receivedAt === undefined && isVersioned(meta);
 }
 
 /**
  * Whether an entry was written in the witness-aware era (carries an
  * {@link StoreEntryMetadata.entryVersion}). Legacy entries predate witnessing
  * and are never `versioned`.
+ *
+ * A `metadataSignature` counts as well: it was introduced after `entryVersion`,
+ * so an entry that has one was written in that era.
  */
 export function isVersioned(meta: StoreEntryMetadata): boolean {
-  return meta.entryVersion !== undefined;
+  return meta.entryVersion !== undefined || meta.metadataSignature !== undefined;
 }
 
 /**
@@ -62,12 +65,12 @@ export function metadataWitnessState(
  * - **Witnessed** (`receivedAt` present): the provable acceptance time.
  * - **Versioned + un-witnessed** (provisional): the provided `now` — the entry
  *   floats to the provisional head and cannot claim a historical slot.
- * - **Legacy + un-witnessed**: the entry's own `createdAt` — a stable
+ * - **Legacy + un-witnessed** (see {@link isVersioned}): the entry's own `createdAt` — a stable
  *   historical position (it predates witnessing and will never be witnessed).
  */
 export function entryTrustedTime(meta: StoreEntryMetadata, now: number): number {
   if (meta.receivedAt !== undefined) {
     return meta.receivedAt;
   }
-  return meta.entryVersion !== undefined ? now : meta.createdAt;
+  return isVersioned(meta) ? now : meta.createdAt;
 }

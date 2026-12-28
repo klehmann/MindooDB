@@ -774,13 +774,13 @@ A device that wants to sync directly with another device of the same tenant has 
 
 **A record is a claim until it is verified.** Any member can write a `dev_` document naming any endpoint id, so a reader must accept one only when all three hold:
 
-1. the id is the fingerprint of the `signingPublicKey` in the payload,
+1. the id starts with the fingerprint of the `signingPublicKey` in the payload,
 2. the `doc_create` entry was signed by exactly that key, and
 3. that key is an active, non-revoked grant.
 
 Together these mean only the device that owns a signing key can publish a record under it. `listPeerDeviceRecords` applies all three and silently drops what fails — an unverifiable record is the expected shape of an attack, not an error worth surfacing.
 
-**Known limit — id squatting.** A member can create `dev_<another device's fingerprint>` before that device does. The squatted record fails check 2 and so can never impersonate anyone, but the real device then cannot claim its own id and stays invisible to peer pickers. The symptom is a record that is present yet unverifiable.
+**When somebody else has taken the id.** A server refuses a `dev_` document that another key created. An older server may have accepted one; it fails check 2 and impersonates nobody. The device then publishes under `dev_<fingerprint>_<random>`, which readers accept just the same.
 
 Publishing a record is not the same as accepting connections. A device advertises so others can dial it; whether it answers is a separate, off-by-default choice, and the endpoint only exists while the app is running. See [iroh.md](iroh.md) for the listener-side checks.
 
