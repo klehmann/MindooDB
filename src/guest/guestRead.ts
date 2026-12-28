@@ -89,13 +89,18 @@ export async function readGuestDocument(
     for (const entry of await store.getEntries(chunkMetas.map((m) => m.id))) chunks.set(entry.id, entry);
     for (const ref of refs) {
       const ordered: StoreEntry[] = [];
+      const visited = new Set<string>();
       let cursor = typeof ref.lastChunkId === "string" ? ref.lastChunkId : "";
       while (cursor) {
         const chunk = chunks.get(cursor);
         if (!chunk) throw new Error(`guest read: attachment chunk ${cursor} is missing`);
-        ordered.unshift(chunk);
+        // The order comes from the entries themselves, so it need not have an end.
+        if (visited.has(cursor)) throw new Error(`guest read: attachment chunk chain leads back to ${cursor}`);
+        visited.add(cursor);
+        ordered.push(chunk);
         cursor = chunk.dependencyIds[0] ?? "";
       }
+      ordered.reverse();
       const parts: Uint8Array[] = [];
       for (const chunk of ordered) parts.push(await decryptAesGcm(key, subtle, chunk.encryptedData.slice(1)));
       const size = parts.reduce((n, p) => n + p.length, 0);

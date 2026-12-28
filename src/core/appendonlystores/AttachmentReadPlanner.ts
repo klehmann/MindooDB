@@ -138,8 +138,15 @@ export async function planAttachmentReadByWalkingMetadata(
   const reverseChunkPlans: AttachmentReadPlanChunk[] = [];
   let currentId: string | null = lastChunkId;
   let currentChunkEnd = attachmentSize;
+  // Ids and sizes are what the author of the chunks wrote: a chain that leads
+  // back to one of its own chunks would never reach the start of the file.
+  const visited = new Set<string>();
 
   while (currentId && currentChunkEnd > range.startByte) {
+    if (visited.has(currentId)) {
+      throw new Error(`Attachment chunk chain leads back to chunk ${currentId}`);
+    }
+    visited.add(currentId);
     const metadata = validateAttachmentChunkMetadata(await store.getEntryMetadata(currentId), currentId);
     const currentChunkStart = currentChunkEnd - metadata.originalSize;
     if (currentChunkStart < 0) {

@@ -5,9 +5,14 @@
  * - Browser/Node.js: Uses @automerge/automerge (WASM)
  *
  * Both implementations now provide the same WASM-compatible API.
+ *
+ * Every call that takes bytes checks them first: they may come from anyone who
+ * can write a document (see automergeChunkGuard).
  */
 
 import * as AutomergeWasm from "@automerge/automerge";
+
+import { assertAutomergeBytes } from "./automergeChunkGuard";
 
 // Type for the unified Automerge API
 type AutomergeAPI = typeof AutomergeWasm;
@@ -49,6 +54,29 @@ if (isReactNativeRuntime()) {
   isNative = false;
   console.log('[MindooDB] ℹ Using WASM Automerge (Browser/Node.js mode)');
 }
+
+function withCheckedBytes(implementation: AutomergeAPI): AutomergeAPI {
+  const checked: Partial<AutomergeAPI> = {
+    load: ((bytes, ...rest) => {
+      assertAutomergeBytes(bytes);
+      return implementation.load(bytes, ...rest);
+    }) as AutomergeAPI["load"],
+    loadIncremental: ((doc, bytes, ...rest) => {
+      assertAutomergeBytes(bytes);
+      return implementation.loadIncremental(doc, bytes, ...rest);
+    }) as AutomergeAPI["loadIncremental"],
+    applyChanges: ((doc, changes, ...rest) => {
+      for (const change of changes) assertAutomergeBytes(change);
+      return implementation.applyChanges(doc, changes, ...rest);
+    }) as AutomergeAPI["applyChanges"],
+    decodeChange: ((change, ...rest) => {
+      assertAutomergeBytes(change);
+      return implementation.decodeChange(change, ...rest);
+    }) as AutomergeAPI["decodeChange"],
+  };
+  return { ...implementation, ...checked };
+}
+Automerge = withCheckedBytes(Automerge);
 
 // Export the platform-appropriate implementation
 export { Automerge, isNative };
