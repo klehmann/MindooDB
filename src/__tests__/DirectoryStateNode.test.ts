@@ -383,6 +383,18 @@ describe("isSamePerson (grant-level $author)", () => {
     expect(isSamePerson(atChange, atChange, "dev1", "dev2")).toBe(true);
   });
 
+  it("names the person of a device that was granted and retired at one trusted time", () => {
+    const b = new DirectoryStateChainBuilder();
+    b.applyGrant({ ...grant("alice", ["dev2"]), revokedSigningKeys: ["dev1"] }, 100);
+    b.applyGrant(grant("bob", ["b1"]), 110);
+    const node = b.getHead();
+    expect(isSamePerson(node, node, "dev1", "dev2")).toBe(true);
+    expect(isSamePerson(node, node, "dev1", "b1")).toBe(false);
+    // The retired device itself still acts for nobody.
+    expect(isSamePerson(node, node, "dev2", "dev1")).toBe(false);
+    expect(isSamePerson(node, node, "dev1", "dev1")).toBe(false);
+  });
+
   it("rejects a signer whose device was revoked at change time", () => {
     const b = new DirectoryStateChainBuilder();
     b.applyGrant(grant("alice", ["dev1", "dev2"]), 100);

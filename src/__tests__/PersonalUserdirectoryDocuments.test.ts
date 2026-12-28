@@ -356,6 +356,10 @@ describe("personal userdirectory documents", () => {
         signAs(device, { entryType: "doc_delete", id: `${doc.getId()}_x_lost_${i}`, docId: doc.getId() }),
       ),
     );
+    // Entries without a receipt count from when the directory first reads them.
+    // Read here, so that the push below comes after the revocation.
+    const lost = alice1.user.userSigningKeyPair.publicKey;
+    expect(await directory.resolveUsernameHashForSigningKey!(lost, Number.MAX_SAFE_INTEGER)).toBeNull();
     const last = await server.handlePutEntries("token", [byDesktop, byPhone]);
     expect(last.rejected?.map((r) => r.id)).toEqual([byDesktop.id]);
     expect(last.receipts.map((r) => r.id)).toEqual([byPhone.id]);
