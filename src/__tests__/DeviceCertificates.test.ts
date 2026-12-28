@@ -238,6 +238,24 @@ describe("device certificates", () => {
     expect((error as DeviceAccessRevokedError).wipeRequested).toBe(true);
   });
 
+  it("needs a device on the grant: one of the certified devices can take the place of the last listed one", async () => {
+    const { fixture, alice1, directory } = await setup("tenant-dcert-last-listed");
+    const tablet = await newUncertifiedDevice(fixture, alice1, "tablet");
+    const laptop = await newUncertifiedDevice(fixture, alice1, "laptop");
+    for (const device of [tablet, laptop]) await alice1.tenant.issueDeviceCertificate!(keysOf(device), "more");
+    await syncAll(fixture, USER_DIRECTORY_DB_ID);
+    const admin = [fixture.adminUser.userSigningKeyPair.privateKey, fixture.adminPassword] as const;
+    const counts = async (device: DeviceHandle) =>
+      (await directory.resolveSignerToGrant(device.user.userSigningKeyPair.publicKey, Number.MAX_SAFE_INTEGER)) !== null;
+
+    await directory.registerUser(tablet.factory.toPublicUserId(tablet.user), ...admin, undefined, "tablet");
+    await directory.updateUserGrant(alice1.username, { revokeSigningKeys: [alice1.user.userSigningKeyPair.publicKey] }, ...admin);
+    expect([await counts(alice1), await counts(tablet), await counts(laptop)]).toEqual([false, true, true]);
+
+    await directory.updateUserGrant(alice1.username, { revokeSigningKeys: [tablet.user.userSigningKeyPair.publicKey] }, ...admin);
+    expect([await counts(tablet), await counts(laptop)]).toEqual([false, false]);
+  });
+
   it("keeps certificates issued before the self-grant was revoked, and stops new ones", async () => {
     const { fixture, alice1, directory } = await setup("tenant-dcert-selfgrant-revoke");
     const tablet = await newUncertifiedDevice(fixture, alice1, "tablet");

@@ -1536,6 +1536,36 @@ export interface MindooTenant {
   listPaperRescueDevices?(): Promise<import("./recovery/PaperRescueDevice").PaperRescueRecord[]>;
   /** Withdraw every paper rescue device of this person. */
   removePaperRescueDevices?(): Promise<number>;
+  /**
+   * Split an administrator key among this person's own devices
+   * (docs/userkeys.md §13): any two of them, or one with the returned
+   * emergency code, open it. Sharing again replaces the secret, which makes
+   * every earlier part and code worthless.
+   */
+  shareAdminKey?(input: import("./recovery/SharedAdminKeyManager").ShareAdminKeyInput): Promise<import("./recovery/SharedAdminKeyManager").ShareAdminKeyResult>;
+  /** This person's administrator keys in parts (the newest per administrator). */
+  listSharedAdminKeys?(): Promise<import("./recovery/SharedAdminKeyManager").SharedAdminKey[]>;
+  /** The devices that have a part of a shared administrator key. */
+  listAdminKeyPartHolders?(docId: string): Promise<import("./recovery/SharedAdminKeyManager").AdminKeyPartHolder[]>;
+  /**
+   * Give one more own device a part. Only for a device the person has just
+   * added knowingly (docs/userkeys.md §13.4).
+   */
+  giveAdminKeyPart?(docId: string, secret: string, deviceFingerprint: string): Promise<void>;
+  /** This device's part, or `null`. */
+  getOwnAdminKeyPart?(docId: string): Promise<import("./recovery/adminKeyParts").AdminKeyPart | null>;
+  /** The secret from this device's part and another one, checked against the identity. */
+  openSharedAdminKey?(docId: string, otherPart: import("./recovery/adminKeyParts").AdminKeyPart): Promise<string>;
+  /** Ask the person's other devices for a part. Only the returned object can read the answer. */
+  requestAdminKeyPart?(docId: string, reason: string): Promise<import("./recovery/SharedAdminKeyManager").PendingAdminKeyRequest>;
+  /** Requests of the person's other devices this device can answer. */
+  listAdminKeyPartRequests?(): Promise<import("./recovery/SharedAdminKeyManager").AdminKeyPartRequest[]>;
+  /** Answer a request, after the person at this device decided. */
+  answerAdminKeyPartRequest?(requestId: string, allow: boolean): Promise<void>;
+  /** Whether another device has answered. */
+  readAdminKeyPartAnswer?(request: import("./recovery/SharedAdminKeyManager").PendingAdminKeyRequest): Promise<import("./recovery/SharedAdminKeyManager").AdminKeyPartAnswer>;
+  /** Delete a request and its answers. */
+  withdrawAdminKeyPartRequest?(request: import("./recovery/SharedAdminKeyManager").PendingAdminKeyRequest): Promise<void>;
   reconcileUserKeys?(options?: { allowSelfCreate?: boolean }): Promise<import("./userkeys/types").UserKeyEnrollmentStatus>;
   getUserKeyEnrollmentStatus?(): Promise<import("./userkeys/types").UserKeyEnrollmentStatus>;
   noteUserDirectoryFetched?(): void;
@@ -4062,6 +4092,12 @@ export interface MindooTenantDirectory {
    * time `T`, or `null` when the key was not an active grant member then.
    */
   resolveUsernameHashForSigningKey?(signingKey: string, trustedTime: number): Promise<string | null>;
+
+  /**
+   * The person who created something with `signingKey`, also when the device
+   * was revoked since. For ownership of personal documents only.
+   */
+  resolveCreatorUsernameHash?(signingKey: string, trustedTime: number): Promise<string | null>;
 
   /**
    * The person's admin-granted device self-grant delegation

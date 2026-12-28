@@ -737,7 +737,7 @@ Once documents can be sealed to a person, `userdirectory` becomes the natural ho
 
 | Prefix | What it is | Who may read it | Id |
 |---|---|---|---|
-| `wks_` | The roamed workspace and application list, one document per save id | sealed to its owner | generated |
+| `wks_` | The roamed workspace and application list, one document per save id; an administrator key in parts (§13) | sealed to its owner | generated |
 | `dev_` | Where a device can be dialled over Iroh (§7.6.1) | every member, via the tenant `default` key | derived from the device key fingerprint |
 | `qtn_` | A write the server turned away, kept so it can be found and offered again (§7.6.2) | every member, via the tenant `default` key | derived from author, database, document and rejection class |
 | `dcert_` | A device certificate the person issued with their self-grant key (§9.6) | every member and the sync server, via `$publicinfos` | derived from the certified device's signing-key fingerprint |
@@ -748,7 +748,7 @@ These documents need the opposite of what a key document needs. A key document i
 
 The ownership rule is about *who may write*, and it is deliberately independent of *who may read*. A personal document may be sealed to its owner alone, or encrypted with the tenant `default` key so that every member can read it; either way only the person who signed the create may change it. Both variants exist, as the table shows.
 
-**Ownership is the person who signed the create.** That is available to everyone without decrypting anything: the create entry names its signing key, and grants map that key to a person's `username_hash`, the same resolution the change rule already uses. Every device of that person resolves to the same hash, so roaming across your own devices works, while another member's devices never match.
+**Ownership is the person who signed the create.** That is available to everyone without decrypting anything: the create entry names its signing key, and grants map that key to a person's `username_hash`, the same resolution the change rule already uses. Every device of that person resolves to the same hash, so roaming across your own devices works, while another member's devices never match. It stays theirs when the device that made it is lost: once its access is revoked the device may write nothing any more, and the person's other devices may still change and delete the document.
 
 | Operation | Who may perform it |
 |---|---|
@@ -1003,6 +1003,7 @@ Things to know:
 
 - **What a withdrawn device signed before stays valid.** Every replica, also one set up later, judges such an entry at its witness time: it counts when the device was certified then and the entry carries a valid receipt of a witness trusted at that time. A used rescue device relies on this: it certifies the recovered device and wraps the User-Key to it, and is withdrawn right after. Without a trusted witness there is no provable time, and a withdrawn device's entries do not count.
 - **Withdrawing is not a defence against theft.** Any device of the person can delete or recreate certificates, including a stolen one. Against theft the administrator revokes the key on the grant, wipes it, and revokes the delegation (`setDeviceSelfGrant(username, null)`): a thief holding the self-grant key could otherwise certify more devices. Certificates accepted before stay valid. Re-anchoring the person with a new self-grant key (generate it, wrap it to the remaining devices, grant it) has no single call yet.
+- **Certificates need a device on the grant.** A person with no listed device left has no access, and none of their certified devices counts any more. Before you revoke the last listed device, for example the lost one that founded the tenant, put one of the certified devices on the grant with `directory.registerUser()`.
 - **Revoking the delegation keeps what was issued before.** `setDeviceSelfGrant(username, null)` stops new certificates. Certificates accepted before `revokedAt` keep counting.
 - **A certificate needs a witness to predate a revocation.** An unwitnessed certificate takes the current time as its trusted time, so it counts as issued after any revocation that comes up.
 - **Rotation includes certified devices.** `rotateUserKey()` wraps the new generation to certified devices that held the previous one.
@@ -1458,3 +1459,81 @@ The guarantees of §8.1 hold: the administrator still cannot read anything. Appr
 | `rescueDeviceJoinRequestUri(...)` | The join request for a rescue device (for showing it again). |
 
 Covered by `RecoveryShamirAndPackages.test.ts` (Shamir, rescue blob, packages), `PaperRescueServer.test.ts` (sheet survives a rotation, a new sheet withdraws the old one), `RecoveryAdminApprovalServer.test.ts` (no self-grant: admin admits, attested auto-wrap, a planted device with a forged setup gets nothing, recovery after admin approval, old packages fail once the admin removed the rescue device) and `RecoveryContactsServer.test.ts` (2-of-3 recovery over HTTP, also after a User-Key rotation; one package alone fails; renewal withdraws the used rescue device, whose packages are refused afterwards).
+
+## 13) An Administrator Key in Parts
+
+An administrator identity protected by a password fails in two ways: people lose the password, or they write it down next to the device. When a person has two or more devices, the identity can be protected by those devices instead: it is encrypted with a random secret nobody ever sees, the secret is split with threshold 2, and each device of the person holds **one** part. Any two devices open the administrator key together, one alone cannot, and a printed **emergency code** stands in for the second device.
+
+This is about the *administrator identity* only. It decides who belongs to the tenant and opens no person's User-Key; losing the devices themselves is what recovery contacts (section 12) are for.
+
+### 13.1 The documents
+
+Everything the devices need travels through `userdirectory` as personal documents (section 7.6), sealed to the person alone (`recipients: []`). They use the `wks_` prefix that every server already accepts and are told apart by `type`; `form` is `userdirectory` and each carries `schemaVersion: 1` and `createdAt`.
+
+| `type` | Fields | Meaning |
+|---|---|---|
+| `adminkey` | `adminUsername`, `admin` | The administrator identity (`PrivateUserId`), encrypted with the secret as its password |
+| `adminpart` | `key`, `device`, `label`, `x`, `sealed` | One device's part of the key `key` (a document id): `device` is the fingerprint of its encryption key, `sealed` the part `{ x, y }` encrypted for that key |
+| `adminrequest` | `key`, `reason`, `answerTo` | A device asks the others; `answerTo` is a one-time RSA public key |
+| `adminanswer` | `key`, `request`, `sealed` | The answering device's part, encrypted for `answerTo`, or `null` for a refusal |
+
+Sealing decides who can read, not who wrote. A client therefore counts a document only when its `doc_create` was signed by a device that belonged to the same person at that time. Another member can seal a look-alike to the person; it is ignored.
+
+### 13.2 Parts and the emergency code
+
+The secret is 32 random bytes as 64 hex digits. Each byte is the constant term of a degree-1 polynomial over GF(2^8), as in section 12, but the coefficient is **derived from the secret with HKDF-SHA-256** instead of being random. Whoever holds the secret can thus make a matching part for a device added later without invalidating the parts that exist. One part reveals nothing usable because the secret is random; never split a password this way.
+
+Devices get x-coordinates from 3 to 249, starting from a hash of their fingerprint, so two devices that hand a part to a third at the same moment write the same one. The emergency code `mdb://admin-key/…` carries the parts at 250 and 251 and the administrator's name. It does not contain the identity: on its own, away from the person's devices, it opens nothing.
+
+### 13.3 Opening the key
+
+```ts
+// Once, after a second device was added. Show `emergencyCode` for printing: it cannot be shown again.
+const { docId, emergencyCode } = await tenant.shareAdminKey({ admin, adminPassword });
+// Sync userdirectory, and only then delete the local copy of `admin`.
+
+// Later, on one device:
+const [shared] = await tenant.listSharedAdminKeys();
+const asked = await tenant.requestAdminKeyPart(shared.docId, "Let Ben in");
+// … sync; on another device, after the person agreed there:
+for (const request of await other.listAdminKeyPartRequests()) {
+  await other.answerAdminKeyPartRequest(request.id, true);
+}
+// … sync; back on the first device:
+const answer = await tenant.readAdminKeyPartAnswer(asked);
+if (answer.state === "allowed") {
+  const secret = await tenant.openSharedAdminKey(shared.docId, answer.part);
+  // `shared.admin` with the password `secret` is the administrator. Forget it after a few minutes.
+}
+await tenant.withdrawAdminKeyPartRequest(asked);
+```
+
+With the emergency code, `readAdminEmergencyCode(code).parts[0]` takes the place of `answer.part`, or its `secret` is used directly.
+
+A request waits ten minutes. The answer is encrypted for a key that exists only in the memory of the asking device, because entries stay in the history after a document is deleted: a device that is stolen later must not find a second part there.
+
+### 13.4 Adding and losing devices
+
+- **A device added later** gets its part with `giveAdminKeyPart(docId, secret, fingerprint)` while the key is open. Do this only for a device the person has just added knowingly, never automatically for every device that shows up: whoever steals a device can certify another one with it (section 9.6), and would then have two parts.
+- **A lost device** keeps its part. Remove the device (see section 9.6 if it is the only one on the grant), then call `shareAdminKey` again: it makes a new secret, so every earlier part and emergency code is worthless against the new `adminkey` document. Together with an earlier part, however, the old document in the history can still be opened. If a device *and* another part may be in the wrong hands, replace the administrator key itself.
+- **Rescue devices** (section 12) get no part. They exist to bring the person back, not the administrator.
+
+### 13.5 When the sharing device is revoked
+
+Normally nothing a revoked grant device wrote is read any more. For `wks_` documents that would take the administrator key along with the device that shared it, often the very device that founded the tenant. They are therefore treated like User-Key documents (section 9.3): entries that a trusted witness received while the device was still on the grant stay valid. What the device writes afterwards does not count.
+
+### 13.6 API
+
+| Call | Purpose |
+|---|---|
+| `tenant.shareAdminKey({ admin, adminPassword, devices? })` | New secret, `adminkey` document and one part per own device; replaces an earlier sharing of the same administrator. Returns `docId`, `admin`, `secret`, `emergencyCode`, `holders`. |
+| `tenant.listSharedAdminKeys()` | The person's shared administrators, the newest sharing of each. |
+| `tenant.listAdminKeyPartHolders(docId)` | Devices with a part. |
+| `tenant.giveAdminKeyPart(docId, secret, fingerprint)` | A part for one more own device. |
+| `tenant.getOwnAdminKeyPart(docId)` | This device's part or `null`. |
+| `tenant.openSharedAdminKey(docId, otherPart)` | The secret, checked against the identity. |
+| `tenant.requestAdminKeyPart(docId, reason)` / `readAdminKeyPartAnswer(asked)` / `withdrawAdminKeyPartRequest(asked)` | Ask the other devices; `state` is `waiting`, `allowed`, `refused` or `expired`. |
+| `tenant.listAdminKeyPartRequests()` / `answerAdminKeyPartRequest(id, allow)` | The other side. |
+| `makeAdminKeyParts` / `combineAdminKeyParts` / `createAdminEmergencyCode` / `readAdminEmergencyCode` / `generateAdminKeySecret` | The format on its own. |
+
+Errors are `SharedAdminKeyError` with `code` `no-user-key`, `unknown-key`, `unknown-device`, `wrong-secret`, `no-part`, `no-request` or `too-many-devices`. Covered by `AdminKeyParts.test.ts`.

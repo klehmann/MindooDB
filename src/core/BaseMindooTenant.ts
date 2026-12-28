@@ -50,6 +50,7 @@ import { BaseMindooTenantDirectory } from "./BaseMindooTenantDirectory";
 import { extractRevokedKeyPairs, extractWipeRequestedSigningKeys } from "./accesscontrol/grantKeys";
 import { PaperRescueManager } from "./recovery/PaperRescueDevice";
 import { RecoveryContactsManager, approveOwnRescueDevices } from "./recovery/RecoveryContactsManager";
+import { SHARED_ADMIN_KEY_DOC_ID_PREFIX, SharedAdminKeyManager } from "./recovery/SharedAdminKeyManager";
 import { computeRecoveryProtectionState } from "./recovery/recoveryProtection";
 import { UserKeyManager } from "./userkeys/UserKeyManager";
 import type {
@@ -210,6 +211,7 @@ export class BaseMindooTenant implements MindooTenant {
   private readonly userKeys = new UserKeyManager(this);
   private readonly recoveryContacts = new RecoveryContactsManager(this, this.userKeys);
   private readonly paperRescue = new PaperRescueManager(this, this.userKeys);
+  private readonly sharedAdminKeys = new SharedAdminKeyManager(this, this.userKeys);
   private readonly sealedGenerations = new Map<string, Uint8Array[]>();
   /** Per sealed key id: the bundle of the recipient block last opened. */
   private readonly sealedBlocks = new Map<string, string>();
@@ -661,6 +663,52 @@ export class BaseMindooTenant implements MindooTenant {
 
   async removePaperRescueDevices(): Promise<number> {
     return this.paperRescue.remove();
+  }
+
+  // ==================== Administrator key in parts (docs/userkeys.md §13) ====================
+
+  async shareAdminKey(input: import("./recovery/SharedAdminKeyManager").ShareAdminKeyInput): Promise<import("./recovery/SharedAdminKeyManager").ShareAdminKeyResult> {
+    return this.sharedAdminKeys.share(input);
+  }
+
+  async listSharedAdminKeys(): Promise<import("./recovery/SharedAdminKeyManager").SharedAdminKey[]> {
+    return this.sharedAdminKeys.list();
+  }
+
+  async listAdminKeyPartHolders(docId: string): Promise<import("./recovery/SharedAdminKeyManager").AdminKeyPartHolder[]> {
+    return this.sharedAdminKeys.listHolders(docId);
+  }
+
+  async giveAdminKeyPart(docId: string, secret: string, deviceFingerprint: string): Promise<void> {
+    return this.sharedAdminKeys.givePart(docId, secret, deviceFingerprint);
+  }
+
+  async getOwnAdminKeyPart(docId: string): Promise<import("./recovery/adminKeyParts").AdminKeyPart | null> {
+    return this.sharedAdminKeys.ownPart(docId);
+  }
+
+  async openSharedAdminKey(docId: string, otherPart: import("./recovery/adminKeyParts").AdminKeyPart): Promise<string> {
+    return this.sharedAdminKeys.open(docId, otherPart);
+  }
+
+  async requestAdminKeyPart(docId: string, reason: string): Promise<import("./recovery/SharedAdminKeyManager").PendingAdminKeyRequest> {
+    return this.sharedAdminKeys.request(docId, reason);
+  }
+
+  async listAdminKeyPartRequests(): Promise<import("./recovery/SharedAdminKeyManager").AdminKeyPartRequest[]> {
+    return this.sharedAdminKeys.listRequests();
+  }
+
+  async answerAdminKeyPartRequest(requestId: string, allow: boolean): Promise<void> {
+    return this.sharedAdminKeys.answer(requestId, allow);
+  }
+
+  async readAdminKeyPartAnswer(request: import("./recovery/SharedAdminKeyManager").PendingAdminKeyRequest): Promise<import("./recovery/SharedAdminKeyManager").AdminKeyPartAnswer> {
+    return this.sharedAdminKeys.readAnswer(request);
+  }
+
+  async withdrawAdminKeyPartRequest(request: import("./recovery/SharedAdminKeyManager").PendingAdminKeyRequest): Promise<void> {
+    return this.sharedAdminKeys.withdraw(request);
   }
 
   async reconcileUserKeys(options?: { allowSelfCreate?: boolean }): Promise<UserKeyEnrollmentStatus> {
@@ -1933,7 +1981,9 @@ export class BaseMindooTenant implements MindooTenant {
    *
    * In User-Key documents this also holds for a device the admin has revoked
    * since (docs/userkeys.md §9.3): a replica set up later could not read the
-   * person's key otherwise.
+   * person's key otherwise. The same goes for documents sealed to the person
+   * (`wks_`): an administrator key in parts must outlive the device that
+   * shared it (docs/userkeys.md §13.5).
    */
   private async wasTrustedWhenWitnessed(
     directory: MindooTenantDirectory,
@@ -1949,9 +1999,10 @@ export class BaseMindooTenant implements MindooTenant {
     }
     try {
       const resolved = await directory.resolveSignerToGrant(entry.createdByPublicKey, entry.receivedAt);
-      const inUserKeyDocument =
-        dbId === USER_DIRECTORY_DB_ID && entry.docId.startsWith(USERKEY_DOC_ID_PREFIX);
-      if (!resolved || (resolved.via !== "certificate" && !inUserKeyDocument)) return false;
+      const outlivesDevice =
+        dbId === USER_DIRECTORY_DB_ID &&
+        [USERKEY_DOC_ID_PREFIX, SHARED_ADMIN_KEY_DOC_ID_PREFIX].some((prefix) => entry.docId.startsWith(prefix));
+      if (!resolved || (resolved.via !== "certificate" && !outlivesDevice)) return false;
       const receipt = await new Ed25519WitnessProvider({ subtle: this.cryptoAdapter.getSubtle() })
         .createVerifier()
         .validate(entry, {

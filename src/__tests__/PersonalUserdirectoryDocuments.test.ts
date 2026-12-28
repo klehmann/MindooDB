@@ -2,6 +2,7 @@ import {
   addDevice,
   addPerson,
   makeTenant,
+  revokeDevice,
   syncAll,
   type DeviceHandle,
   type MultiDeviceFixture,
@@ -341,5 +342,22 @@ describe("personal userdirectory documents", () => {
         rejectionClass: "policy",
       },
     ]);
+
+    // Alice loses the desktop that made the documents. They stay hers: the
+    // phone may delete them, here and at the server, and the desktop may not.
+    const { doc: other } = await createWorkspaceDoc(alice1, "from-lost-desktop");
+    await syncAll(fixture, USER_DIRECTORY_DB_ID);
+    await revokeDevice(fixture, alice1.username, alice1.user.userSigningKeyPair.publicKey);
+    await syncAll(fixture, "directory");
+    const phoneDb = await alice2.tenant.openDB(USER_DIRECTORY_DB_ID);
+    await expect(phoneDb.deleteDocument(other.getId())).resolves.toBeUndefined();
+    const [byDesktop, byPhone] = await Promise.all(
+      [alice1, alice2].map((device, i) =>
+        signAs(device, { entryType: "doc_delete", id: `${doc.getId()}_x_lost_${i}`, docId: doc.getId() }),
+      ),
+    );
+    const last = await server.handlePutEntries("token", [byDesktop, byPhone]);
+    expect(last.rejected?.map((r) => r.id)).toEqual([byDesktop.id]);
+    expect(last.receipts.map((r) => r.id)).toEqual([byPhone.id]);
   });
 });

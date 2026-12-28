@@ -1606,6 +1606,19 @@ export class BaseMindooDB implements MindooDB {
     }
   }
 
+  /** Like {@link resolveSignerUsernameHash}, also for a device its person has lost since. */
+  private async resolveCreatorUsernameHash(creatorKey: string): Promise<string | null> {
+    try {
+      const directory = await this.tenant.openDirectory();
+      if (typeof directory.resolveCreatorUsernameHash !== "function") {
+        return this.resolveSignerUsernameHash(creatorKey);
+      }
+      return await directory.resolveCreatorUsernameHash(creatorKey, Number.MAX_SAFE_INTEGER);
+    } catch {
+      return null;
+    }
+  }
+
   private async resolveSignerPublicKey(
     signingKeyPair?: SigningKeyPair,
   ): Promise<string> {
@@ -1800,7 +1813,7 @@ export class BaseMindooDB implements MindooDB {
         if (op === "doc_create") {
           creatorUsernameHash = signerUsernameHash;
         } else if (createInBatch) {
-          creatorUsernameHash = await this.resolveSignerUsernameHash(
+          creatorUsernameHash = await this.resolveCreatorUsernameHash(
             createInBatch.createdByPublicKey,
           );
         } else if (entry.docId) {
@@ -1921,7 +1934,7 @@ export class BaseMindooDB implements MindooDB {
       const metas = await this.scanAllMetadata(this.store, { docId });
       const create = metas.find((meta) => meta.entryType === "doc_create");
       if (create) {
-        hash = await this.ensureSignerUsernameHash(create.createdByPublicKey);
+        hash = await this.resolveCreatorUsernameHash(create.createdByPublicKey);
       }
     } catch {
       hash = null;

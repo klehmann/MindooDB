@@ -1,5 +1,29 @@
 export { splitSecret, combineShares } from "./shamir";
 export {
+  ADMIN_EMERGENCY_CODE_PREFIX,
+  ADMIN_EMERGENCY_CODE_XS,
+  combineAdminKeyParts,
+  createAdminEmergencyCode,
+  generateAdminKeySecret,
+  isAdminKeyPart,
+  makeAdminKeyParts,
+  readAdminEmergencyCode,
+  type AdminKeyPart,
+} from "./adminKeyParts";
+export {
+  ADMIN_KEY_REQUEST_PATIENCE_MS,
+  SHARED_ADMIN_KEY_DOC_ID_PREFIX,
+  SharedAdminKeyError,
+  type AdminKeyPartAnswer,
+  type AdminKeyPartHolder,
+  type AdminKeyPartRequest,
+  type PendingAdminKeyRequest,
+  type ShareAdminKeyInput,
+  type ShareAdminKeyResult,
+  type SharedAdminKey,
+  type SharedAdminKeyErrorCode,
+} from "./SharedAdminKeyManager";
+export {
   generateRescueDevice,
   openRescueDevice,
   rescueDeviceUserId,

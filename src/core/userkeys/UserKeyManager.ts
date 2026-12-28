@@ -345,14 +345,14 @@ export class UserKeyManager {
    * them (see `getRecoveryProtectionState`).
    */
   async listOwnDevicesHoldingUserKey(): Promise<
-    Array<{ fingerprint: string; signingPublicKey: string; label?: string }>
+    Array<{ fingerprint: string; signingPublicKey: string; encryptionPublicKey: string; label?: string }>
   > {
     const resolved = await this.resolveOwnUserKeyDocument();
     if (!resolved) return [];
     const username = (await this.tenant.getCurrentUserId()).username;
     const wrapped = this.wrappedDeviceFingerprints(resolved.payload);
     const subtle = this.tenant.getCryptoAdapter().getSubtle();
-    const out: Array<{ fingerprint: string; signingPublicKey: string; label?: string }> = [];
+    const out: Array<{ fingerprint: string; signingPublicKey: string; encryptionPublicKey: string; label?: string }> = [];
     for (const device of await this.devicesForWrapping(username)) {
       if (device.wipeRequested) continue;
       const fingerprint = await fingerprintEncryptionPublicKey(device.encryptionPublicKey, subtle);
@@ -360,6 +360,7 @@ export class UserKeyManager {
       out.push({
         fingerprint,
         signingPublicKey: device.signingPublicKey,
+        encryptionPublicKey: device.encryptionPublicKey,
         ...(device.label ? { label: device.label } : {}),
       });
     }
