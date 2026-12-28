@@ -753,6 +753,22 @@ class FormulaParser {
           case "t":
             value += "\t";
             break;
+          // The formatter writes strings with JSON.stringify, which also uses these three.
+          case "b":
+            value += "\b";
+            break;
+          case "f":
+            value += "\f";
+            break;
+          case "u": {
+            const digits = this.source.slice(this.index, this.index + 4);
+            if (!/^[0-9a-fA-F]{4}$/.test(digits)) {
+              throw this.error("Expected four hexadecimal digits");
+            }
+            value += String.fromCharCode(Number.parseInt(digits, 16));
+            this.index += 4;
+            break;
+          }
           default:
             value += next;
             break;
@@ -764,7 +780,7 @@ class FormulaParser {
     throw this.error("Unterminated string literal");
   }
 
-  /** Parses an integer or decimal number literal. */
+  /** Parses an integer or decimal number literal, with an exponent as in `1e+21`. */
   private parseNumberLiteral(): number {
     this.skipWhitespace();
     const start = this.index;
@@ -779,6 +795,11 @@ class FormulaParser {
       while (!this.isEof() && /\d/.test(this.source[this.index]!)) {
         this.index += 1;
       }
+    }
+    // The formatter writes very large and very small numbers with an exponent.
+    const exponent = /^[eE][+-]?\d+/.exec(this.source.slice(this.index, this.index + 32));
+    if (exponent) {
+      this.index += exponent[0].length;
     }
     const raw = this.source.slice(start, this.index);
     const parsed = Number(raw);

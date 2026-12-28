@@ -342,4 +342,34 @@ describe("formulaSource", () => {
       'v.decryptJson("contact_encrypted", "", v.field("contact_encrypted_key"))',
     );
   });
+
+  it("reads back every string it writes", () => {
+    const strings = [
+      "\u0000", "\u0001", "\b", "\f", "\u001f", "\t\r\n", 'a "quoted" \\ word', "\\u0041", "\u2028",
+      "Grüße 😀", "\ud83d", "\ude00 alone",
+    ];
+    for (const value of strings) {
+      for (const expression of [{ kind: "literal", value }, { kind: "field", path: `x${value}` }] as const) {
+        const source = formatMindooDBFormulaExpression(expression);
+        expect(parseMindooDBFormulaExpression(source)).toEqual(expression);
+      }
+    }
+    expect(parseMindooDBFormulaExpression(String.raw`"\u0041\u00FC\ud83d\ude00"`)).toEqual({ kind: "literal", value: "Aü😀" });
+  });
+
+  it("reads back every number it writes", () => {
+    const numbers = [1e21, -1e21, 1e-7, -1.5e-7, 1.7976931348623157e308, 5e-324, 123456789012345680000, 0.1, -42];
+    for (const value of numbers) {
+      const expression = { kind: "literal", value } as const;
+      const source = formatMindooDBFormulaExpression(expression);
+      expect(parseMindooDBFormulaExpression(source)).toEqual(expression);
+    }
+    expect(parseMindooDBFormulaExpression("v.number(2E3)")).toEqual({ kind: "literal", value: 2000 });
+  });
+
+  it("rejects incomplete unicode escapes and exponents", () => {
+    for (const source of [String.raw`"\u12"`, String.raw`"\u12g4"`, String.raw`"\u`, "v.number(1e)", "v.number(1e+)", "v.number(1e999)"]) {
+      expect(() => parseMindooDBFormulaExpression(source)).toThrow(MindooDBFormulaSyntaxError);
+    }
+  });
 });
