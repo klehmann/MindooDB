@@ -96,7 +96,7 @@ export class WitnessingInMemoryContentAddressedStore extends InMemoryContentAddr
   }
 
   /**
-   * Strip an entry's `entryVersion` so it looks like a pre-witness LEGACY entry
+   * Strip an entry's `entryVersion` and `metadataSignature` so it looks like a pre-witness LEGACY entry
    * (written before the witness era). A legacy un-witnessed entry resolves its
    * trusted time to its stable `createdAt`, unlike a versioned un-witnessed
    * entry which floats to the provisional `now`. See
@@ -106,6 +106,7 @@ export class WitnessingInMemoryContentAddressedStore extends InMemoryContentAddr
     const meta = this.metaMap().get(entryId);
     if (!meta) throw new Error(`clearEntryVersion: entry ${entryId} not found`);
     delete meta.entryVersion;
+    delete meta.metadataSignature;
     this.invalidateSortCache();
   }
 

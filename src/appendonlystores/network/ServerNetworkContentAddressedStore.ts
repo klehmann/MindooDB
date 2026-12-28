@@ -26,6 +26,8 @@ import {
   isPurgeRequestDocId,
   type BuiltinWriteOp,
 } from "../../core/builtinDbInvariants";
+import { mayCreatePeerDeviceDoc } from "../../core/peerdevices/PeerDeviceDocument";
+import { isVersioned } from "../../core/storeEntryTime";
 import type {
   PutEntriesAck,
   PutRejectionClass,
@@ -1724,8 +1726,8 @@ export class ServerNetworkContentAddressedStore {
       // stable at their `createdAt` (see core/storeEntryTime.ts). Stamping a
       // `receivedAt = now` on them when an old local DB first syncs to a fresh
       // server would collapse every old doc onto "today" and re-introduce the
-      // "access since: today" bug. Only witness-era writers (`entryVersion`
-      // present) are eligible for a receipt.
+      // "access since: today" bug. Only witness-era entries (see `isVersioned`)
+      // are eligible for a receipt.
       //
       // Convergence invariant 3 (peer replication): an entry arriving from a
       // trusted peer usually already carries the receipt of the server that
@@ -1762,7 +1764,7 @@ export class ServerNetworkContentAddressedStore {
         stampedMetadata.push(this.toMetadata(entry));
       } else if (
         this.timestampProvider
-        && entry.entryVersion !== undefined
+        && isVersioned(entry)
         && entry.createdByPublicKey !== this.timestampProvider.issuerPublicKey
       ) {
         const stamp = await this.timestampProvider.stamp(
@@ -2003,6 +2005,9 @@ export class ServerNetworkContentAddressedStore {
     const signerUsernameHash = await resolveHash(entry.createdByPublicKey);
     let creatorUsernameHash: string | null = null;
     if (op === "doc_create") {
+      if (!(await mayCreatePeerDeviceDoc(entry.docId, entry.createdByPublicKey, this.cryptoAdapter.getSubtle()))) {
+        return `Entry ${entry.id} denied by userdirectory invariant: only the device itself can create its peer-device record`;
+      }
       creatorUsernameHash = signerUsernameHash;
     } else {
       let creatorKey = this.personalDocCreatorKeyByDocId.get(entry.docId) ?? null;

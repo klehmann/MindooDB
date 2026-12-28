@@ -22,7 +22,8 @@
  * like. The doc id and payload are therefore claims, not facts.
  * {@link verifyPeerDeviceRecord} only accepts a record when all three hold:
  *
- * 1. the doc id is the fingerprint of the `signingPublicKey` in the payload,
+ * 1. the doc id starts with the fingerprint of the `signingPublicKey` in the
+ *    payload,
  * 2. the `doc_create` entry was signed by exactly that key, and
  * 3. that key is an active (non-revoked) grant in the tenant.
  *
@@ -30,16 +31,18 @@
  * the signing key it names, so nobody can put their own endpoint id under
  * someone else's device.
  *
- * **Known v1 gap — id squatting.** A member can create `dev_<someone else's
- * fingerprint>` before that device does. The squatted record fails step 2 and
- * is discarded, so it cannot impersonate anyone; but the real device then
- * cannot create its own record under that id and stays invisible to the
- * picker. Detect it by the record being present yet unverifiable.
+ * ## When somebody else has taken the id
+ *
+ * Servers refuse a record that another key signed ({@link
+ * mayCreatePeerDeviceDoc}), but an older server may have accepted one. It
+ * fails step 2 and impersonates nobody. The device then writes its record
+ * under `dev_<fingerprint>_<random>`, which counts just the same.
  */
 
 import { DEFAULT_TENANT_KEY_ID } from "../types";
 import type { MindooDB, MindooDoc, SigningKeyPair } from "../types";
-import { fingerprintPublicKeyPem } from "../userkeys/fingerprint";
+import { fingerprintPublicKeyPem, normalizePublicKeyPem } from "../userkeys/fingerprint";
+import { generateObjectId } from "../utils/idGeneration";
 
 export const PEER_DEVICE_DOC_ID_PREFIX = "dev_";
 export const PEER_DEVICE_FORM = "userdirectory";
@@ -100,6 +103,48 @@ export function isPeerDeviceDocId(docId: string): boolean {
   return docId.startsWith(PEER_DEVICE_DOC_ID_PREFIX);
 }
 
+/** Whether `docId` is one of those the device with this fingerprint may use. */
+function belongsToFingerprint(docId: string, signingKeyFingerprint: string): boolean {
+  const own = peerDeviceDocumentId(signingKeyFingerprint);
+  return docId === own || docId.startsWith(`${own}_`);
+}
+
+/**
+ * Whether the key may sign the `doc_create` of this `userdirectory` document:
+ * a peer-device record is only created by the device it is named after. True
+ * for all other documents. Id and signer are readable for a server.
+ */
+export async function mayCreatePeerDeviceDoc(
+  docId: string,
+  signingPublicKey: string,
+  subtle: SubtleCrypto,
+): Promise<boolean> {
+  return (
+    !isPeerDeviceDocId(docId) ||
+    belongsToFingerprint(docId, await fingerprintPublicKeyPem(signingPublicKey, subtle))
+  );
+}
+
+/** The ids of the records this device has made itself, and whether another key made one with the usual id. */
+async function findOwnRecords(
+  db: MindooDB,
+  signingPublicKey: string,
+  usualId: string,
+): Promise<{ own: string[]; isTaken: boolean }> {
+  const own: string[] = [];
+  let isTaken = false;
+  const ids = new Set([usualId, ...(await db.getAllDocumentIds({ idPrefix: usualId }))]);
+  for (const docId of ids) {
+    const creator = await resolveCreateSigner(db, docId);
+    if (creator && normalizePublicKeyPem(creator) === normalizePublicKeyPem(signingPublicKey)) {
+      own.push(docId);
+    } else if (creator && docId === usualId) {
+      isTaken = true;
+    }
+  }
+  return { own, isTaken };
+}
+
 /**
  * Publish (or refresh) this device's record.
  *
@@ -124,7 +169,9 @@ export async function publishPeerDeviceRecord(input: {
   signingKeyPassword?: string;
 }): Promise<MindooDoc> {
   const fingerprint = await fingerprintPublicKeyPem(input.signingPublicKey, input.subtle);
-  const docId = peerDeviceDocumentId(fingerprint);
+  const usualId = peerDeviceDocumentId(fingerprint);
+  const { own, isTaken } = await findOwnRecords(input.db, input.signingPublicKey, usualId);
+  const docId = own[0] ?? (isTaken ? `${usualId}_${generateObjectId()}` : usualId);
   const doc =
     (await input.db.getDocument(docId).catch(() => null)) ??
     (await input.db.createDocument({
@@ -171,10 +218,16 @@ export async function removePeerDeviceRecord(input: {
   subtle: SubtleCrypto;
 }): Promise<void> {
   const fingerprint = await fingerprintPublicKeyPem(input.signingPublicKey, input.subtle);
-  const docId = peerDeviceDocumentId(fingerprint);
-  await input.db.deleteDocument(docId).catch(() => {
-    // Already gone, or never published from this device.
-  });
+  const { own } = await findOwnRecords(
+    input.db,
+    input.signingPublicKey,
+    peerDeviceDocumentId(fingerprint),
+  );
+  for (const docId of own) {
+    await input.db.deleteDocument(docId).catch(() => {
+      // Already gone.
+    });
+  }
 }
 
 /**
@@ -196,17 +249,17 @@ export async function verifyPeerDeviceRecord(input: {
     return null;
   }
 
-  // 1. The id must be the fingerprint of the key the payload names, so a
+  // 1. The id must start with the fingerprint of the key the payload names, so a
   //    record cannot sit under a device id it does not belong to.
   const fingerprint = await fingerprintPublicKeyPem(signingPublicKey, input.subtle);
-  if (peerDeviceDocumentId(fingerprint) !== docId) {
+  if (!belongsToFingerprint(docId, fingerprint)) {
     return null;
   }
 
   // 2. That key must be the one that actually created the document. Without
   //    this, any member could publish a record naming someone else's key.
   const creatorKey = await resolveCreateSigner(input.db, docId);
-  if (!creatorKey || normalizePem(creatorKey) !== normalizePem(signingPublicKey)) {
+  if (!creatorKey || normalizePublicKeyPem(creatorKey) !== normalizePublicKeyPem(signingPublicKey)) {
     return null;
   }
 
@@ -273,9 +326,4 @@ async function resolveCreateSigner(db: MindooDB, docId: string): Promise<string 
   } catch {
     return null;
   }
-}
-
-/** PEM formatting varies by transport; compare the key material, not the wrapping. */
-function normalizePem(pem: string): string {
-  return pem.replace(/\s+/g, "");
 }
