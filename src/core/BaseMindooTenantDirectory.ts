@@ -2057,15 +2057,34 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     }
     // Certified devices (userkeys.md §9.6): compare the persons they act for.
     // The creator is looked up without revocation, like a retired grant device.
-    const creatorHash =
-      grantAtOrBefore(creatorNode, input.creatorSigningKey)?.usernameHash ??
-      (await this.certifiedGrantInNode(creatorNode, input.creatorSigningKey, input.creatorTrustedTime, {
-        enforceRevocation: false,
-      }))?.grant.usernameHash;
+    const creatorHash = await this.creatorHashInNode(creatorNode, input.creatorSigningKey, input.creatorTrustedTime);
     const signerHash = (
       await this.resolveSignerInNode(signerNode, input.signerSigningKey, input.signerTrustedTime)
     )?.grant.usernameHash;
     return !!creatorHash && creatorHash === signerHash;
+  }
+
+  /**
+   * The person who created something with `signingKey`, also when that device
+   * was revoked or its certificate withdrawn since: what a person made stays
+   * theirs. For ownership only; whether a signer may act is decided by
+   * {@link resolveUsernameHashForSigningKey}.
+   */
+  async resolveCreatorUsernameHash(signingKey: string, trustedTime: number): Promise<string | null> {
+    return this.creatorHashInNode(await this.getDirectoryStateAt(trustedTime), signingKey, trustedTime);
+  }
+
+  private async creatorHashInNode(
+    node: DirectoryStateNode,
+    signingKey: string,
+    trustedTime: number,
+  ): Promise<string | null> {
+    return (
+      grantAtOrBefore(node, signingKey)?.usernameHash ??
+      (await this.certifiedGrantInNode(node, signingKey, trustedTime, { enforceRevocation: false }))?.grant
+        .usernameHash ??
+      null
+    );
   }
 
   /**

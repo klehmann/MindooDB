@@ -191,6 +191,8 @@ The setup package is encrypted to the new device. It carries the person's name, 
 
 ### 7.2 The administrator key in two parts
 
+> The parts and the emergency code are also available in MindooDB itself (`tenant.shareAdminKey` and friends, [userkeys.md §13](userkeys.md)): there the parts and the requests travel through `userdirectory`, so any application can use them without a direct connection between the devices.
+
 MindooDB keeps the tenant admin apart from the everyday user (accesscontrol.md), and Haven used to protect the admin identity with a passphrase the person had to keep. The setup choice **Haven keeps it** replaces that passphrase:
 
 - **At setup** the administrator identity is created with a random password that is never shown. The identity's data-encryption key (the internal key behind its unlock wraps) is split with Shamir, threshold 2, over GF(256), and both parts are stored on the device, sealed under the everyday identity. Unlocking the everyday identity unlocks the administrator for the session.

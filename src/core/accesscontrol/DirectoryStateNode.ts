@@ -192,6 +192,10 @@ export function isSamePerson(
  * The grant that contained `signingKey` at `node`, or at the most recent
  * predecessor that still indexed it. Used for creator resolution so a retired
  * creating device can still be attributed to its person.
+ *
+ * A device can be granted and retired at one trusted time, for example when
+ * both changes reach a directory before a witness stamped them. Then no node
+ * ever listed it as active, and the grant that names it as revoked decides.
  */
 export function grantAtOrBefore(
   node: DirectoryStateNode,
@@ -202,6 +206,11 @@ export function grantAtOrBefore(
     const grant = grantForSigningKey(current, signingKey);
     if (grant) return grant;
     current = current.prev;
+  }
+  for (current = node; current; current = current.prev) {
+    for (const grant of current.usersByHash.values()) {
+      if (grant.revokedSigningKeys?.some((key) => signingKeysEqual(key, signingKey))) return grant;
+    }
   }
   return undefined;
 }

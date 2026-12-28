@@ -2026,7 +2026,12 @@ export class ServerNetworkContentAddressedStore {
           this.personalDocCreatorKeyByDocId.set(entry.docId, creatorKey);
         }
       }
-      creatorUsernameHash = await resolveHash(creatorKey);
+      // Not `resolveHash`: a device its person has lost since still made the
+      // document, and the person's other devices may change and delete it.
+      creatorUsernameHash =
+        creatorKey && typeof this.directory.resolveCreatorUsernameHash === "function"
+          ? await this.directory.resolveCreatorUsernameHash(creatorKey, trustedTime)
+          : await resolveHash(creatorKey);
     }
     const decision = evaluateBuiltinWrite({
       dbId: USER_DIRECTORY_DB_ID,

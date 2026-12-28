@@ -37,6 +37,11 @@ function mul(a: number, b: number): number {
   return EXP[LOG[a]! + LOG[b]!]!;
 }
 
+/** Product of two bytes in GF(2^8), for {@link makeAdminKeyParts}. */
+export function multiplyInField(a: number, b: number): number {
+  return mul(a, b);
+}
+
 function div(a: number, b: number): number {
   if (b === 0) throw new Error("division by zero in GF(256)");
   if (a === 0) return 0;

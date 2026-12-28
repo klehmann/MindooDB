@@ -117,7 +117,7 @@ describe("recovery protection state", () => {
 
   it("needs enough reachable contacts and an active rescue device", async () => {
     const base = {
-      userKeys: { listOwnDevicesHoldingUserKey: async () => [{ fingerprint: "a", signingPublicKey: "KEY-A" }] },
+      userKeys: { listOwnDevicesHoldingUserKey: async () => [{ fingerprint: "a", signingPublicKey: "KEY-A", encryptionPublicKey: "ENC-A" }] },
       selfGrant: async () => true,
       paperRecords: async () => [],
       paperStatus: async () => null,
