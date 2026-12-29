@@ -656,6 +656,8 @@ const MAX_QUARANTINE_DOCS = 500;
 interface DeserializedCachedDoc {
   internal: InternalDoc;
   persistedChangeSeq: number;
+  /** The document's `lastModified` in the index that wrote the record (`null`: record of an older version). */
+  persistedIndexLastModified: number | null;
   persistedHeads: string[];
   /** The record chain as read (base + the deltas that applied), for the next delta flush. */
   chain: L2DeltaChain | null;
@@ -1326,6 +1328,15 @@ export class BaseMindooDB implements MindooDB {
   private docStateReplaceAll = true;
   /** A `db-meta` checkpoint may still exist next to the doc-state rows. */
   private docStateLegacyMetaPresent = true;
+  /** Mark of the doc-state metadata last read or written by this instance. */
+  private docStateStamp: string | null = null;
+  /**
+   * How far every row of the doc-state table is known to reach, when another
+   * object of this tenant wrote rows too (`undefined`: only this one did).
+   * Its rows may lack entries this instance has processed, so the persisted
+   * cursor stays there and the next open reads the entries after it again.
+   */
+  private docStateCursorLimit: StoreScanCursor | null | undefined = undefined;
   /**
    * Per-document fingerprint (`changeSeq:automergeHeads`) of the state last
    * written to the L2 cache by {@link flushDirtyDocToCache}. Lets the periodic
@@ -3834,6 +3845,7 @@ export class BaseMindooDB implements MindooDB {
       awaitingWitness: internal.awaitingWitness ?? false,
       witnessed: internal.witnessed ?? false,
       changeSeq,
+      indexLastModified: this.index.get(docId)?.lastModified ?? null,
       automergeHeads,
     };
 
@@ -4222,8 +4234,29 @@ export class BaseMindooDB implements MindooDB {
           }
         }
       }
-      const metaJson = JSON.stringify(this.buildMetadataCheckpoint(true));
+      const meta = this.buildMetadataCheckpoint(true);
+      meta.stamp = generateRandomUuid();
+      if (replaceAll) {
+        this.docStateCursorLimit = undefined;
+      } else {
+        const stored = await table.readMeta(prefix);
+        const other = stored ? (JSON.parse(stored) as Record<string, any>) : null;
+        if (other && (other.stamp ?? null) !== this.docStateStamp) {
+          const theirs = (other.processedEntryCursor ?? null) as StoreScanCursor | null;
+          const limit = this.docStateCursorLimit;
+          if (limit === undefined || (limit && (theirs?.receiptOrder ?? 0) < limit.receiptOrder)) {
+            this.docStateCursorLimit = theirs;
+          }
+        }
+        const limit = this.docStateCursorLimit;
+        const own = meta.processedEntryCursor as StoreScanCursor | null;
+        if (limit !== undefined && own && (limit?.receiptOrder ?? 0) < own.receiptOrder) {
+          meta.processedEntryCursor = limit;
+        }
+      }
+      const metaJson = JSON.stringify(meta);
       await table.write(prefix, { metaJson, upserts, deletes, replaceAll, ...(snapshot ? { snapshot } : {}) });
+      this.docStateStamp = meta.stamp as string;
     } catch (error) {
       // Written again by the next flush.
       for (const docId of dirty) {
@@ -4299,6 +4332,8 @@ export class BaseMindooDB implements MindooDB {
           return false;
         }
         checkpoint = JSON.parse(metaJson);
+        this.docStateStamp = typeof checkpoint.stamp === "string" ? checkpoint.stamp : null;
+        this.docStateCursorLimit = undefined;
         docStateRows =
           (await docStateTable!.readSnapshot?.(prefix)) ??
           (await this.readAllDocStateRows(docStateTable!, prefix));
@@ -4656,6 +4691,10 @@ export class BaseMindooDB implements MindooDB {
               this.forgetL2Record(docId);
               continue;
             }
+            // Of another state than the index has: nothing re-applies entries
+            // before the restored cursor to L1, so the first read decides
+            // (see tryLoadFromL2) which ones the record lacks.
+            if (!this.matchesIndex(deserialized)) continue;
             this.adoptL2Chain(deserialized);
             // Legacy checkpoints lack the per-doc L2 state; the header
             // just read provides it for free.
@@ -4830,6 +4869,8 @@ export class BaseMindooDB implements MindooDB {
       internal,
       persistedChangeSeq:
         typeof header.changeSeq === "number" ? header.changeSeq : 0,
+      persistedIndexLastModified:
+        typeof header.indexLastModified === "number" ? header.indexLastModified : null,
       persistedHeads: Array.isArray(header.automergeHeads)
         ? header.automergeHeads
         : [],
@@ -4844,6 +4885,22 @@ export class BaseMindooDB implements MindooDB {
           }
         : null,
     };
+  }
+
+  /**
+   * Whether an L2 record is of the state the index has. The changeSeq alone
+   * does not tell: several objects of one tenant (each app of a host has its
+   * own) write the same cache, each with its own numbering, so equal numbers
+   * may stand for different states.
+   */
+  private matchesIndex(record: DeserializedCachedDoc): boolean {
+    const entry = this.index.get(record.internal.id);
+    return (
+      entry !== undefined &&
+      entry.changeSeq === record.persistedChangeSeq &&
+      (record.persistedIndexLastModified === null ||
+        entry.lastModified === record.persistedIndexLastModified)
+    );
   }
 
   /**
@@ -6948,8 +7005,21 @@ export class BaseMindooDB implements MindooDB {
                 `Updated index for document ${docId} (lastModified: ${updatedDoc.lastModified}, isDeleted: ${updatedDoc.isDeleted}, awaitingWitness: ${updatedDoc.awaitingWitness ?? false})`,
               );
             } else {
+              // The document has these entries already. Usually the index does
+              // too (its own writes); a state read from the shared cache may be
+              // ahead of it, and then the document has to get into the index
+              // and the changefeed now. An identical state changes nothing.
               this.logger.debug(
-                `Document ${docId} unchanged after applying new entries, skipping index update`,
+                `Document ${docId} unchanged after applying new entries`,
+              );
+              this.updateIndex(
+                docId,
+                cachedDoc.lastModified,
+                cachedDoc.isDeleted,
+                cachedDoc.decryptionKeyId,
+                "visible",
+                cachedDoc.awaitingWitness ?? false,
+                cachedDoc.witnessed ?? false,
               );
             }
           } catch (error) {
@@ -17909,12 +17979,13 @@ export class BaseMindooDB implements MindooDB {
    *    failure, no `cacheManager`, etc.): returns `null`. The caller
    *    falls through to the existing full-materialization path.
    *
-   * 2. **L2 fresh hit** (`persistedChangeSeq === currentChangeSeq`):
+   * 2. **L2 fresh hit** (the record is of the state the index has):
    *    promote the deserialized doc to L1 and return it. No store
    *    traffic, no crypto, no Automerge replay. This is the common case
    *    for warm databases and is what makes view rebuilds fast.
    *
-   * 3. **L2 stale hit** (`persistedChangeSeq < currentChangeSeq`): scan
+   * 3. **L2 stale hit** (the record is of another state, see
+   *    {@link matchesIndex}): scan
    *    the doc's store metadata, identify entries whose `automergeHash`
    *    is *not* already in the persisted doc's history, and re-use the
    *    existing {@link applyNewEntriesToCachedDocument} pipeline to
@@ -18000,12 +18071,11 @@ export class BaseMindooDB implements MindooDB {
       return null;
     }
 
-    const currentChangeSeq = indexEntry.changeSeq;
     // Later flushes of this document append to the record chain just read.
     this.adoptL2Chain(deserialized);
 
     // Fresh hit: index agrees with the persisted state.
-    if (persistedChangeSeq === currentChangeSeq) {
+    if (this.matchesIndex(deserialized)) {
       // Seed the flush-skip fingerprint with the state just read from L2 so
       // the next periodic flush doesn't rewrite an identical record.
       this.rememberL2Record(
@@ -18017,20 +18087,10 @@ export class BaseMindooDB implements MindooDB {
       return internal;
     }
 
-    // L2 newer than index: should not happen in a well-behaved system,
-    // but trust the persisted record and re-mark dirty so the next flush
-    // re-anchors the changeSeq pointer.
-    if (persistedChangeSeq > currentChangeSeq) {
-      this.logger.warn(
-        `L2 record for ${docId} reports changeSeq ${persistedChangeSeq} > index changeSeq ${currentChangeSeq}; trusting L2`,
-      );
-      await this.storeCachedDocument(internal);
-      this.markDocDirty(docId);
-      return internal;
-    }
-
-    // Stale L2. Identify the entries the persisted doc is missing and
-    // apply only those via the standard incremental path.
+    // Another state than the index has: an older one, or one that another
+    // object of this tenant wrote (possibly with a higher number). Identify
+    // the entries the persisted doc is missing and apply only those via the
+    // standard incremental path.
     let allMetadata: StoreEntryMetadata[];
     try {
       allMetadata = await this.scanAllMetadata(this.store, { docId });
