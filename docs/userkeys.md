@@ -1428,7 +1428,7 @@ await certifyDeviceWithRescueDevice({ cryptoAdapter: crypto, recovery, device })
 ```
 
 - **Independent of recovery contacts.** It is a different rescue device with a different secret. Changing contacts does not invalidate the sheet, and a new sheet does not touch the contacts.
-- **One sheet at a time.** The tenant keeps only the public half in a personal document `rpp_…` (tenant `default` key). `createPaperRescueDevice` withdraws every earlier one of the person, so printing a new sheet retires the old one; `removePaperRescueDevices()` retires all.
+- **One sheet at a time.** The tenant keeps only the public half in a personal document `rpp_…` (tenant `default` key). `createPaperRescueDevice` withdraws every earlier one of the person, so printing a new sheet retires the old one; `removePaperRescueDevices()` retires all. That includes a sheet that a device printed which is no longer the person's: its document counts as of the time a trusted witness received it.
 - **A sheet stays valid after use**, like a printout in a drawer. Whoever holds it and its secret can become the person, so a sheet that may have been seen should be replaced by printing a new one.
 - **The restored device is a new device** with its own keys, not a copy of the old one: revoking or wiping one no longer hits the other.
 - Without device self-grant the administrator admits it instead (§12.9).
@@ -1515,12 +1515,15 @@ A request waits ten minutes. The answer is encrypted for a key that exists only 
 ### 13.4 Adding and losing devices
 
 - **A device added later** gets its part with `giveAdminKeyPart(docId, secret, fingerprint)` while the key is open. Do this only for a device the person has just added knowingly, never automatically for every device that shows up: whoever steals a device can certify another one with it (section 9.6), and would then have two parts.
+- **Who gets a part.** Without `devices`, `shareAdminKey` takes every own device, but not blindly: if a device that is no longer the person's had certified one of them, directly or through others, it fails with `doubtful-devices` and lists them, since a thief may have added them. Let the person remove the unknown ones and pass `devices` with the others.
 - **A lost device** keeps its part. Remove the device (see section 9.6 if it is the only one on the grant), then call `shareAdminKey` again: it makes a new secret, so every earlier part and emergency code is worthless against the new `adminkey` document. Together with an earlier part, however, the old document in the history can still be opened. If a device *and* another part may be in the wrong hands, replace the administrator key itself.
 - **Rescue devices** (section 12) get no part. They exist to bring the person back, not the administrator.
 
 ### 13.5 When the sharing device is revoked
 
-Normally nothing a revoked grant device wrote is read any more. For `wks_` documents that would take the administrator key along with the device that shared it, often the very device that founded the tenant. They are therefore treated like User-Key documents (section 9.3): entries that a trusted witness received while the device was still on the grant stay valid. What the device writes afterwards does not count.
+Normally nothing a revoked grant device wrote is read any more. For `wks_` documents that would take the administrator key along with the device that shared it, often the very device that founded the tenant; for `rcv_` and `rpp_` documents (section 12) nobody could see and withdraw the rescue devices any more that a lost device had set up; and for `dcert_` documents (section 9.6) nobody could withdraw a device any more that a lost one had certified, although it still counts. They are therefore treated like User-Key documents (section 9.3): entries that a trusted witness received while the device was still on the grant stay valid. What the device writes afterwards does not count.
+
+Documents of a shared administrator key count only as long as the device that created one is the only author in it. Any device of the person may change them, and a stolen one could otherwise put its own key into the request of another device and receive the answer.
 
 ### 13.6 API
 
@@ -1536,4 +1539,4 @@ Normally nothing a revoked grant device wrote is read any more. For `wks_` docum
 | `tenant.listAdminKeyPartRequests()` / `answerAdminKeyPartRequest(id, allow)` | The other side. |
 | `makeAdminKeyParts` / `combineAdminKeyParts` / `createAdminEmergencyCode` / `readAdminEmergencyCode` / `generateAdminKeySecret` | The format on its own. |
 
-Errors are `SharedAdminKeyError` with `code` `no-user-key`, `unknown-key`, `unknown-device`, `wrong-secret`, `no-part`, `no-request` or `too-many-devices`. Covered by `AdminKeyParts.test.ts`.
+Errors are `SharedAdminKeyError` with `code` `no-user-key`, `unknown-key`, `unknown-device`, `wrong-secret`, `no-part`, `no-request`, `too-many-devices` or `doubtful-devices` (with the `devices` in question). Covered by `AdminKeyParts.test.ts` and `StolenDevice.test.ts`.

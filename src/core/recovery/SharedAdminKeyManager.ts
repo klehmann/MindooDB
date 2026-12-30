@@ -56,12 +56,16 @@ export type SharedAdminKeyErrorCode =
   | "wrong-secret"
   | "no-part"
   | "no-request"
-  | "too-many-devices";
+  | "too-many-devices"
+  /** `share` without `devices`, and a device that was removed since had added some of them. */
+  | "doubtful-devices";
 
 export class SharedAdminKeyError extends Error {
   constructor(
     readonly code: SharedAdminKeyErrorCode,
     message: string,
+    /** The devices in question, for `doubtful-devices`. */
+    readonly devices: Array<{ fingerprint: string; label: string }> = [],
   ) {
     super(message);
     this.name = "SharedAdminKeyError";
@@ -81,7 +85,9 @@ export interface ShareAdminKeyInput {
   adminPassword: string;
   /**
    * Encryption-key fingerprints of the own devices that get a part. Default:
-   * every own device that holds the User-Key, without rescue devices.
+   * every own device that holds the User-Key, without rescue devices. It
+   * fails with `doubtful-devices` if a device that was removed since had added
+   * some of them: a thief may have, so the person has to choose.
    */
   devices?: string[];
 }
@@ -128,6 +134,8 @@ export type AdminKeyPartAnswer =
   /** Nobody answered in time, or the key was shared anew. */
   | { state: "expired" }
   | { state: "allowed"; part: AdminKeyPart };
+
+type OwnDevice = Awaited<ReturnType<UserKeyManager["listOwnDevicesHoldingUserKey"]>>[number];
 
 interface OwnDoc {
   id: string;
@@ -179,7 +187,9 @@ export class SharedAdminKeyManager {
    * Readable documents of one type that a device of this person created,
    * newest first. Sealing says who may read a document, not who wrote it, so
    * the creator is checked. A device counts as it did when it wrote: the
-   * person may have lost it since.
+   * person may have lost it since. A document that another device has changed
+   * does not count: every device of the person may do that, and a stolen one
+   * could put its own key into a request, so that the answer goes to it.
    */
   private async ownDocs(type: string): Promise<OwnDoc[]> {
     const db = await this.userDirectory();
@@ -193,9 +203,12 @@ export class SharedAdminKeyManager {
         const doc = await db.getDocument(id);
         const data = doc.getData();
         if (doc.isDeleted() || data.form !== USERKEY_FORM || data.type !== type) continue;
-        const create = (await db.getStore().findNewEntriesForDoc([], id)).find((m) => m.entryType === "doc_create");
+        const entries = await db.getStore().findNewEntriesForDoc([], id);
+        const create = entries.find((m) => m.entryType === "doc_create");
+        const author = create && normalizePublicKeyPem(create.createdByPublicKey);
         if (
           create &&
+          entries.every((m) => normalizePublicKeyPem(m.createdByPublicKey) === author) &&
           (await directory.isSamePerson!({
             creatorSigningKey: create.createdByPublicKey,
             creatorTrustedTime: entryTrustedTime(create, now),
@@ -261,9 +274,39 @@ export class SharedAdminKeyManager {
     }
   }
 
+  /**
+   * Those that a device added which is none of the person's any more, or that
+   * was itself added like that. The author of the certificate document counts:
+   * what the certificate says about its issuer is only a claim.
+   */
+  private async doubtful(devices: OwnDevice[], all: OwnDevice[]): Promise<OwnDevice[]> {
+    const store = (await this.userDirectory()).getStore();
+    const addedBy = new Map<string, string>();
+    for (const { docId, certificate } of await this.userKeys.listOwnDeviceCertificates()) {
+      const create = (await store.findNewEntriesForDoc([], docId)).find((m) => m.entryType === "doc_create");
+      if (create) {
+        addedBy.set(normalizePublicKeyPem(certificate.deviceSigningPublicKey), normalizePublicKeyPem(create.createdByPublicKey));
+      }
+    }
+    const mine = new Set(all.map((device) => normalizePublicKeyPem(device.signingPublicKey)));
+    const me = normalizePublicKeyPem((await this.tenant.getCurrentUserId()).userSigningPublicKey);
+    return devices.filter((device) => {
+      let at = normalizePublicKeyPem(device.signingPublicKey);
+      const seen = new Set<string>();
+      // It ends at this device, which the person has in hand: a rescue device may have added it that is withdrawn by now.
+      for (let by = addedBy.get(at); at !== me && by && by !== at; by = addedBy.get(at)) {
+        if (!mine.has(by) || seen.has(by)) return true;
+        seen.add(by);
+        at = by;
+      }
+      return false;
+    });
+  }
+
   async share(input: ShareAdminKeyInput): Promise<ShareAdminKeyResult> {
     const crypto = this.tenant.getCryptoAdapter();
-    let devices = await this.userKeys.listOwnDevicesHoldingUserKey();
+    const all = await this.userKeys.listOwnDevicesHoldingUserKey();
+    let devices = all;
     if (input.devices) {
       const unknown = input.devices.find((f) => devices.every((device) => device.fingerprint !== f));
       if (unknown) throw new SharedAdminKeyError("unknown-device", `No own device with the key ${unknown}.`);
@@ -273,6 +316,14 @@ export class SharedAdminKeyManager {
         (await this.tenant.listRescueDeviceSigningKeys()).map((r) => normalizePublicKeyPem(r.signingPublicKey)),
       );
       devices = devices.filter((device) => !rescue.has(normalizePublicKeyPem(device.signingPublicKey)));
+      const doubtful = await this.doubtful(devices, all);
+      if (doubtful.length > 0) {
+        throw new SharedAdminKeyError(
+          "doubtful-devices",
+          `Added by a device that has been removed: ${doubtful.map((d) => d.label ?? d.fingerprint).join(", ")}. Say which devices get a part.`,
+          doubtful.map((d) => ({ fingerprint: d.fingerprint, label: d.label ?? "" })),
+        );
+      }
     }
     const secret = generateAdminKeySecret(crypto);
     const admin = await this.withPassword(input.admin, input.adminPassword, secret);
