@@ -46,9 +46,11 @@ import { DraftFullTextIndex } from "./drafts/DraftFullTextIndex";
 import { getFulltextTable } from "./cache/FulltextTable";
 import { getDocStateTable } from "./cache/DocStateTable";
 import { generateObjectId } from "./utils/idGeneration";
+import { DEVICE_CERT_DOC_ID_PREFIX } from "./userkeys/deviceCertificate";
 import { BaseMindooTenantDirectory } from "./BaseMindooTenantDirectory";
 import { extractRevokedKeyPairs, extractWipeRequestedSigningKeys } from "./accesscontrol/grantKeys";
-import { PaperRescueManager } from "./recovery/PaperRescueDevice";
+import { PAPER_RESCUE_DOC_ID_PREFIX, PaperRescueManager } from "./recovery/PaperRescueDevice";
+import { RECOVERY_CONTACTS_DOC_ID_PREFIX } from "./recovery/RecoveryContactsDocument";
 import { RecoveryContactsManager, approveOwnRescueDevices } from "./recovery/RecoveryContactsManager";
 import { SHARED_ADMIN_KEY_DOC_ID_PREFIX, SharedAdminKeyManager } from "./recovery/SharedAdminKeyManager";
 import { computeRecoveryProtectionState } from "./recovery/recoveryProtection";
@@ -133,6 +135,15 @@ import { namedExport } from "./utils/dynamicImportInterop";
  */
 /** Least time between two uncached lookups of the sealed-block unwrap keys. */
 const FRESH_UNWRAP_KEYS_INTERVAL_MS = 30_000;
+
+/** Documents in `userdirectory` that count although an admin has revoked the device that wrote them. */
+const OUTLIVE_THEIR_DEVICE = [
+  USERKEY_DOC_ID_PREFIX,
+  SHARED_ADMIN_KEY_DOC_ID_PREFIX,
+  RECOVERY_CONTACTS_DOC_ID_PREFIX,
+  PAPER_RESCUE_DOC_ID_PREFIX,
+  DEVICE_CERT_DOC_ID_PREFIX,
+];
 
 export class BaseMindooTenant implements MindooTenant {
   private factory: MindooTenantFactory;
@@ -1983,7 +1994,9 @@ export class BaseMindooTenant implements MindooTenant {
    * since (docs/userkeys.md §9.3): a replica set up later could not read the
    * person's key otherwise. The same goes for documents sealed to the person
    * (`wks_`): an administrator key in parts must outlive the device that
-   * shared it (docs/userkeys.md §13.5).
+   * shared it (docs/userkeys.md §13.5). And for rescue devices (`rcv_`,
+   * `rpp_`) and certificates (`dcert_`): they still count after the device
+   * that made them was removed, so the person has to see them to withdraw them.
    */
   private async wasTrustedWhenWitnessed(
     directory: MindooTenantDirectory,
@@ -2001,7 +2014,7 @@ export class BaseMindooTenant implements MindooTenant {
       const resolved = await directory.resolveSignerToGrant(entry.createdByPublicKey, entry.receivedAt);
       const outlivesDevice =
         dbId === USER_DIRECTORY_DB_ID &&
-        [USERKEY_DOC_ID_PREFIX, SHARED_ADMIN_KEY_DOC_ID_PREFIX].some((prefix) => entry.docId.startsWith(prefix));
+        OUTLIVE_THEIR_DEVICE.some((prefix) => entry.docId.startsWith(prefix));
       if (!resolved || (resolved.via !== "certificate" && !outlivesDevice)) return false;
       const receipt = await new Ed25519WitnessProvider({ subtle: this.cryptoAdapter.getSubtle() })
         .createVerifier()

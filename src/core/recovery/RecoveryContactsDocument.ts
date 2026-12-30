@@ -22,6 +22,7 @@
  * write rule then keeps everybody else from changing it.
  */
 import type { BaseMindooTenantDirectory } from "../BaseMindooTenantDirectory";
+import { entryTrustedTime } from "../storeEntryTime";
 import type { MindooDB, MindooDoc } from "../types";
 import { USERKEY_FORM } from "../userkeys/types";
 import { isRescueDeviceRef, type RescueDeviceRef } from "./rescueApproval";
@@ -89,12 +90,11 @@ export function asRecoveryContactsPayload(data: unknown): RecoveryContactsPayloa
   return d as unknown as RecoveryContactsPayload;
 }
 
-async function resolveCreateSigner(db: MindooDB, docId: string): Promise<string | null> {
+/** Who created a document that this replica can read, and when. Not from the history: that leaves out devices that were lost since. */
+async function resolveCreateSigner(db: MindooDB, docId: string): Promise<{ key: string; at: number } | null> {
   try {
-    // History is ordered causally, so `doc_create` is on the first page.
-    const page = await db.getDocumentHistoryPage(docId, { limit: 10 });
-    const create = page.entries.find((entry) => entry.entryType === "doc_create");
-    return create?.changeCreatedByPublicKey ?? null;
+    const create = (await db.getStore().findNewEntriesForDoc([], docId)).find((m) => m.entryType === "doc_create");
+    return create ? { key: create.createdByPublicKey, at: entryTrustedTime(create, Number.MAX_SAFE_INTEGER) } : null;
   } catch {
     return null;
   }
@@ -124,7 +124,9 @@ export async function verifyRecoveryContactsDoc(input: {
 /**
  * Whether a personal document was created by the person it names: its
  * `doc_create` signer resolves (grant device or certified device) to the grant
- * with `usernameHash`, and `username` hashes to that same value.
+ * with `usernameHash`, and `username` hashes to that same value. A device that
+ * was lost since counts as it did when it wrote: its rescue device still works,
+ * and the person can only withdraw what is found here.
  */
 export async function personalDocBelongsTo(input: {
   db: MindooDB;
@@ -135,7 +137,9 @@ export async function personalDocBelongsTo(input: {
 }): Promise<boolean> {
   const creator = await resolveCreateSigner(input.db, input.docId);
   if (!creator) return false;
-  const resolved = await input.directory.resolveSignerToGrant(creator, Number.MAX_SAFE_INTEGER);
+  const resolved =
+    (await input.directory.resolveSignerToGrant(creator.key, Number.MAX_SAFE_INTEGER)) ??
+    (await input.directory.resolveSignerToGrant(creator.key, creator.at));
   if (!resolved || resolved.grant.usernameHash !== input.usernameHash) return false;
   const candidates = await input.directory.getUsernameHashCandidates(input.username);
   return candidates.includes(input.usernameHash);
