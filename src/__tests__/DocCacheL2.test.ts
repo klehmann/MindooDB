@@ -795,4 +795,28 @@ describe("BaseMindooDB L1/L2 document cache", () => {
       expect((await db.getDocument(id)).getData().n).toBe(0);
     }, 30000);
   });
+
+  it("undeletes many documents after a restart", async () => {
+    const db = await tenant.openDB("bulkundelete", { documentCacheConfig: { maxEntries: 4 } });
+    const ids: string[] = [];
+    for (let i = 0; i < 140; i++) {
+      const doc = await db.createDocument();
+      ids.push(doc.getId());
+      if (i % 20 === 0) {
+        await db.changeDoc(doc, (d: MindooDoc) => {
+          d.getData().n = i;
+        });
+      }
+    }
+    await db.deleteDocuments(ids);
+    await ((tenant as any).cacheManager as CacheManager).flush();
+    simulateRestartWithoutFlush();
+
+    const db2 = await tenant.openDB("bulkundelete", { documentCacheConfig: { maxEntries: 4 } });
+    expect(await db2.getAllDocumentIds()).toHaveLength(0);
+    const result = await db2.undeleteDocuments(ids);
+    expect(result.skipped).toEqual([]);
+    expect((await db2.getAllDocumentIds()).sort()).toEqual([...ids].sort());
+    expect((await db2.getDocument(ids[120])).getData().n).toBe(120);
+  }, 60000);
 });
