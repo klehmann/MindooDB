@@ -13,6 +13,14 @@ export interface VirtualViewUpdateProgress {
   total: number;
   /** Origin of the data provider reporting progress. */
   origin: string;
+  /**
+   * What the run does: `summary`, reading the fields of new and changed
+   * documents; `fulltext`, reading their words for a view with a text
+   * clause; `view`, making the rows.
+   */
+  phase?: "summary" | "fulltext" | "view";
+  /** Origin of the source the run works for, also in the first two phases. */
+  source?: string;
 }
 
 /**
@@ -33,13 +41,22 @@ export interface VirtualViewUpdateOptions {
    */
   applyBatchSize?: number;
   /**
+   * Instead of `applyBatchSize`: batches that take about so many milliseconds,
+   * writing them included. The number of documents follows what the batches
+   * before took, also of earlier runs, so it can be off for the first ones.
+   * With small batches a view kept in SQLite takes longer, since each one is
+   * a commit.
+   */
+  applyBatchMs?: number;
+  /**
    * Called at every batch boundary (and once at the end of the run).
    * Return `false` to stop the update after the current batch; the cursor
    * points at the last applied document, so the next update resumes there.
    */
   onProgress?: (progress: VirtualViewUpdateProgress) => boolean | void;
   /**
-   * Optional abort signal, checked at every batch boundary. Aborting behaves
+   * Optional abort signal, checked at every batch boundary; between batches the
+   * caller's events run, at most every few milliseconds. Aborting behaves
    * like `onProgress` returning `false`: the current batch is applied, then
    * the run stops cleanly.
    */

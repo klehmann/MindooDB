@@ -1,3 +1,4 @@
+import { BatchSize } from "../BatchSize";
 import type { MindooDB, MindooDoc, ProcessChangesCursor } from "../../types";
 import type { LocalCacheStore } from "../../cache/LocalCacheStore";
 import type { CacheManager, ICacheable } from "../../cache/CacheManager";
@@ -67,6 +68,7 @@ const MAX_ATTACHMENT_EXTRACT_BYTES = 16 * 1024 * 1024;
  */
 export class DocumentFullTextIndex implements ICacheable {
   private readonly db: MindooDB;
+  private readonly batch = new BatchSize();
   private config: ResolvedFulltextConfig;
   private configFingerprint: string;
   /**
@@ -490,7 +492,7 @@ export class DocumentFullTextIndex implements ICacheable {
 
     await this.ensureRestored();
 
-    const applyBatchSize = options?.applyBatchSize ?? 100;
+    this.batch.start(options, 100);
     const onProgress = options?.onProgress;
     const signal = options?.signal;
 
@@ -507,7 +509,7 @@ export class DocumentFullTextIndex implements ICacheable {
     // Returns true when the run should stop after the current batch.
     const stopRequested = (): boolean => {
       const callbackStop =
-        onProgress?.({ processed, total, origin: "fulltext" }) === false;
+        onProgress?.({ processed, total, origin: "fulltext", phase: "fulltext" }) === false;
       return callbackStop || signal?.aborted === true;
     };
 
@@ -523,12 +525,14 @@ export class DocumentFullTextIndex implements ICacheable {
       processed++;
       processedInBatch++;
 
-      if (processedInBatch >= applyBatchSize) {
+      if (processedInBatch >= this.batch.size) {
         processedInBatch = 0;
         this.cacheManager?.markDirty();
+        this.batch.applied();
         if (stopRequested()) {
           return;
         }
+        this.batch.next();
       }
       if (!wantsFulltextIndex(this.config)) {
         // A dbsetup change in the feed disabled the index: stop consuming.
@@ -557,12 +561,14 @@ export class DocumentFullTextIndex implements ICacheable {
         processed++;
         processedInBatch++;
 
-        if (processedInBatch >= applyBatchSize) {
+        if (processedInBatch >= this.batch.size) {
           processedInBatch = 0;
           this.cacheManager?.markDirty();
+          this.batch.applied();
           if (stopRequested()) {
             return;
           }
+          this.batch.next();
         }
         if (!wantsFulltextIndex(this.config)) {
           return;
@@ -577,7 +583,7 @@ export class DocumentFullTextIndex implements ICacheable {
 
     this.cacheManager?.markDirty();
     if (onProgress) {
-      onProgress({ processed, total, origin: "fulltext" });
+      onProgress({ processed, total, origin: "fulltext", phase: "fulltext" });
     }
   }
 

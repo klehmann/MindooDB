@@ -509,8 +509,7 @@ export class VirtualView {
     this.sqlChain = this.sqlChain.then(async () => {
       if (this.sqlError) return;
       try {
-        await index.applyChanges(batch);
-        await index.writeState(state);
+        await index.applyChanges({ ...batch, state });
         this.lastIndexUpdateTime = Date.now();
         for (const listener of this.updateListeners) {
           try {

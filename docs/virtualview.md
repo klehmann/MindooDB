@@ -640,7 +640,7 @@ await view.update({
 
   // Called at every batch boundary and once at the end of the run.
   // Return false to stop cleanly after the current batch.
-  onProgress: ({ processed, total, origin }) => {
+  onProgress: ({ processed, total, origin, phase }) => {
     progressDialog.update(processed, total);
     return !progressDialog.cancelRequested;
   },
@@ -656,12 +656,15 @@ Key behaviors:
 - **Interruption is always clean**: the current batch is applied to the view before the run stops, so the view state and the provider cursor stay consistent. Nothing is half-applied.
 - **Resumption is automatic**: the provider cursor points at the last applied document, so the next `update()` call continues exactly where the interrupted run stopped — no work is repeated. This also holds across app restarts when the provider state is persisted via `exportCacheState()` / `importCacheState()` (which the view cache does automatically).
 
+Instead of `applyBatchSize`, `applyBatchMs` asks for batches that take about so many milliseconds, writing them included. The number of documents follows from the batches before, so the first ones can be off. For a view kept in SQLite each batch is a commit: very short batches make the whole run longer.
+
 `countChangesSince(cursor)` is also available directly on the database for building "N documents pending" indicators before starting an update.
 
-Views on the summary buffer (the default for `withDB`) run in two phases, and both report progress and can be stopped:
+`phase` names what the run does: `summary`, `fulltext` or `view`. Views on the summary buffer (the default for `withDB`) go through these phases, and all report progress and can be stopped:
 
 1. The summary buffer reads the changefeed: progress comes with `origin: "summary"`.
-2. The view turns summary entries into rows: progress comes with the provider's origin, `total` being the entries to evaluate. Entries are evaluated in write order, and after each batch the provider's position moves to the last entry, so a stopped run (or a restart, when the view is cached or kept in SQLite) continues with the entries not evaluated yet. Without `applyBatchSize`, this phase uses batches of 2,000 entries. Runs driven by a folder filter or by changed full-text matches stay one batch.
+2. For a view with a text clause the full-text index follows: progress comes with `origin: "fulltext"`.
+3. The view turns summary entries into rows: progress comes with the provider's origin, `total` being the entries to evaluate. Entries are evaluated in write order, and after each batch the provider's position moves to the last entry, so a stopped run (or a restart, when the view is cached or kept in SQLite) continues with the entries not evaluated yet. Without `applyBatchSize`, this phase uses batches of 2,000 entries. Runs driven by a folder filter, by changed folders or by changed full-text matches have no such order. They remember the documents that are left instead, so they can be stopped as well; their batches have at least a twentieth of the documents.
 
 ### Live Views (`bindTo` / `onDidUpdate`)
 

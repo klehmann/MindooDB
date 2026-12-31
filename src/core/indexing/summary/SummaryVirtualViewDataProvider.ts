@@ -1,3 +1,4 @@
+import { BatchSize } from "../BatchSize";
 import type { ProcessChangesCursor } from "../../types";
 import type { IVirtualViewDataProvider, VirtualViewUpdateOptions } from "../virtualviews/IVirtualViewDataProvider";
 import type { VirtualView } from "../virtualviews/VirtualView";
@@ -30,6 +31,8 @@ import { matchesAnyDocIdPrefix, normalizeDocIdPrefixes, sameIdPrefixes } from ".
  * in SQLite.
  */
 const DEFAULT_ROW_BATCH = 2000;
+/** With a signal, the caller's events run after so many milliseconds of evaluating entries. */
+const PAUSE_AFTER_MS = 10;
 
 export interface SummaryVirtualViewDataProviderOptions {
   /** Unique origin identifier for this data provider */
@@ -122,6 +125,12 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
   private pendingFilingDocIds: Set<string> = new Set();
   /** Re-evaluate everything on the next update (first build, log overflow). */
   private pendingFilingAll: boolean = false;
+  /**
+   * What a run that is not in write order has left (see update). Kept with
+   * the pending filing documents, so an interrupted run goes on with them.
+   */
+  private unfinished: Set<string> | null = null;
+  private readonly batch = new BatchSize();
 
   constructor(options: SummaryVirtualViewDataProviderOptions) {
     this.origin = options.origin;
@@ -259,18 +268,17 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     // (changefeed consumption) honors the caller's progress/cancel options.
     let stopped = false;
     const onProgress = options?.onProgress;
-    await this.summary.update(
-      onProgress
-        ? {
-            ...options,
-            onProgress: (progress) => {
-              const result = onProgress(progress);
-              if (result === false) stopped = true;
-              return result;
-            },
-          }
-        : options,
-    );
+    const noting: VirtualViewUpdateOptions | undefined = onProgress
+      ? {
+          ...options,
+          onProgress: (progress) => {
+            const result = onProgress({ ...progress, source: this.origin });
+            if (result === false) stopped = true;
+            return result;
+          },
+        }
+      : options;
+    await this.summary.update(noting);
     // A summary restored from its table keeps the rows there: runs read the
     // rows they need (the changes, or every row page by page on a full run)
     // instead of loading all of them. Runs driven by a folder look entries
@@ -291,8 +299,8 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     let textScoresRaw: Map<string, number> | null = null;
     let flippedTextMatches: Set<string> | null = null;
     if (this.text) {
-      await this.text.index.update(options);
-      if (options?.signal?.aborted) {
+      await this.text.index.update(noting);
+      if (stopped || options?.signal?.aborted) {
         return;
       }
       if (!this.text.index.isEnabled()) {
@@ -393,40 +401,64 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     // after each batch the applied position is the last entry's sequence,
     // so an interrupted run (or a restart) continues with the entries
     // written after it, as an incremental run. Runs driven by a folder or
-    // with forced documents stay one batch.
+    // with forced documents have no such order: they are applied as of the
+    // position of this run, and what is left of them is re-checked by the
+    // next run like documents whose folders changed.
     const ordered = forced.size === 0 && !this.drivingFolderJoin() ? await this.entriesInWriteOrder(delta) : null;
     if (!ordered && !delta && fromTable) {
       // Every entry, but not in write order (rows of an older version).
       await this.summary.ensureAllEntries?.();
     }
-    const candidates: Iterable<DocumentSummaryEntry> | AsyncIterable<DocumentSummaryEntry> =
-      ordered?.entries ?? this.candidateEntries(forced, delta, entryOf);
-    const batchSize = ordered ? Math.max(1, options?.applyBatchSize ?? DEFAULT_ROW_BATCH) : Infinity;
-    const total = ordered ? ordered.total : 0;
+    const unordered = ordered ? null : [...this.candidateEntries(forced, delta, entryOf)];
+    const candidates: Iterable<DocumentSummaryEntry> | AsyncIterable<DocumentSummaryEntry> = ordered?.entries ?? unordered!;
+    const total = ordered ? ordered.total : unordered!.length;
+    // What is left is written with every batch: not too often for many.
+    const atLeast = unordered ? Math.ceil(total / 20) : 1;
+    this.batch.start(options, DEFAULT_ROW_BATCH, atLeast);
     let processed = 0;
     let inBatch = 0;
+    let lastPause = Date.now();
 
-    for await (const entry of candidates) {
-      this.evaluateEntry(entry, change, columns, textScores, textScoresRaw);
-      processed++;
-      if (++inBatch < batchSize || processed === total) continue;
-      // Batch boundary: apply, checkpoint, report, maybe stop.
-      inBatch = 0;
-      this.appliedPosition = { generation: position.generation, seq: entry.updateSeq! };
-      if (change.hasChanges()) view.applyChanges(change);
-      change = new VirtualViewDataChange(this.origin);
-      // Let SQLite writes keep pace (and the caller's events run).
-      try {
-        await view.sqlSettled();
-      } catch (error) {
-        // A batch was not written: start over on the next run.
-        this.appliedPosition = null;
-        throw error;
+    try {
+      for await (const entry of candidates) {
+        this.evaluateEntry(entry, change, columns, textScores, textScoresRaw);
+        processed++;
+        if (++inBatch < this.batch.size || processed === total) continue;
+        // Batch boundary: apply, checkpoint, report, maybe stop.
+        inBatch = 0;
+        if (unordered) {
+          this.appliedPosition = position;
+          this.unfinished = new Set(unordered.slice(processed).map((left) => left.docId));
+        } else {
+          this.appliedPosition = { generation: position.generation, seq: entry.updateSeq! };
+        }
+        if (change.hasChanges()) view.applyChanges(change);
+        change = new VirtualViewDataChange(this.origin);
+        // Let SQLite writes keep pace (and the caller's events run).
+        try {
+          await view.sqlSettled();
+        } catch (error) {
+          // A batch was not written: start over on the next run.
+          this.appliedPosition = null;
+          throw error;
+        }
+        this.batch.applied(atLeast);
+        if (options?.signal && Date.now() - lastPause > PAUSE_AFTER_MS) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          lastPause = Date.now();
+        }
+        if (onProgress?.({ processed, total, origin: this.origin, phase: "view", source: this.origin }) === false || options?.signal?.aborted) {
+          // What is left is evaluated with the scores of the next run, and
+          // what was applied is compared with these.
+          this.lastTextScores = textScores;
+          return;
+        }
+        this.batch.next();
       }
-      if (options?.signal) await new Promise((resolve) => setTimeout(resolve, 0));
-      if (onProgress?.({ processed, total, origin: this.origin }) === false || options?.signal?.aborted) {
-        return;
-      }
+      this.unfinished = null;
+    } finally {
+      for (const docId of this.unfinished ?? []) this.pendingFilingDocIds.add(docId);
+      this.unfinished = null;
     }
 
     this.appliedPosition = position;
@@ -434,7 +466,7 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     if (change.hasChanges()) {
       view.applyChanges(change);
     }
-    if (ordered && onProgress) onProgress({ processed, total, origin: this.origin });
+    onProgress?.({ processed, total, origin: this.origin, phase: "view", source: this.origin });
   }
 
   /** The folder join when a folder drives the candidates (see candidateEntries), else `null`. */
@@ -567,6 +599,7 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     this.lastTextScores = null;
     this.pendingFilingAll = false;
     this.pendingFilingDocIds.clear();
+    this.unfinished = null;
   }
 
   // ---------------------------------------------------------------------------
@@ -575,12 +608,13 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
   // ---------------------------------------------------------------------------
 
   exportCacheState(): unknown {
+    const pending = new Set([...this.pendingFilingDocIds, ...(this.unfinished ?? [])]);
     return {
       appliedPosition: this.appliedPosition,
       knownDocIds: Array.from(this.knownDocIds),
       idPrefixes: this.idPrefixes,
       pendingFilingAll: this.pendingFilingAll || undefined,
-      pendingFilingDocIds: this.pendingFilingDocIds.size > 0 ? Array.from(this.pendingFilingDocIds) : undefined,
+      pendingFilingDocIds: pending.size > 0 ? Array.from(pending) : undefined,
     };
   }
 
