@@ -1,5 +1,5 @@
 import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
-import { listCacheIds, type LocalCacheStore } from "./LocalCacheStore";
+import { listCacheIds, putCacheRecords, type LocalCacheRecord, type LocalCacheStore } from "./LocalCacheStore";
 import { migrateSchema } from "../appendonlystores/sqlite/sqliteSchema";
 import { getDocStateTable } from "./DocStateTable";
 import { summaryFieldPathLiteral, type DocumentSummaryEntry } from "../indexing/summary/types";
@@ -180,6 +180,7 @@ export function withSummaryTable(store: LocalCacheStore, table: SummaryTable): S
     get: (type, id) => store.get(type, id),
     getMany: (type, ids) => store.getMany(type, ids),
     put: (type, id, value) => store.put(type, id, value),
+    putMany: (records: LocalCacheRecord[]) => putCacheRecords(store, records),
     delete: (type, id) => store.delete(type, id),
     list: (type) => store.list(type),
     listPrefix: (type: string, prefix: string) => listCacheIds(store, type, prefix),

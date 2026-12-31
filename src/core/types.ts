@@ -2709,6 +2709,33 @@ export interface PatchOptions {
   attribution?: ChangeAttributionInput;
 }
 
+/** Options accepted by `MindooDB.changeDocs()`. */
+export interface BulkChangeOptions extends ChangeOptions {
+  /**
+   * Most changes written at once (default 200). A part is also written early
+   * when its changes reach 4 MiB. Each part is written completely or not at
+   * all.
+   */
+  batchSize?: number;
+}
+
+/** Options accepted by `MindooDB.undeleteDocuments()`. */
+export interface BulkUndeleteOptions extends UndeleteOptions, Pick<BulkChangeOptions, "batchSize"> {}
+
+/**
+ * Result of `MindooDB.changeDocs()`, `applyDocumentUpdates()` and
+ * `undeleteDocuments()`.
+ */
+export interface BulkChangeResult {
+  /** Ids of the changed documents, without repetition. */
+  changed: string[];
+  /**
+   * Ids left alone because the document is missing, deleted (for an undelete:
+   * not deleted) or not readable.
+   */
+  skipped: string[];
+}
+
 /**
  * A MindooDoc is a document that is stored in the MindooDB.
  * It's a wrapper around the Automerge document.
@@ -6647,6 +6674,18 @@ export interface MindooDB {
   undeleteDocument(docId: string, options?: UndeleteOptions): Promise<void>;
 
   /**
+   * Undelete many documents with few store writes.
+   *
+   * Every document gets the same entry as with its own `undeleteDocument()`,
+   * after the same checks. The entries are written in parts and reported like
+   * those of {@link changeDocs}. Documents that are missing, purged, not
+   * deleted or not readable are skipped and listed.
+   *
+   * @param docIds IDs of the documents to bring back.
+   */
+  undeleteDocuments(docIds: string[], options?: BulkUndeleteOptions): Promise<BulkChangeResult>;
+
+  /**
    * Change a document. This internally produces a binary Automerge change
    * to the underlying Automerge document, signs it with the current user's signing key,
    * optionally encrypts it with the appropriate encryption key, and appends it to the attached AppendOnlyStore.
@@ -6670,6 +6709,35 @@ export interface MindooDB {
     changeFunc: (doc: MindooDoc) => void | Promise<void>,
     options?: ChangeOptions
   ): Promise<void>;
+
+  /**
+   * Change many documents with few writes.
+   *
+   * Every document gets the same entry, signature, attribution and history as
+   * with its own `changeDoc()`. The changes are written in parts (see
+   * {@link BulkChangeOptions.batchSize}), each with one `putEntries()` call,
+   * one cache write and one change event.
+   *
+   * - All checks of a part run before anything of it is written; a denied
+   *   document or a throwing callback rejects the whole part.
+   * - If the first part fails, its error is thrown as it is and nothing is
+   *   changed. If a later one fails, a `BulkChangeError` names the documents
+   *   that are already changed.
+   * - Missing, deleted and unreadable documents are skipped and reported.
+   * - A document changed elsewhere in the meantime keeps both changes.
+   *
+   * Callbacks of different documents may overlap when they are asynchronous.
+   * An id that occurs twice is changed twice, in the given order.
+   *
+   * @param docIds IDs of the documents to change.
+   * @param changeFunc Changes one document, like the callback of `changeDoc()`;
+   *   `index` is the position in `docIds`.
+   */
+  changeDocs(
+    docIds: string[],
+    changeFunc: (doc: MindooDoc, index: number) => void | Promise<void>,
+    options?: BulkChangeOptions
+  ): Promise<BulkChangeResult>;
 
   /**
    * Predict whether a `createDocument` with these options would be allowed by
@@ -6874,6 +6942,15 @@ export interface MindooDB {
    * creates.
    */
   applyDocumentUpdate(doc: MindooDoc, update: MindooDocumentUpdate, options?: PatchOptions): Promise<MindooJsonPatchResult>;
+
+  /**
+   * {@link applyDocumentUpdate} for many documents with few writes, written in
+   * parts and reported like {@link changeDocs}.
+   */
+  applyDocumentUpdates(
+    updates: Array<{ docId: string; update: MindooDocumentUpdate }>,
+    options?: PatchOptions & Pick<BulkChangeOptions, "batchSize">
+  ): Promise<BulkChangeResult>;
 
   /**
    * Read the current Automerge rich-text spans from a document path.

@@ -454,6 +454,33 @@ describe("SqliteLocalCacheStore", () => {
     expect(text(await store.get("vv", "a"))).toBe("other type");
   });
 
+  it("putMany writes and overwrites across batches, also through encryption", async () => {
+    const records = Array.from({ length: 250 }, (_, n) => ({ type: n % 2 ? "doc" : "vv", id: `d${n}`, value: bytes(`v${n}`) }));
+    await store.put("doc", "d1", bytes("old"));
+    await store.putMany!(records);
+    await store.putMany!([]);
+    for (const { type, id, value } of records) expect(text(await store.get(type, id))).toBe(text(value));
+    expect(await store.get("vv", "d1")).toBeNull();
+
+    const encrypted = new EncryptedLocalCacheStore(store, "password", new NodeCryptoAdapter());
+    await encrypted.putMany!(records.map((record) => ({ ...record, id: `e${record.id}` })));
+    expect(text(await encrypted.get("doc", "ed1"))).toBe("v1");
+    expect(text(await store.get("doc", "ed1"))).not.toBe("v1");
+  });
+
+  it("wrappers with extra tables pass putMany on", async () => {
+    const { withDocStateTable } = require("../core/cache/DocStateTable");
+    const { withSummaryTable } = require("../core/cache/SummaryTable");
+    const { withFulltextTable } = require("../core/cache/FulltextTable");
+    const { withHistoryTable } = require("../core/history/HistoryTable");
+    const putMany = jest.spyOn(store, "putMany" as any);
+    const wrapped = [withDocStateTable, withSummaryTable, withFulltextTable, withHistoryTable]
+      .reduce((inner, wrap) => wrap(inner, {}), store) as LocalCacheStore;
+    await wrapped.putMany!([{ type: "doc", id: "a", value: bytes("1") }, { type: "doc", id: "b", value: bytes("2") }]);
+    expect(putMany).toHaveBeenCalledTimes(1);
+    expect(text(await store.get("doc", "b"))).toBe("2");
+  });
+
   it("getMany keeps the input order across batches, with nulls for misses", async () => {
     for (const id of ["a", "b", "c", "d"]) await store.put("doc", id, bytes(id));
     const values = await store.getMany("doc", ["d", "x", "a", "c", "a"]);

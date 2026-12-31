@@ -1,4 +1,4 @@
-import type { LocalCacheStore } from "../../core/cache/LocalCacheStore";
+import type { LocalCacheRecord, LocalCacheStore } from "../../core/cache/LocalCacheStore";
 import { isIndexedDBConnectionLostError } from "../appendonlystores/IndexedDBContentAddressedStore";
 
 const STORE_NAME = "kv";
@@ -256,6 +256,29 @@ export class IndexedDBLocalCacheStore implements LocalCacheStore {
     store.put(nextValue, key);
     await writeStoredBytesValue(sizeMetaStore, Math.max(0, nextTotalBytes));
     await transactionToPromise(tx);
+    });
+  }
+
+  async putMany(records: LocalCacheRecord[]): Promise<void> {
+    if (records.length === 0) return;
+    return this.runWithReconnect(async () => {
+      const db = await this.getDb();
+      const tx = db.transaction([STORE_NAME, SIZE_META_STORE], "readwrite");
+      const store = tx.objectStore(STORE_NAME);
+      const sizeMetaStore = tx.objectStore(SIZE_META_STORE);
+      // The last of several records with the same key wins.
+      const values = new Map(records.map(({ type, id, value }) => [this.toKey(type, id), value.slice().buffer]));
+      const existing = await Promise.all(
+        [...values.keys()].map((key) => requestToPromise(store.get(key)) as Promise<ArrayBuffer | undefined>),
+      );
+      let totalBytes = (await readStoredBytesValue(sizeMetaStore)) ?? 0;
+      for (const value of existing) totalBytes -= getPayloadBytes(value ?? new ArrayBuffer(0));
+      for (const [key, value] of values) {
+        totalBytes += value.byteLength;
+        store.put(value, key);
+      }
+      await writeStoredBytesValue(sizeMetaStore, Math.max(0, totalBytes));
+      await transactionToPromise(tx);
     });
   }
 

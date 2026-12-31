@@ -363,6 +363,20 @@ describe("IndexedDB browser store byte counters", () => {
     expect(await readLocalCacheStoreBytes(dbName)).toBe(0);
   });
 
+  it("writes several cache records in one transaction and keeps the byte count", async () => {
+    const store = new IndexedDBLocalCacheStore("cache-bytes-many");
+    await store.put("doc", "a", new Uint8Array([1, 2, 3]));
+    await store.putMany([
+      { type: "doc", id: "a", value: new Uint8Array([4]) },
+      { type: "doc", id: "b", value: new Uint8Array([5, 6]) },
+      { type: "vv", id: "b", value: new Uint8Array([7]) },
+      { type: "doc", id: "b", value: new Uint8Array([8, 9, 10]) },
+    ]);
+    expect(await store.getStoredBytes()).toBe(5);
+    expect(await store.getMany("doc", ["a", "b"])).toEqual([new Uint8Array([4]), new Uint8Array([8, 9, 10])]);
+    expect(await store.get("vv", "b")).toEqual(new Uint8Array([7]));
+  });
+
   it("backfills missing cache counters while the reader helper stays read-only", async () => {
     const dbName = "cache-bytes-backfill";
     const store = new IndexedDBLocalCacheStore(dbName);

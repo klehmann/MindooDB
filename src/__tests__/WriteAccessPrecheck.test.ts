@@ -14,6 +14,7 @@ import {
 } from "../core/types";
 import { KeyBag } from "../core/keys/KeyBag";
 import { AccessDeniedError } from "../core/accesscontrol/AccessDeniedError";
+import { BulkChangeError } from "../core/errors";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 
 /**
@@ -209,6 +210,72 @@ describe("client write-policy prechecks (§9)", () => {
     );
     const after = await crm.getDocument(docId);
     expect(after!.getData().rev).toBe(3);
+  }, 90000);
+
+  it("changeDocs and applyDocumentUpdates check every document before writing any", async () => {
+    const crm = await writerTenant.openDB("crm");
+    const alice = { signingKeyPair: aliceSigning, signingKeyPassword: alicePassword };
+    const ids: string[] = [];
+    for (let n = 0; n < 4; n++) {
+      // The third document has no editor, so nobody may change it.
+      const doc = await crm.createDocument({
+        ...alice,
+        bypassAccessControlPrecheck: true,
+        initialValues: { form: "CRMContact", myeditors: n === 2 ? [] : [aliceUsername], rev: 1 },
+      });
+      ids.push(doc.getId());
+    }
+    const revs = () => Promise.all(ids.map(async (id) => (await crm.getDocument(id)).getData().rev));
+    const change = (list: string[], batchSize?: number) =>
+      crm.changeDocs(list, (d) => { d.getData().rev = 2; }, { ...alice, batchSize });
+
+    await expect(change(ids)).rejects.toBeInstanceOf(AccessDeniedError);
+    expect(await revs()).toEqual([1, 1, 1, 1]);
+    await expect(crm.applyDocumentUpdates(ids.map((docId) => ({ docId, update: { set: { rev: 9 } } }))))
+      .rejects.toBeInstanceOf(AccessDeniedError);
+    expect(await revs()).toEqual([1, 1, 1, 1]);
+
+    // In a later part: the first part stays, the denied one leaves nothing.
+    const error = await change(ids, 2).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(BulkChangeError);
+    expect((error as BulkChangeError).changed).toEqual(ids.slice(0, 2));
+    expect((error as BulkChangeError).cause).toBeInstanceOf(AccessDeniedError);
+    expect(await revs()).toEqual([2, 2, 1, 1]);
+
+    // The before-state of a repeated id is the one its earlier change left.
+    await expect(crm.changeDocs([ids[3], ids[3]], (d) => { d.getData().myeditors = []; }, alice))
+      .rejects.toBeInstanceOf(AccessDeniedError);
+    expect((await change([ids[0], ids[1], ids[3]])).changed).toEqual([ids[0], ids[1], ids[3]]);
+  }, 90000);
+
+  it("undeleteDocuments checks every document before writing any", async () => {
+    const crm = await writerTenant.openDB("crm");
+    const alice = { signingKeyPair: aliceSigning, signingKeyPassword: alicePassword };
+    const bob = { signingKeyPair: bobSigning, signingKeyPassword: bobPassword };
+    const ids: string[] = [];
+    for (let n = 0; n < 4; n++) {
+      const doc = await crm.createDocument({
+        ...(n === 2 ? bob : alice),
+        bypassAccessControlPrecheck: true,
+        initialValues: { form: "CRMContact", myeditors: [aliceUsername] },
+      });
+      ids.push(doc.getId());
+    }
+    for (const [n, id] of ids.entries()) {
+      await crm.deleteDocument(id, { ...(n === 2 ? bob : alice), bypassAccessControlPrecheck: true });
+    }
+    const deleted = async () => ids.filter((id) => !live.includes(id));
+    let live: string[] = await crm.getAllDocumentIds();
+    expect(await deleted()).toEqual(ids);
+    // Only the author may undelete, and the third one is Bob's.
+    await expect(crm.undeleteDocuments(ids, alice)).rejects.toBeInstanceOf(AccessDeniedError);
+    live = await crm.getAllDocumentIds();
+    expect(await deleted()).toEqual(ids);
+    const error = await crm.undeleteDocuments(ids, { ...alice, batchSize: 2 }).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(BulkChangeError);
+    expect((error as BulkChangeError).changed).toEqual(ids.slice(0, 2));
+    live = await crm.getAllDocumentIds();
+    expect(await deleted()).toEqual(ids.slice(2));
   }, 90000);
 
   it("takes the Tier 2 before-state from the change, not from the mutable document cache", async () => {

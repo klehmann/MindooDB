@@ -10,7 +10,7 @@
  */
 import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
 import { migrateSchema } from "../appendonlystores/sqlite/sqliteSchema";
-import { listCacheIds, type LocalCacheStore } from "../cache/LocalCacheStore";
+import { listCacheIds, putCacheRecords, type LocalCacheRecord, type LocalCacheStore } from "../cache/LocalCacheStore";
 import { canonicalJson } from "../query/compareAt";
 import type { HistoryAgent, HistoryDocument, HistoryRunRecord, HistoryVersion } from "./types";
 
@@ -173,6 +173,7 @@ export function withHistoryTable(store: LocalCacheStore, table: HistoryTable): H
     get: (type, id) => store.get(type, id),
     getMany: (type, ids) => store.getMany(type, ids),
     put: (type, id, value) => store.put(type, id, value),
+    putMany: (records: LocalCacheRecord[]) => putCacheRecords(store, records),
     delete: (type, id) => store.delete(type, id),
     list: (type) => store.list(type),
     listPrefix: (type: string, prefix: string) => listCacheIds(store, type, prefix),

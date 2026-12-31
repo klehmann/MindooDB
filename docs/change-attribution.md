@@ -53,10 +53,10 @@ await db.undeleteDocument(doc.getId(), { attribution });
 | API | Option |
 | --- | --- |
 | `createDocument`, `createDocuments` (per input) | `CreateOptions.attribution` |
-| `changeDoc` | `ChangeOptions.attribution` |
-| `applyDocumentUpdate`, `applyJsonPatch`, `applyTextPatch`, `applyRichTextPatch`, `applyRichTextStepsPatch` | third argument `PatchOptions.attribution` |
+| `changeDoc`, `changeDocs` | `ChangeOptions.attribution` |
+| `applyDocumentUpdate`, `applyDocumentUpdates`, `applyJsonPatch`, `applyTextPatch`, `applyRichTextPatch`, `applyRichTextStepsPatch` | last argument `PatchOptions.attribution` |
 | `deleteDocument`, `deleteDocuments` | `DeleteOptions.attribution` |
-| `undeleteDocument` | `UndeleteOptions.attribution` |
+| `undeleteDocument`, `undeleteDocuments` | `UndeleteOptions.attribution` |
 | `addRecipients`, `removeRecipients`, `setRecipients` | `RecipientChangeOptions.attribution` |
 
 Notes:

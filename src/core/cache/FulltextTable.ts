@@ -1,5 +1,5 @@
 import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
-import { listCacheIds, type LocalCacheStore } from "./LocalCacheStore";
+import { listCacheIds, putCacheRecords, type LocalCacheRecord, type LocalCacheStore } from "./LocalCacheStore";
 import { getDocStateTable } from "./DocStateTable";
 import { getSummaryTable } from "./SummaryTable";
 import { migrateSchema } from "../appendonlystores/sqlite/sqliteSchema";
@@ -113,6 +113,7 @@ export function withFulltextTable(store: LocalCacheStore, table: FulltextTable):
     get: (type, id) => store.get(type, id),
     getMany: (type, ids) => store.getMany(type, ids),
     put: (type, id, value) => store.put(type, id, value),
+    putMany: (records: LocalCacheRecord[]) => putCacheRecords(store, records),
     delete: (type, id) => store.delete(type, id),
     list: (type) => store.list(type),
     listPrefix: (type: string, prefix: string) => listCacheIds(store, type, prefix),

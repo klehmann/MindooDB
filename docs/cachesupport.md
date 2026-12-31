@@ -386,6 +386,8 @@ The `LocalCacheStore` interface is open — applications can provide their own i
 interface LocalCacheStore {
   get(type: string, id: string): Promise<Uint8Array | null>;
   put(type: string, id: string, value: Uint8Array): Promise<void>;
+  /** Optional: several values in one transaction. */
+  putMany?(records: Array<{ type: string; id: string; value: Uint8Array }>): Promise<void>;
   delete(type: string, id: string): Promise<void>;
   getMany(type: string, ids: string[]): Promise<Array<Uint8Array | null>>;
   list(type: string): Promise<string[]>;
@@ -395,7 +397,7 @@ interface LocalCacheStore {
 }
 ```
 
-Implement `listPrefix` when the backend keeps its keys sorted: without it, an open lists the ids of every database in the cache and filters them.
+Implement `listPrefix` when the backend keeps its keys sorted: without it, an open lists the ids of every database in the cache and filters them. Implement `putMany` when one transaction for many records is cheaper than one each: a bulk change writes the records of its documents together. A store that wraps another one must forward it.
 
 ---
 

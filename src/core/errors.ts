@@ -72,6 +72,31 @@ export function isDocumentMissingError(error: unknown): boolean {
 }
 
 /**
+ * Error thrown by `MindooDB.changeDocs()`, `applyDocumentUpdates()` and
+ * `undeleteDocuments()` when a
+ * later part of the call fails after earlier parts were written. Nothing of
+ * the failed part and of the parts after it was written.
+ */
+export class BulkChangeError extends Error {
+  /** Ids of the documents whose changes were written before the failure. */
+  public readonly changed: string[];
+  /** Ids skipped so far: missing, deleted or not readable. */
+  public readonly skipped: string[];
+  /** What failed. */
+  public readonly cause: unknown;
+
+  constructor(cause: unknown, changed: string[], skipped: string[]) {
+    super(
+      `Changed ${changed.length} documents, then failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    this.name = "BulkChangeError";
+    this.cause = cause;
+    this.changed = changed;
+    this.skipped = skipped;
+  }
+}
+
+/**
  * Error thrown by `ContentAddressedStore.resolveDependencies()` when the walk
  * reaches an entry id the store does not hold — the start entry itself, or a
  * dependency some entry on the chain points to.

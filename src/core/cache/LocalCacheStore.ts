@@ -50,6 +50,14 @@ export interface LocalCacheStore {
   put(type: string, id: string, value: Uint8Array): Promise<void>;
 
   /**
+   * Store (or overwrite) several values (optional), for stores where one
+   * transaction for all is cheaper than one per value. The write need not be
+   * atomic as a whole, each record is independent. Use
+   * {@link putCacheRecords}, which falls back to single `put` calls.
+   */
+  putMany?(records: LocalCacheRecord[]): Promise<void>;
+
+  /**
    * Delete a single cached value.
    */
   delete(type: string, id: string): Promise<void>;
@@ -78,6 +86,21 @@ export interface LocalCacheStore {
    * Wipe all data from the cache store.
    */
   clear(): Promise<void>;
+}
+
+/** One value for {@link LocalCacheStore.putMany}. */
+export interface LocalCacheRecord {
+  type: string;
+  id: string;
+  value: Uint8Array;
+}
+
+/** Store `records`, through `putMany` where the store offers it. */
+export async function putCacheRecords(store: LocalCacheStore, records: LocalCacheRecord[]): Promise<void> {
+  if (records.length > 1 && typeof store.putMany === "function") {
+    return store.putMany(records);
+  }
+  for (const { type, id, value } of records) await store.put(type, id, value);
 }
 
 /** Ids under `type` starting with `prefix`, through `listPrefix` where the store offers it. */
