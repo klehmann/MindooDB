@@ -133,7 +133,7 @@ await pushDatabase(tenant, "userdirectory");
 
 Repeat both pushes whenever you change users or devices. Without them the server rejects the sync of other databases with "has no active access grant", also for users passed to `publishToServer` as `registerUsers`.
 
-> **For decision makers:** This is the extent of server-side setup. There are no server-side user accounts to manage, no passwords to store on the server, no session databases. The server is a relay for encrypted blobs. If the server is breached, the attacker gets ciphertext and public keys — no plaintext data, no private keys, no usernames.
+> **For decision makers:** This is the extent of server-side setup. There are no server-side user accounts to manage, no passwords to store on the server, no session databases. The server is a relay for encrypted blobs. If the server is breached, the attacker gets ciphertext and metadata such as public keys and the names of devices and groups — no document content, no private keys, no plaintext usernames.
 
 ---
 
@@ -454,7 +454,7 @@ Step 1 generates the following keys:
 | Key | Type | Purpose |
 |-----|------|---------|
 | Admin signing key | Ed25519 | Signs directory entries (user registrations, revocations) |
-| Admin encryption key | RSA-OAEP (3072-bit) | Encrypts usernames in the directory for privacy |
+| Admin encryption key | RSA-OAEP (3072-bit) | Opens what is sealed to the administrators, such as join requests |
 | User signing key | Ed25519 | Signs document changes (proves authorship) |
 | User encryption key | RSA-OAEP (3072-bit) | Encrypts the local KeyBag; receives the User-Key on this device |
 | User-Key | RSA-OAEP (3072-bit) | Receives keys and documents addressed to the person, on all their devices |

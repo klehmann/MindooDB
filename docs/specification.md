@@ -50,7 +50,7 @@ A **tenant** represents an organization or group sharing document access.
 |-----|------|---------|
 | **Default Encryption Key** (`default`) | AES-256 (symmetric) | Default encryption when no other key specified |
 | **Administration Signing Key** | Ed25519 (asymmetric) | Signs user registrations & admin operations |
-| **Administration Encryption Key** | RSA-OAEP (asymmetric) | Encrypts sensitive admin data (usernames in directory) |
+| **Administration Encryption Key** | RSA-OAEP (asymmetric) | Opens what is sealed to the administrators, such as join requests (see [invitations.md](invitations.md)) |
 
 ---
 
@@ -435,11 +435,17 @@ Servers need to verify users without accessing business data. The `$publicinfos`
 **Privacy-Preserving Identity:**
 ```typescript
 // Directory stores usernames as:
-username_hash: string;      // SHA-256(lowercase username) - for lookups
-username_encrypted: string; // RSA-encrypted with admin key - only admin can read
+username_hash: string;          // SHA-256(tenantId + "/" + lowercase username) - for lookups
+user_details_encrypted: string; // encrypted with the `default` key - members can read it
 ```
 
-This allows servers to validate signing keys **without knowing actual usernames**.
+This allows servers to validate signing keys **without being told the usernames**. The hash does not
+hide a name from somebody who can guess it: the server knows the tenant id, so it can hash a guess
+and compare.
+
+**What the server can read:** it has the `$publicinfos` key, so every field of these documents that is
+not encrypted once more with the `default` key. That includes the public keys and labels of devices,
+the names of groups, and the access rules with their descriptions and conditions.
 
 ---
 
