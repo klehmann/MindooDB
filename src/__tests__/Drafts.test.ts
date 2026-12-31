@@ -420,6 +420,20 @@ describe.each([
     expect(await snapshot(reopened)).toEqual(expected);
   }, 30000);
 
+  it("changes many documents in a draft and leaves the live database alone until commit", async () => {
+    const live = await openLive();
+    const ids = await seed(live, 12, random(4));
+    const before = await snapshot(live);
+    const draft = await tenant.createDraft!({ label: "bulk" });
+    const inDraft = await draft.openDB("crm");
+    expect((await inDraft.changeDocs(ids, (d, n) => { d.getData().stage = `bulk-${n}`; }, { batchSize: 5 })).changed).toEqual(ids);
+    expect((await inDraft.getDocument(ids[7])).getData().stage).toBe("bulk-7");
+    expect((await inDraft.query!({ filter: v.eq(v.field("stage"), "bulk-3") })).rows).toHaveLength(1);
+    expect(await snapshot(live)).toEqual(before);
+    expect((await draft.commit()).finished).toBe(true);
+    for (const [n, id] of ids.entries()) expect((await live.getDocument(id)).getData().stage).toBe(`bulk-${n}`);
+  }, 30000);
+
   it("keeps parallel drafts apart and commits them one after the other", async () => {
     const live = await openLive();
     const ids = await seed(live, 6, random(9));

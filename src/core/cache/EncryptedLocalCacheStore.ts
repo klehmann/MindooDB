@@ -2,7 +2,7 @@ import { getDocStateTable, type DocStateTable } from "./DocStateTable";
 import { getSummaryTable, type SummaryTable } from "./SummaryTable";
 import { getFulltextTable, type FulltextTable } from "./FulltextTable";
 import { getHistoryTable, type HistoryTable } from "../history/HistoryTable";
-import { listCacheIds, LocalCacheStore } from "./LocalCacheStore";
+import { listCacheIds, putCacheRecords, type LocalCacheRecord, type LocalCacheStore } from "./LocalCacheStore";
 import { CryptoAdapter } from "../crypto/CryptoAdapter";
 import { DEFAULT_PBKDF2_ITERATIONS, resolvePbkdf2Iterations } from "../crypto/pbkdf2Iterations";
 import { Logger, MindooLogger, getDefaultLogLevel } from "../logging";
@@ -259,6 +259,13 @@ export class EncryptedLocalCacheStore implements LocalCacheStore {
   async put(type: string, id: string, value: Uint8Array): Promise<void> {
     const encrypted = await this.encrypt(value);
     return this.inner.put(type, id, encrypted);
+  }
+
+  async putMany(records: LocalCacheRecord[]): Promise<void> {
+    const encrypted = await Promise.all(
+      records.map(async (record) => ({ ...record, value: await this.encrypt(record.value) })),
+    );
+    await putCacheRecords(this.inner, encrypted);
   }
 
   async delete(type: string, id: string): Promise<void> {

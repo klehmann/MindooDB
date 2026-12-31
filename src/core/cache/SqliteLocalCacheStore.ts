@@ -1,5 +1,5 @@
 import type { SqliteExecutor, SqliteValue } from "../appendonlystores/sqlite/SqliteDriver";
-import type { LocalCacheStore } from "./LocalCacheStore";
+import type { LocalCacheRecord, LocalCacheStore } from "./LocalCacheStore";
 import { migrateSchema } from "../appendonlystores/sqlite/sqliteSchema";
 
 export interface SqliteLocalCacheStoreOptions {
@@ -8,6 +8,9 @@ export interface SqliteLocalCacheStoreOptions {
   /** Ids per `IN (...)` of a batched read. */
   readBatchSize?: number;
 }
+
+/** Rows per `INSERT` of a batched write; three parameters each, SQLite's oldest limit is 999. */
+const WRITE_BATCH_SIZE = 100;
 
 /** Above every character: `prefix + MAX_CHAR` bounds the ids starting with `prefix`. */
 const MAX_CHAR = "\u{10FFFF}";
@@ -91,6 +94,17 @@ CREATE TABLE IF NOT EXISTS ${table} (
   async put(type: string, id: string, value: Uint8Array): Promise<void> {
     await this.init();
     await this.executor.run(`INSERT OR REPLACE INTO ${this.table} (type, id, value) VALUES (?, ?, ?)`, [type, id, value]);
+  }
+
+  async putMany(records: LocalCacheRecord[]): Promise<void> {
+    await this.init();
+    for (let i = 0; i < records.length; i += WRITE_BATCH_SIZE) {
+      const chunk = records.slice(i, i + WRITE_BATCH_SIZE);
+      await this.executor.run(
+        `INSERT OR REPLACE INTO ${this.table} (type, id, value) VALUES ${chunk.map(() => "(?, ?, ?)").join(", ")}`,
+        chunk.flatMap(({ type, id, value }): SqliteValue[] => [type, id, value]),
+      );
+    }
   }
 
   async delete(type: string, id: string): Promise<void> {

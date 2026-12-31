@@ -426,6 +426,7 @@ export {
   SymmetricKeyNotFoundError,
   DocumentNotFoundError,
   DocumentDeletedError,
+  BulkChangeError,
   isDocumentMissingError,
   isSymmetricKeyNotFound,
   MissingDependencyError,
@@ -445,10 +446,10 @@ export {
 } from "./documentLoadGuard";
 
 // Cache
-export type { LocalCacheStore } from "./cache/LocalCacheStore";
+export type { LocalCacheRecord, LocalCacheStore } from "./cache/LocalCacheStore";
 export { InMemoryLocalCacheStore } from "./cache/LocalCacheStore";
 export { EncryptedLocalCacheStore } from "./cache/EncryptedLocalCacheStore";
-export { listCacheIds } from "./cache/LocalCacheStore";
+export { listCacheIds, putCacheRecords } from "./cache/LocalCacheStore";
 export { SqliteLocalCacheStore, type SqliteLocalCacheStoreOptions } from "./cache/SqliteLocalCacheStore";
 export {
   createSqliteCacheStore,

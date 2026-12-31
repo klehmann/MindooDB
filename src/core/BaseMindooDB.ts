@@ -47,6 +47,8 @@ import {
   DocumentCreationDate,
   IterateChangesOptions,
   UndeleteOptions,
+  BulkChangeOptions,
+  BulkChangeResult,
   ChangeOptions,
   PatchOptions,
   CUSTOM_DOC_ID_REGEX,
@@ -187,6 +189,8 @@ import {
 } from "./utils/idGeneration";
 import { semanticNow } from "./utils/timeSource";
 import {
+  BulkChangeError,
+  isDocumentMissingError,
   DocumentDeletedError,
   DocumentNotFoundError,
   isSymmetricKeyNotFound,
@@ -289,7 +293,7 @@ import {
   type DepositKeyInfo,
 } from "./userkeys/depositKeys";
 import { fingerprintPublicKeyPem } from "./userkeys/fingerprint";
-import { listCacheIds, type LocalCacheStore } from "./cache/LocalCacheStore";
+import { listCacheIds, putCacheRecords, type LocalCacheRecord, type LocalCacheStore } from "./cache/LocalCacheStore";
 import type { ICacheable } from "./cache/CacheManager";
 import type { CacheManager } from "./cache/CacheManager";
 import { DocumentSummaryStore } from "./indexing/summary/DocumentSummaryStore";
@@ -409,6 +413,13 @@ const ATTACHMENT_WRITE_BATCH_BYTES = 16 * 1024 * 1024;
 const ATTACHMENT_WRITE_RETRY_DELAYS_MS = [50, 250, 1000];
 const DEFAULT_ATTACHMENT_STREAM_BATCH_SIZE = 4;
 const DEFAULT_SNAPSHOT_MIN_CHANGES = 100;
+/** L2 records written together at most, by number and by size. */
+const L2_FLUSH_BATCH_DOCS = 100;
+const L2_FLUSH_BATCH_BYTES = 2 * 1024 * 1024;
+/** Limits of one part of a bulk change, see `BulkChangeOptions.batchSize`. */
+const DEFAULT_BULK_CHANGE_DOCS = 200;
+const BULK_CHANGE_BYTES = 4 * 1024 * 1024;
+const BULK_CHANGE_CONCURRENCY = 8;
 /**
  * Entries per store read of the cursor walk over local writes: their
  * metadata only, and few round trips, which wait behind the writes of a bulk
@@ -666,6 +677,31 @@ interface DeserializedCachedDoc {
 /**
  * Internal representation of a document with its Automerge state
  */
+/** A change that passed every check and waits for the write of its {@link ChangeBatch}. */
+interface PreparedDocChange {
+  /** The working copy the change was made on. */
+  fork: InternalDoc;
+  entries: StoreEntry[];
+  changeBytes: Uint8Array[];
+  now: number;
+  recipients?: EntryRecipients;
+  signingKeyPair?: SigningKeyPair;
+  signingKeyPassword?: string;
+}
+
+/**
+ * Collects the changes of one part of a bulk change. The changes are made on
+ * copies of the cached documents, so nothing of a part that is not written
+ * reaches a cache or a reader.
+ */
+interface ChangeBatch {
+  forks: Map<string, { doc: InternalDoc; changeSeq: number | undefined }>;
+  changes: PreparedDocChange[];
+  bytes: number;
+  /** Attachments the callbacks uploaded, removed again if the part fails. */
+  uploads: Array<{ docId: string; attachmentId: string }>;
+}
+
 interface InternalDoc {
   id: string;
   doc: AutomergeTypes.Doc<MindooDocPayload>;
@@ -3619,31 +3655,86 @@ export class BaseMindooDB implements MindooDB {
       candidates.push(docId);
     }
 
+    let excess = this.docCache.size - this.maxCachedDocs;
+    const evicted: string[] = [];
     for (const docId of candidates) {
-      if (this.docCache.size <= this.maxCachedDocs) {
-        break;
-      }
-      if (protectedDocIds?.has(docId)) {
-        continue;
-      }
+      if (excess <= 0) break;
+      if (protectedDocIds?.has(docId)) continue;
+      evicted.push(docId);
+      excess -= 1;
+    }
 
-      if (store && prefix && (this.dirtyDocIds.has(docId) || this.flushingDocIds?.has(docId))) {
-        const internal = this.docCache.get(docId);
-        if (internal) {
-          try {
-            await this.flushDirtyDocToCache(store, prefix, docId, internal);
-          } catch (e) {
-            this.logger.warn(
-              `Flush-before-evict failed for doc ${docId}; dropping dirty marker without persisting: ${e}`,
-            );
-          }
+    // A bulk change can leave hundreds of dirty documents over the limit:
+    // their records are written together, not one by one.
+    for (let at = 0; at < evicted.length; at += L2_FLUSH_BATCH_DOCS) {
+      const part = evicted.slice(at, at + L2_FLUSH_BATCH_DOCS);
+      if (store && prefix) {
+        const dirty = part.filter((docId) => this.dirtyDocIds.has(docId) || this.flushingDocIds?.has(docId));
+        try {
+          await this.flushDirtyDocsToCache(store, prefix, dirty);
+        } catch (e) {
+          this.logger.warn(
+            `Flush-before-evict failed for ${dirty.length} docs; dropping dirty markers without persisting: ${e}`,
+          );
         }
       }
-
-      this.docCache.delete(docId);
-      this.dirtyDocIds.delete(docId);
-      this.flushingDocIds?.delete(docId);
+      for (const docId of part) {
+        this.docCache.delete(docId);
+        this.dirtyDocIds.delete(docId);
+        this.flushingDocIds?.delete(docId);
+      }
     }
+  }
+
+  /**
+   * {@link flushDirtyDocToCache} for several documents with one cache write
+   * per {@link L2_FLUSH_BATCH_BYTES}. If a write fails, its documents count as
+   * having no record, so the next flush writes them in full.
+   */
+  private async flushDirtyDocsToCache(
+    store: LocalCacheStore,
+    prefix: string,
+    docIds: Iterable<string>,
+  ): Promise<number> {
+    let written = 0;
+    let records: LocalCacheRecord[] = [];
+    let deletions: Array<{ type: string; id: string }> = [];
+    let flushing: string[] = [];
+    let bytes = 0;
+    // Takes what flushDirtyDocToCache() writes and deletes, in memory.
+    const collector = {
+      put: async (type: string, id: string, value: Uint8Array) => {
+        records.push({ type, id, value });
+        bytes += value.byteLength;
+      },
+      delete: async (type: string, id: string) => {
+        deletions.push({ type, id });
+      },
+    } as Pick<LocalCacheStore, "put" | "delete"> as LocalCacheStore;
+    const write = async () => {
+      const [currentRecords, currentDeletions, currentDocIds] = [records, deletions, flushing];
+      [records, deletions, flushing, bytes] = [[], [], [], 0];
+      try {
+        await putCacheRecords(store, currentRecords);
+      } catch (error) {
+        for (const docId of currentDocIds) this.forgetL2Record(docId);
+        throw error;
+      }
+      // Old deltas go only once the record that replaces them is written.
+      for (const { type, id } of currentDeletions) {
+        await store.delete(type, id).catch((e) => this.logger.warn(`Failed to delete L2 record ${id}: ${e}`));
+      }
+    };
+    for (const docId of docIds) {
+      const internal = this.docCache.get(docId);
+      if (!internal) continue;
+      flushing.push(docId);
+      await this.flushDirtyDocToCache(collector, prefix, docId, internal);
+      written++;
+      if (bytes >= L2_FLUSH_BATCH_BYTES || flushing.length >= L2_FLUSH_BATCH_DOCS) await write();
+    }
+    if (flushing.length > 0) await write();
+    return written;
   }
 
   /**
@@ -3683,13 +3774,7 @@ export class BaseMindooDB implements MindooDB {
     this.flushingDocIds = docIds;
     this.flushHandledDirty = true;
     try {
-      for (const docId of docIds) {
-        const internal = this.docCache.get(docId);
-        if (!internal) continue;
-
-        await this.flushDirtyDocToCache(store, prefix, docId, internal);
-        written++;
-      }
+      written += await this.flushDirtyDocsToCache(store, prefix, docIds);
 
       await this.advanceCursorPastLocalWrites();
 
@@ -13651,9 +13736,33 @@ export class BaseMindooDB implements MindooDB {
     options: PatchOptions = {},
   ): Promise<MindooJsonPatchResult> {
     this.assertWritable("applyDocumentUpdate");
+    const internalDoc = await this.applyDocumentUpdateInternal(doc.getId(), update, options);
+    const wrapped = this.wrapDocument(internalDoc);
+    return {
+      doc: wrapped,
+      heads: wrapped.getHeads(),
+      data: wrapped.getData(),
+    };
+  }
+
+  async applyDocumentUpdates(
+    updates: Array<{ docId: string; update: MindooDocumentUpdate }>,
+    options: PatchOptions & Pick<BulkChangeOptions, "batchSize"> = {},
+  ): Promise<BulkChangeResult> {
+    return this.runBulkChange("applyDocumentUpdates", updates.map((entry) => entry.docId), options.batchSize,
+      async (docId, index, batch) => {
+        await this.applyDocumentUpdateInternal(docId, updates[index].update, options, batch);
+      });
+  }
+
+  private async applyDocumentUpdateInternal(
+    docId: string,
+    update: MindooDocumentUpdate,
+    options: PatchOptions,
+    batch?: ChangeBatch,
+  ): Promise<InternalDoc> {
     const changeMessage = encodeChangeAttribution(options.attribution);
-    const docId = doc.getId();
-    let internalDoc = this.getCachedDocument(docId);
+    let internalDoc = batch ? await this.forkForBatch(docId, batch) : this.getCachedDocument(docId);
     if (!internalDoc) {
       const loadedDoc = await this.loadDocumentInternal(docId);
       if (!loadedDoc) {
@@ -13678,7 +13787,7 @@ export class BaseMindooDB implements MindooDB {
     for (const patch of update.richText ?? []) this.validateRichTextPatch(patch);
     for (const patch of update.richTextSteps ?? []) this.validateRichTextStepPatch(patch);
     // top-level fields go through changeDoc elsewhere, which checks sealed access
-    if (hasFields) await this.assertCurrentSealedAccess(internalDoc);
+    if (hasFields && !batch) await this.assertCurrentSealedAccess(internalDoc);
 
     const now = semanticNow();
     const headsBeforeChange = Automerge.getHeads(internalDoc.doc);
@@ -13717,14 +13826,9 @@ export class BaseMindooDB implements MindooDB {
       headsBeforeChange,
       useCustomKey: false,
       successMessage: "document updated",
+      batch,
     });
-
-    const wrapped = this.wrapDocument(internalDoc);
-    return {
-      doc: wrapped,
-      heads: wrapped.getHeads(),
-      data: wrapped.getData(),
-    };
+    return internalDoc;
   }
 
   /** The edits of one text patch, inside a change. */
@@ -14325,6 +14429,7 @@ export class BaseMindooDB implements MindooDB {
     restoredAttachments: AttachmentReference[] = [],
     internalMutation?: (automergeDoc: MindooDocPayload) => void,
     attribution?: ChangeAttributionInput,
+    batch?: ChangeBatch,
   ): Promise<void> {
     this.assertDraftMayWrite(doc.getId());
     this.assertWritable("changeDoc");
@@ -14342,7 +14447,7 @@ export class BaseMindooDB implements MindooDB {
     );
 
     // Get internal document from cache or load it
-    let internalDoc = this.getCachedDocument(docId);
+    let internalDoc = batch ? await this.forkForBatch(docId, batch) : this.getCachedDocument(docId);
     if (!internalDoc) {
       this.logger.debug(`Document ${docId} not in cache, loading from store`);
       const loadedDoc = await this.loadDocumentInternal(docId);
@@ -14361,7 +14466,7 @@ export class BaseMindooDB implements MindooDB {
       throw new DocumentDeletedError(docId);
     }
 
-    await this.assertCurrentSealedAccess(internalDoc);
+    if (!batch) await this.assertCurrentSealedAccess(internalDoc);
 
     // Apply the change function
     const now = semanticNow();
@@ -14880,6 +14985,7 @@ export class BaseMindooDB implements MindooDB {
         ),
         bypassPrecheck,
         recipients: internalDoc.sealedRecipients,
+        batch,
       });
     } catch (error) {
       await Promise.all(
@@ -14888,6 +14994,11 @@ export class BaseMindooDB implements MindooDB {
         ),
       );
       throw error;
+    }
+
+    if (batch) {
+      for (const ref of pendingAttachmentAdditions) batch.uploads.push({ docId, attachmentId: ref.attachmentId });
+      return;
     }
 
     await Promise.all(
@@ -16043,6 +16154,8 @@ export class BaseMindooDB implements MindooDB {
     recipients?: EntryRecipients;
     /** Write a snapshot right away (current state under the newest key). */
     forceSnapshot?: boolean;
+    /** Leave the write to this part of a bulk change. */
+    batch?: ChangeBatch;
   }): Promise<void> {
     const {
       internalDoc,
@@ -16090,6 +16203,7 @@ export class BaseMindooDB implements MindooDB {
         bypassPrecheck,
         recipients: options.recipients,
         forceSnapshot: options.forceSnapshot,
+        batch: options.batch,
       });
     } catch (error) {
       // Automerge.change() outdated the cached document and moved its WASM
@@ -16119,6 +16233,7 @@ export class BaseMindooDB implements MindooDB {
     bypassPrecheck?: boolean;
     recipients?: EntryRecipients;
     forceSnapshot?: boolean;
+    batch?: ChangeBatch;
   }): Promise<void> {
     const {
       internalDoc,
@@ -16135,7 +16250,7 @@ export class BaseMindooDB implements MindooDB {
       recipients,
     } = options;
     const docId = internalDoc.id;
-    await this.assertCurrentSealedAccess(internalDoc);
+    if (!options.batch) await this.assertCurrentSealedAccess(internalDoc);
     const resolvedChangeBytesList =
       changeBytesList ??
       (headsBeforeChange
@@ -16217,21 +16332,27 @@ export class BaseMindooDB implements MindooDB {
       });
     }
 
+    if (options.batch) {
+      // A later change of the same document in this part builds on this one.
+      internalDoc.doc = newDoc;
+      options.batch.changes.push({
+        fork: internalDoc,
+        entries,
+        changeBytes: resolvedChangeBytesList,
+        now,
+        recipients,
+        signingKeyPair,
+        signingKeyPassword,
+      });
+      for (const entry of entries) options.batch.bytes += entry.encryptedData.byteLength;
+      return;
+    }
+
     await this.putLocalEntries(entries);
 
     internalDoc.doc = newDoc;
     internalDoc.lastModified = now;
-    // The change entries just written are versioned and un-witnessed, so the
-    // document is awaiting witness (until pushed + stamped with a receipt).
-    internalDoc.awaitingWitness =
-      entries.some(isProvisional) || (internalDoc.awaitingWitness ?? false);
-    // `versioned` is sticky: any versioned entry (new or already reflected by a
-    // prior awaiting/witnessed flag) keeps the doc in the witness-aware era.
-    const versioned =
-      entries.some(isVersioned) ||
-      internalDoc.awaitingWitness ||
-      (internalDoc.witnessed ?? false);
-    internalDoc.witnessed = versioned && !internalDoc.awaitingWitness;
+    this.noteOwnEntriesForWitness(internalDoc, entries);
     await this.storeCachedDocument(internalDoc);
     // Force the changeSeq bump: new change entries were just written, so the
     // changefeed must re-emit the doc even when `lastModified` collides with
@@ -16267,6 +16388,234 @@ export class BaseMindooDB implements MindooDB {
           }
         : { createdByPublicKey: createdByPublicKey ?? "", force: options.forceSnapshot },
     );
+  }
+
+  /** Witness flags of a document after `entries` were written for it here. */
+  private noteOwnEntriesForWitness(internalDoc: InternalDoc, entries: StoreEntry[]): void {
+    // The change entries just written are versioned and un-witnessed, so the
+    // document is awaiting witness (until pushed + stamped with a receipt).
+    internalDoc.awaitingWitness =
+      entries.some(isProvisional) || (internalDoc.awaitingWitness ?? false);
+    // `versioned` is sticky: any versioned entry (new or already reflected by a
+    // prior awaiting/witnessed flag) keeps the doc in the witness-aware era.
+    const versioned =
+      entries.some(isVersioned) ||
+      internalDoc.awaitingWitness ||
+      (internalDoc.witnessed ?? false);
+    internalDoc.witnessed = versioned && !internalDoc.awaitingWitness;
+  }
+
+  async changeDocs(
+    docIds: string[],
+    changeFunc: (doc: MindooDoc, index: number) => void | Promise<void>,
+    options: BulkChangeOptions = {},
+  ): Promise<BulkChangeResult> {
+    return this.runBulkChange("changeDocs", docIds, options.batchSize, (docId, index, batch) =>
+      this.changeDocInternal(
+        { getId: () => docId } as MindooDoc,
+        (doc) => changeFunc(doc, index),
+        options.signingKeyPair,
+        options.signingKeyPassword,
+        options.bypassAccessControlPrecheck,
+        undefined,
+        undefined,
+        options.attribution,
+        batch,
+      ),
+    );
+  }
+
+  /**
+   * Runs `prepare` for every id and writes the prepared changes in parts, see
+   * {@link MindooDB.changeDocs}.
+   */
+  private async runBulkChange(
+    operation: string,
+    docIds: string[],
+    batchSize: number | undefined,
+    prepare: (docId: string, index: number, batch: ChangeBatch) => Promise<void>,
+  ): Promise<BulkChangeResult> {
+    this.assertWritable(operation);
+    for (const docId of docIds) this.assertDraftMayWrite(docId);
+    const maxDocs = Math.max(1, Math.floor(batchSize ?? DEFAULT_BULK_CHANGE_DOCS));
+    const changed = new Set<string>();
+    const skipped = new Set<string>();
+    const skippedIds = () => [...new Set(docIds.filter((docId) => skipped.has(docId) && !changed.has(docId)))];
+    const position = new Map<string, number>();
+    docIds.forEach((docId, index) => {
+      if (!position.has(docId)) position.set(docId, index);
+    });
+
+    let next = 0;
+    while (next < docIds.length) {
+      const batch: ChangeBatch = { forks: new Map(), changes: [], bytes: 0, uploads: [] };
+      const end = Math.min(docIds.length, next + maxDocs);
+      // An id that occurs again waits for its earlier change.
+      const running = new Map<string, Promise<void>>();
+      try {
+        // Loading, encrypting and signing mostly wait, so several documents
+        // are prepared at a time (as in deleteDocuments).
+        let failed = false;
+        const results = await Promise.allSettled(
+          Array.from({ length: Math.min(BULK_CHANGE_CONCURRENCY, end - next) }, async () => {
+            while (!failed && next < end && batch.bytes < BULK_CHANGE_BYTES) {
+              const index = next++;
+              const docId = docIds[index];
+              const run = (running.get(docId) ?? Promise.resolve()).then(() => prepare(docId, index, batch));
+              running.set(docId, run.catch(() => undefined));
+              try {
+                await run;
+              } catch (error) {
+                if (this.isSkippedInBulk(error, docId)) {
+                  skipped.add(docId);
+                } else {
+                  failed = true;
+                  throw error;
+                }
+              }
+            }
+          }),
+        );
+        for (const result of results) {
+          if (result.status === "rejected") throw result.reason;
+        }
+        // Prepared in any order, written in the given one.
+        batch.changes.sort((a, b) => position.get(a.fork.id)! - position.get(b.fork.id)!);
+        await this.commitChangeBatch(batch, changed, skipped);
+      } catch (error) {
+        await Promise.all(
+          batch.uploads.map((upload) => this.cleanupIncompleteAttachmentUpload(upload.docId, upload.attachmentId)),
+        );
+        if (changed.size === 0) throw error;
+        throw new BulkChangeError(error, [...changed], skippedIds());
+      }
+    }
+    this.logger.info(`${operation}: changed ${changed.size} documents, skipped ${skipped.size}`);
+    return { changed: [...changed], skipped: skippedIds() };
+  }
+
+  /** Whether `error` means that this very document is missing, deleted or not readable. */
+  private isSkippedInBulk(error: unknown, docId: string): boolean {
+    return isDocumentMissingError(error) && (error as { docId?: string }).docId === docId;
+  }
+
+  /** The working copy of a document for `batch`, after the checks a change starts with. */
+  private async forkForBatch(docId: string, batch: ChangeBatch): Promise<InternalDoc> {
+    const existing = batch.forks.get(docId);
+    if (existing) return existing.doc;
+    const seqBeforeLoad = this.index.get(docId)?.changeSeq;
+    const loaded = await this.loadDocumentInternal(docId);
+    if (!loaded) throw new DocumentNotFoundError(docId);
+    if (loaded.isDeleted) throw new DocumentDeletedError(docId);
+    await this.assertCurrentSealedAccess(loaded);
+    // The number says which state was copied. Of a document that is not cached
+    // any more only the one from before the load is certain.
+    const cached = this.docCache.get(docId);
+    const current = cached ?? loaded;
+    if (current.isDeleted) throw new DocumentDeletedError(docId);
+    const doc: InternalDoc = { ...current, doc: Automerge.clone(current.doc) };
+    batch.forks.set(docId, { doc, changeSeq: cached ? this.index.get(docId)?.changeSeq : seqBeforeLoad });
+    return doc;
+  }
+
+  /**
+   * Writes the prepared changes with one store write and brings them into the
+   * cached documents, the index and the summary.
+   */
+  private async commitChangeBatch(
+    batch: ChangeBatch,
+    changed: Set<string>,
+    skipped: Set<string>,
+  ): Promise<void> {
+    // Deleted, or no longer readable, while the part was prepared.
+    const gone = new Set<string>();
+    for (const [docId, { doc }] of batch.forks) {
+      const entry = this.index.get(docId);
+      const readable = !entry || (!entry.isDeleted && entry.accessState === "visible");
+      if (!readable || !(await this.tenant.hasDecryptionKey(doc.decryptionKeyId))) gone.add(docId);
+    }
+    const changes = batch.changes.filter((change) => !gone.has(change.fork.id));
+    for (const docId of gone) skipped.add(docId);
+    if (gone.size > 0) {
+      await Promise.all(
+        batch.uploads
+          .filter((upload) => gone.has(upload.docId))
+          .map((upload) => this.cleanupIncompleteAttachmentUpload(upload.docId, upload.attachmentId)),
+      );
+      batch.uploads = batch.uploads.filter((upload) => !gone.has(upload.docId));
+    }
+    if (changes.length === 0) return;
+
+    await this.putLocalEntries(changes.flatMap((change) => change.entries));
+    // Durable from here on: what follows must not undo the uploads.
+    const uploads = batch.uploads;
+    batch.uploads = [];
+
+    const byDoc = new Map<string, PreparedDocChange[]>();
+    for (const change of changes) {
+      changed.add(change.fork.id);
+      const own = byDoc.get(change.fork.id);
+      if (own) own.push(change);
+      else byDoc.set(change.fork.id, [change]);
+    }
+
+    // Without an await up to the last document: one change event, and no
+    // reader sees half of the part.
+    const written: Array<{ internalDoc: InternalDoc; last: PreparedDocChange }> = [];
+    for (const [docId, own] of byDoc) {
+      const last = own[own.length - 1];
+      const fork = batch.forks.get(docId)!;
+      let internalDoc = this.docCache.get(docId);
+      if (internalDoc) {
+        // The cached document may have changed since it was copied.
+        const cached = internalDoc;
+        const bytes = own.flatMap((change) => change.changeBytes);
+        cached.doc = this.runChangeWithOutdatedDocRecovery(
+          cached,
+          (doc) => Automerge.applyChanges(doc, bytes)[0],
+        );
+        cached.lastModified = Math.max(cached.lastModified, last.now);
+      } else if (this.index.get(docId)?.changeSeq === fork.changeSeq) {
+        internalDoc = fork.doc;
+        internalDoc.lastModified = last.now;
+      } else {
+        // Changed and evicted meanwhile. The store has both changes, and the
+        // new number makes the next read apply this one to its L2 record.
+        const entry = this.index.get(docId)!;
+        this.updateIndex(
+          docId, Math.max(entry.lastModified, last.now), entry.isDeleted, entry.decryptionKeyId,
+          "visible", entry.awaitingWitness, entry.witnessed, true,
+        );
+        continue;
+      }
+      this.noteOwnEntriesForWitness(internalDoc, own.flatMap((change) => change.entries));
+      if (last.recipients) internalDoc.sealedRecipients = last.recipients;
+      this.touchCachedDocument(docId, internalDoc);
+      this.updateIndex(
+        docId,
+        internalDoc.lastModified,
+        internalDoc.isDeleted,
+        internalDoc.decryptionKeyId,
+        "visible",
+        internalDoc.awaitingWitness,
+        internalDoc.witnessed,
+        true,
+      );
+      this.prepareSummaryEntry(internalDoc);
+      this.markDocDirty(docId);
+      written.push({ internalDoc, last });
+    }
+
+    const user = (await this.tenant.getCurrentUserId()).userSigningPublicKey;
+    for (const { internalDoc, last } of written) {
+      await this.maybeWriteSnapshotForDocument(internalDoc, {
+        signingKeyPair: last.signingKeyPair,
+        signingKeyPassword: last.signingKeyPassword,
+        createdByPublicKey: last.signingKeyPair?.publicKey ?? user,
+      });
+    }
+    await this.evictCachedDocsIfNeeded();
+    await Promise.all(uploads.map((upload) => this.clearPendingAttachmentUploadLedger(upload.attachmentId)));
   }
 
   private async buildDocChangeStoreEntry(options: {
@@ -16395,6 +16744,15 @@ export class BaseMindooDB implements MindooDB {
         const writes = knownWrites + 1;
         if (writes < this.snapshotMinChanges) {
           this.writesSinceSnapshotCheck.set(docId, writes);
+          return;
+        }
+      }
+
+      if (knownWrites === undefined && !options.force && typeof Automerge.stats === "function") {
+        // No more entries than changes: a short history needs no scan either.
+        const { numChanges } = Automerge.stats(internalDoc.doc);
+        if (numChanges < this.snapshotMinChanges) {
+          this.writesSinceSnapshotCheck.set(docId, numChanges);
           return;
         }
       }
