@@ -45,21 +45,21 @@ Public keys are not secret and travel the same way: users and their devices are 
 
 | Feature | What It Means |
 |---------|---------------|
-| 🛡️ **End-to-End Encrypted** | Data encrypted on client before sync. Servers can't decrypt. |
-| 📴 **Local-First** | Create and edit documents without network. Sync when online. |
-| ✍️ **Signed Changes** | Every change is digitally signed. Proves authorship, prevents tampering. |
-| 🔗 **Tamperproof History** | Append-only and hash-chained, so any tampering is detectable. |
-| 🤝 **Collaboration** | Built on [Automerge](https://automerge.org/) CRDTs. Concurrent edits merge automatically. |
-| 🔑 **Fine-grained Access** | Named encryption keys for sensitive documents, shared only with the users you choose. |
-| 📊 **Queries & Views** | Filters, joins, totals and live queries, plus categorized [Virtual Views](./docs/virtualview.md) across databases and tenants, all computed on the device. |
-| 🔎 **Full-Text Search & OCR** | Built-in encrypted full-text index. The Haven client extracts text from PDF/Office files and OCRs images. |
-| 🧭 **Vector & Geo Search** | Find documents [by meaning](./docs/vector-search.md) or [by place](./docs/geo-search.md), without telling a server what you look for. |
-| 📎 **Encrypted Attachments** | Files of any size, in encrypted chunks, with streaming in both directions. |
-| ⏱️ **Time Travel** | Open a document or a whole database [as it was on any day](./docs/timetravel.md). |
-| ⚡ **Live Messages** | Encrypted [real-time messages](#live-messages) between everyone who has a database open: typing, presence, cursors, call signaling. The server passes them on and stores nothing. |
-| 📡 **Server or Peer-to-Peer** | Sync over HTTPS, or over [Iroh](./docs/iroh.md) with servers behind a NAT and [directly between devices](./docs/p2psync.md). |
-| 📝 **Drafts** | Collect changes [on one device](./docs/drafts.md), for example those of an AI agent, and commit or discard them after a review. |
-| 🎟️ **Guests** | [Tickets](./docs/accesscontrol.md#614-guest-tickets-ptkt_ticketid-built-in) let people outside the tenant into exactly what you share. |
+| **End-to-End Encrypted** | Data encrypted on client before sync. Servers can't decrypt. |
+| **Local-First** | Create and edit documents without network. Sync when online. |
+| **Signed Changes** | Every change is digitally signed. Proves authorship, prevents tampering. |
+| **Tamperproof History** | Append-only and hash-chained, so any tampering is detectable. |
+| **Collaboration** | Built on [Automerge](https://automerge.org/) CRDTs. Concurrent edits merge automatically. |
+| **Fine-grained Access** | Named encryption keys for sensitive documents, shared only with the users you choose. |
+| **Queries & Views** | Filters, joins, totals and live queries, plus categorized [Virtual Views](./docs/virtualview.md) across databases and tenants, all computed on the device. |
+| **Full-Text Search & OCR** | Built-in encrypted full-text index. The Haven client extracts text from PDF/Office files and OCRs images. |
+| **Vector & Geo Search** | Find documents [by meaning](./docs/vector-search.md) or [by place](./docs/geo-search.md), without telling a server what you look for. |
+| **Encrypted Attachments** | Files of any size, in encrypted chunks, with streaming in both directions. |
+| **Time Travel** | Open a document or a whole database [as it was on any day](./docs/timetravel.md). |
+| **Live Messages** | Encrypted [real-time messages](#live-messages) between everyone who has a database open: typing, presence, cursors, call signaling. The server passes them on and stores nothing. |
+| **Server or Peer-to-Peer** | Sync over HTTPS, or over [Iroh](./docs/iroh.md) with servers behind a NAT and [directly between devices](./docs/p2psync.md). |
+| **Drafts** | Collect changes [on one device](./docs/drafts.md), for example those of an AI agent, and commit or discard them after a review. |
+| **Guests** | [Tickets](./docs/accesscontrol.md#614-guest-tickets-ptkt_ticketid-built-in) let people outside the tenant into exactly what you share. |
 
 ### Watch how it works inside
 
