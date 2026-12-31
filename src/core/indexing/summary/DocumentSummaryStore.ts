@@ -551,7 +551,7 @@ export class DocumentSummaryStore implements ICacheable {
     // Returns true when the run should stop after the current batch.
     const stopRequested = (): boolean => {
       const callbackStop =
-        onProgress?.({ processed, total, origin: "summary" }) === false;
+        onProgress?.({ processed, total, origin: "summary", phase: "summary" }) === false;
       return callbackStop || signal?.aborted === true;
     };
 
@@ -626,7 +626,7 @@ export class DocumentSummaryStore implements ICacheable {
 
     this.cacheManager?.markDirty();
     if (onProgress) {
-      onProgress({ processed, total, origin: "summary" });
+      onProgress({ processed, total, origin: "summary", phase: "summary" });
     }
   }
 

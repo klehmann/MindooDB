@@ -263,6 +263,71 @@ describe("filing views: driving from the folder's members", () => {
   }, 60000);
 });
 
+describe("filing views: stopping and going on", () => {
+  /** Runs that stop after one batch each, until one is complete; `between` happens after the second. */
+  async function steps(view: () => Promise<VirtualView>, between?: () => Promise<void>): Promise<{ runs: number; read: number }> {
+    let read = 0;
+    for (let runs = 1; ; runs++) {
+      let isStopped = false;
+      await (await view()).update({
+        applyBatchSize: 4,
+        onProgress: ({ processed, total, phase }) => {
+          if (phase !== "view" || processed === total) return true;
+          read += processed;
+          return !(isStopped = true);
+        },
+      });
+      if (runs === 2) await between?.();
+      if (!isStopped) return { runs, read };
+      if (runs > 100) throw new Error("no end");
+    }
+  }
+
+  it.each(["the same view", "a view restored each time"])("a view of one folder, %s", async (how) => {
+    const ctx = await createWitnessingTenant(`tenant-filing-steps-${how.length}`);
+    const db = await ctx.tenant.openDB("mail");
+    const ids: string[] = [];
+    for (let i = 0; i < 40; i++) ids.push(await createMail(db, `m${i}`, i));
+    const filing = db.filing!("mail");
+    for (const id of ids.slice(0, 30)) await filing.add(id, "inbox");
+    const build = () =>
+      VirtualViewFactory.createView()
+        .withFilingStore("mail", { db, store: "mail" })
+        .addSortedColumn("receivedAt", ColumnSorting.ASCENDING)
+        .addDisplayColumn("subject")
+        .withDB("mail", db, v.inFolder("mail", "inbox"))
+        .build();
+
+    let current: VirtualView | undefined;
+    const store = new InMemoryLocalCacheStore();
+    const open = async (): Promise<VirtualView> => {
+      if (current && how === "the same view") return current;
+      if (current) await current.flushToCache(store);
+      current = await build();
+      if (how !== "the same view") await current.setCacheManager(new CacheManager(store), "steps", "v1");
+      return current;
+    };
+    const { runs, read } = await steps(open, async () => {
+      // One that is in the view leaves it, one comes, one is gone, and one that is left has another subject.
+      await filing.remove(ids[0], "inbox");
+      await filing.add(ids[35], "inbox");
+      await db.deleteDocument(ids[1]);
+      await db.changeDoc(await db.getDocument(ids[29]), (d) => {
+        d.getData().subject = "changed";
+      });
+    });
+    expect(runs).toBeGreaterThan(5);
+    expect(read).toBeLessThan(40);
+    const expected = [...Array(27).keys()].map((i) => `- > m${i + 2}`).concat("- > changed", "- > m35");
+    expect(await rows(current!)).toEqual(expected);
+
+    // Many documents that change folders at once.
+    for (const id of ids.slice(2, 20)) await filing.move(id, { from: "inbox", to: "other" });
+    expect((await steps(open)).runs).toBeGreaterThan(3);
+    expect(await rows(current!)).toEqual(expected.slice(18));
+  }, 60000);
+});
+
 describe("filing views: cache restore", () => {
   it("restores view and index from the cache and applies filing changes made in between", async () => {
     const ctx = await createWitnessingTenant("tenant-filing-cache");

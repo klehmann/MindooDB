@@ -243,7 +243,7 @@ export class MindooDBVirtualViewDataProvider implements IVirtualViewDataProvider
     // `onProgress` takes effect at the same batch boundary.
     const stopRequested = (): boolean => {
       const callbackStop =
-        onProgress?.({ processed, total, origin: this.origin }) === false;
+        onProgress?.({ processed, total, origin: this.origin, phase: "view", source: this.origin }) === false;
       return callbackStop || signal?.aborted === true;
     };
 
@@ -335,7 +335,7 @@ export class MindooDBVirtualViewDataProvider implements IVirtualViewDataProvider
     // Apply any remaining changes and emit a final progress report.
     applyPendingChanges();
     if (onProgress) {
-      onProgress({ processed, total, origin: this.origin });
+      onProgress({ processed, total, origin: this.origin, phase: "view", source: this.origin });
     }
   }
 

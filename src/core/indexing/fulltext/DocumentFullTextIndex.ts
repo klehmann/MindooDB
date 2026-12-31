@@ -507,7 +507,7 @@ export class DocumentFullTextIndex implements ICacheable {
     // Returns true when the run should stop after the current batch.
     const stopRequested = (): boolean => {
       const callbackStop =
-        onProgress?.({ processed, total, origin: "fulltext" }) === false;
+        onProgress?.({ processed, total, origin: "fulltext", phase: "fulltext" }) === false;
       return callbackStop || signal?.aborted === true;
     };
 
@@ -577,7 +577,7 @@ export class DocumentFullTextIndex implements ICacheable {
 
     this.cacheManager?.markDirty();
     if (onProgress) {
-      onProgress({ processed, total, origin: "fulltext" });
+      onProgress({ processed, total, origin: "fulltext", phase: "fulltext" });
     }
   }
 
