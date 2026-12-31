@@ -9,7 +9,7 @@
   "main": "./dist/node/index.js",
   "browser": "./dist/browser/index.mjs",
   "react-native": "./dist/reactnative/index.js",
-  "types": "./dist/core/index.d.ts",
+  "types": "./dist/common.d.ts",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/klehmann/mindoodb.git"
@@ -26,11 +26,22 @@
   ],
   "exports": {
     ".": {
-      "types": "./dist/core/index.d.ts",
-      "react-native": "./dist/reactnative/index.js",
-      "browser": "./dist/browser/index.mjs",
-      "node": "./dist/node/index.js",
-      "default": "./dist/node/index.js"
+      "react-native": {
+        "types": "./dist/reactnative/index.d.ts",
+        "default": "./dist/reactnative/index.js"
+      },
+      "browser": {
+        "types": "./dist/browser/index.d.ts",
+        "default": "./dist/browser/index.mjs"
+      },
+      "node": {
+        "types": "./dist/node/index.d.ts",
+        "default": "./dist/node/index.js"
+      },
+      "default": {
+        "types": "./dist/common.d.ts",
+        "default": "./dist/node/index.js"
+      }
     },
     "./core": "./dist/core/index.js",
     "./browser": {
