@@ -468,6 +468,19 @@ describe("SqliteLocalCacheStore", () => {
     expect(text(await store.get("doc", "ed1"))).not.toBe("v1");
   });
 
+  it("wrappers with extra tables pass putMany on", async () => {
+    const { withDocStateTable } = require("../core/cache/DocStateTable");
+    const { withSummaryTable } = require("../core/cache/SummaryTable");
+    const { withFulltextTable } = require("../core/cache/FulltextTable");
+    const { withHistoryTable } = require("../core/history/HistoryTable");
+    const putMany = jest.spyOn(store, "putMany" as any);
+    const wrapped = [withDocStateTable, withSummaryTable, withFulltextTable, withHistoryTable]
+      .reduce((inner, wrap) => wrap(inner, {}), store) as LocalCacheStore;
+    await wrapped.putMany!([{ type: "doc", id: "a", value: bytes("1") }, { type: "doc", id: "b", value: bytes("2") }]);
+    expect(putMany).toHaveBeenCalledTimes(1);
+    expect(text(await store.get("doc", "b"))).toBe("2");
+  });
+
   it("getMany keeps the input order across batches, with nulls for misses", async () => {
     for (const id of ["a", "b", "c", "d"]) await store.put("doc", id, bytes(id));
     const values = await store.getMany("doc", ["d", "x", "a", "c", "a"]);

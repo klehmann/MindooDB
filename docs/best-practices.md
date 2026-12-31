@@ -629,6 +629,22 @@ status written as a plain string merges like prose, and a tally written as a
 plain number loses concurrent updates. See
 [§7.6](#76-pick-the-value-type-that-merges-the-way-you-mean).
 
+To change many documents, pass their ids to `changeDocs` instead of looping over
+`changeDoc`. Every document gets the same entry and history, but the changes are
+written together, which is several times faster:
+
+```typescript
+const { changed, skipped } = await db.changeDocs(ids, (d) => {
+  d.getData().folder = "Archive";
+});
+```
+
+It writes in parts of up to 200 changes, each completely or not at all. If a
+later part fails, a `BulkChangeError` names in `changed` what is already
+written. Missing, deleted and unreadable documents are skipped and listed in
+`skipped`. `applyDocumentUpdates` does the same for prepared updates, and
+`createDocuments` and `deleteDocuments` for creating and deleting.
+
 ### 6.3 Plan for growth before you need to
 
 Data accumulates and cannot be removed from the primary store by ordinary
