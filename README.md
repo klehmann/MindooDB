@@ -9,7 +9,7 @@ Data is encrypted on the client before it leaves the device. Even someone with f
 
 Use AI to explore this repository:
 
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/klehmann/MindooDB)
+[![Ask DeepWiki](./docs/images/ask-deepwiki.svg)](https://deepwiki.com/klehmann/MindooDB)
 
 [![MindooDB platform overview: Your data. Your keys. Every device. Click to watch the three-minute video.](./docs/images/video-platform-overview.jpg)](https://mindoodb.com/en/mindoodb/#watch-and-listen)
 
