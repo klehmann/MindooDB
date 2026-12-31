@@ -443,7 +443,11 @@ one place that decides which id space this applies to.
 > (`users_hashes`, `dbid`, `type`, `action`, group `members_hashes`, witness keys,
 > the default/DB policies) is encrypted with the **`$publicinfos`** key,
 > never the `default` key — so the server can read it without holding the default tenant key.
-> `withfields` (Tier 2) is never readable by the server.
+> The rest of a rule is in the same document, so the server can also read its `description` and
+> its `withfields` clauses, with the fields and values they check. What it cannot read is the
+> document a clause is about, so it cannot evaluate Tier 2. Names of users and groups that a
+> rule targets are encrypted once more, with the `default` key (`users_encrypted`). Do not put
+> confidential values into a clause or a description.
 
 > **Identity resolution for the revoked-key blacklist.** The server resolves the
 > caller from the **authenticated device signing key** (carried in the JWT as
@@ -613,7 +617,7 @@ interface AclRuleDoc {
   dbid: string | "*";             // "*" = all databases in the tenant
   withfields?: WithFieldClause[]; // presence makes the rule Tier 2 (client-only)
   users_hashes: string[];         // user + group hashes, plus reserved pseudo-tokens
-  users_encrypted: string;        // usernames encrypted with $publicinfos
+  users_encrypted: string;        // targeted user and group names, encrypted with `default`
   action: "allow" | "deny";
 }
 ```
@@ -2742,7 +2746,7 @@ await directory.createRule({
   withfields: [{ key: "myeditors", op: "containsAny", value: "${user.usernames}",
                 when: "after" }],
   users_hashes: ["$everyone"],
-  users_encrypted: encryptForPublicInfos(["$everyone"]),
+  users_encrypted: encryptForDefaultKey(["$everyone"]),
   action: "allow",
 }, adminKey, adminPassword);
 
@@ -2756,7 +2760,7 @@ await directory.createRule({
   withfields: [{ key: "myeditors", op: "containsAny", value: "${user.usernames}",
                 when: "before" }],
   users_hashes: ["$everyone"],
-  users_encrypted: encryptForPublicInfos(["$everyone"]),
+  users_encrypted: encryptForDefaultKey(["$everyone"]),
   action: "allow",
 }, adminKey, adminPassword);
 
@@ -2766,7 +2770,7 @@ await directory.createRule({
   ruleId: "crm_delete_by_author",
   dbid: "crm",
   users_hashes: ["$author"],
-  users_encrypted: encryptForPublicInfos(["$author"]),
+  users_encrypted: encryptForDefaultKey(["$author"]),
   action: "allow",
 }, adminKey, adminPassword);
 
@@ -2776,7 +2780,7 @@ await directory.createRule({
   ruleId: "crm_change_hr",
   dbid: "crm",
   users_hashes: [hashGroup("hr")],
-  users_encrypted: encryptForPublicInfos(["hr"]),
+  users_encrypted: encryptForDefaultKey(["hr"]),
   action: "allow",
 }, adminKey, adminPassword);
 ```

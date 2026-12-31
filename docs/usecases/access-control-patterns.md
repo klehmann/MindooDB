@@ -10,7 +10,7 @@ MindooDB provides fine-grained access control through **named encryption keys**.
 
 MindooDB uses two types of encryption keys to control who can access document content.
 
-**Default Encryption** uses the tenant's encryption key, which is a fresh AES-256 symmetric key generated when the tenant is created. This key is separate from the admin keys—the admin signing key (Ed25519) is used for signing operations, and the admin encryption key (RSA-OAEP) is used only for encrypting sensitive directory data like usernames. All members of a tenant who have the default key in their KeyBag can decrypt documents encrypted with it. This is suitable for general tenant-wide documents where all team members should have access.
+**Default Encryption** uses the tenant's encryption key, which is a fresh AES-256 symmetric key generated when the tenant is created. This key is separate from the admin keys—the admin signing key (Ed25519) is used for signing operations, and the admin encryption key (RSA-OAEP) opens what is sealed to the administrators, such as join requests. Usernames in the directory are encrypted with the default key, so that members can read them. All members of a tenant who have the default key in their KeyBag can decrypt documents encrypted with it. This is suitable for general tenant-wide documents where all team members should have access.
 
 **Named Key Encryption** uses separate symmetric keys that are identified by a key ID and stored in the user's KeyBag. Only users who possess a specific named key can decrypt documents encrypted with that key. This enables fine-grained, document-level access control. For example, a document encrypted with the key ID `"hr-confidential"` can only be read by users who have that specific key in their KeyBag.
 
