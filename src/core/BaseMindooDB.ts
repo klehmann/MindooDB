@@ -12967,8 +12967,12 @@ export class BaseMindooDB implements MindooDB {
             );
             continue;
           }
+          // Prepared on a copy: the cached document may be evicted, and then
+          // saved to the L2 cache, before the batch is written. Sharing its
+          // Automerge state would save the delete change of a document that
+          // is still marked alive, or of a batch that is never written.
           preparedByIndex[index] = await this.prepareLifecycleEntry(
-            internalDoc,
+            { ...internalDoc, doc: Automerge.clone(internalDoc.doc) },
             "doc_delete",
             options.signingKeyPair,
             options.signingKeyPassword,
@@ -18119,6 +18123,11 @@ export class BaseMindooDB implements MindooDB {
       return !persistedHashes.has(parsed.automergeHash);
     });
 
+    if (missingMetadata.length === 0 && internal.isDeleted !== indexEntry.isDeleted) {
+      // The record has every change but not the lifecycle state they lead to
+      // (bulk deletes of earlier versions could leave such records).
+      return null;
+    }
     if (missingMetadata.length === 0) {
       // No real deltas (changeSeq pointer drift only). Promote and return,
       // marked dirty so the record is rewritten under the current changeSeq:

@@ -740,4 +740,59 @@ describe("BaseMindooDB L1/L2 document cache", () => {
       reads.restore();
     }
   }, 60000);
+
+  describe("bulk deletes of more documents than L1 holds", () => {
+    const openSmall = () => tenant.openDB("bulkdeletel2", { documentCacheConfig: { maxEntries: 4 } });
+
+    async function createAll(db: Awaited<ReturnType<typeof openSmall>>, count: number) {
+      const docs = await db.createDocuments(Array.from({ length: count }, (_, n) => ({ initialValues: { n } })));
+      return docs.map((doc) => doc.getId());
+    }
+
+    it("leaves no document alive and brings every one back", async () => {
+      const db = await openSmall();
+      const ids = await createAll(db, 20);
+      await db.deleteDocuments(ids);
+      for (const id of ids) await expect(db.getDocument(id)).rejects.toThrow();
+      for (const id of ids) await db.undeleteDocument(id);
+      expect((await db.getAllDocumentIds()).sort()).toEqual([...ids].sort());
+      for (const [n, id] of ids.entries()) expect((await db.getDocument(id)).getData().n).toBe(n);
+    }, 30000);
+
+    it("keeps nothing of a batch that was not written", async () => {
+      const db = await openSmall();
+      const ids = await createAll(db, 20);
+      const internal = db as any;
+      const put = internal.putLocalEntries;
+      internal.putLocalEntries = async () => { throw new Error("disk full"); };
+      await expect(db.deleteDocuments(ids)).rejects.toThrow("disk full");
+      internal.putLocalEntries = put;
+      for (const id of ids) {
+        const doc = await db.getDocument(id);
+        await db.changeDoc(doc, (d) => { d.getData().after = true; });
+      }
+      // Rebuilt from the store alone, every document has the later change.
+      await internal.flushToCache(new InMemoryLocalCacheStore());
+      internal.docCache.clear();
+      await cacheStore.clear();
+      internal.l2RecordChangeSeqs.clear();
+      for (const id of ids) expect((await db.getDocument(id)).getData().after).toBe(true);
+    }, 30000);
+
+    it("heals a record that has the delete change but says alive", async () => {
+      const db = await openSmall();
+      const [id] = await createAll(db, 1);
+      const internal = db as any;
+      await db.deleteDocument(id);
+      const cached = internal.docCache.get(id);
+      cached.isDeleted = false;
+      await internal.flushDirtyDocToCache((tenant as any).cacheManager.getStore(), internal.getCachePrefix(), id, cached);
+      internal.docCache.delete(id);
+      internal.dirtyDocIds.delete(id);
+      internal.index.get(id).changeSeq += 1;
+      await expect(db.getDocument(id)).rejects.toThrow();
+      await db.undeleteDocument(id);
+      expect((await db.getDocument(id)).getData().n).toBe(0);
+    }, 30000);
+  });
 });
