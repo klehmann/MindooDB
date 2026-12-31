@@ -7,10 +7,6 @@ Apps collaborate and sync data without ever giving a server access to the conten
 
 Data is encrypted on the client before it leaves the device. Even someone with full access to your infrastructure — database dumps, backups, logs — gets nothing but ciphertext. No plaintext on the server, no server-side keys, no trust required.
 
-Use AI to explore this repository:
-
-[![Ask DeepWiki](./docs/images/ask-deepwiki.svg)](https://deepwiki.com/klehmann/MindooDB)
-
 [![MindooDB platform overview: Your data. Your keys. Every device. Click to watch the three-minute video.](./docs/images/video-platform-overview.jpg)](https://mindoodb.com/en/mindoodb/#watch-and-listen)
 
 **[MindooDB](#key-features)** is the database for your own apps. **[Haven](#mindoodb-haven--the-graphical-client)** is the ready-made workspace built on it, with chat, calls, mail, office apps and an app platform.
