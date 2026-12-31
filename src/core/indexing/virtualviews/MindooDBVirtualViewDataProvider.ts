@@ -1,3 +1,4 @@
+import { BatchSize } from "../BatchSize";
 import type { IterateChangesOptions, MindooDB, MindooDoc, ProcessChangesCursor } from "../../types";
 import { matchesAnyDocIdPrefix, normalizeDocIdPrefixes, sameIdPrefixes } from "../../utils/idGeneration";
 import { isPreEpochFeedCursor } from "../../utils/feedCursor";
@@ -85,6 +86,7 @@ export type FilingAwareDocumentFilter = ((doc: MindooDoc) => boolean) & {
  */
 export class MindooDBVirtualViewDataProvider implements IVirtualViewDataProvider, IFilingAwareDataProvider {
   private readonly origin: string;
+  private readonly batch = new BatchSize();
   private readonly db: MindooDB;
   private readonly filterFunction: DocumentFilterFunction | null;
   private readonly includeAllDocumentFields: boolean;
@@ -217,7 +219,7 @@ export class MindooDBVirtualViewDataProvider implements IVirtualViewDataProvider
     }
     const view = this.view;
 
-    const applyBatchSize = options?.applyBatchSize ?? 100;
+    this.batch.start(options, 100);
     const onProgress = options?.onProgress;
     const signal = options?.signal;
     // Best-effort total for progress reporting; changes arriving mid-run
@@ -308,12 +310,16 @@ export class MindooDBVirtualViewDataProvider implements IVirtualViewDataProvider
       processed++;
       processedInBatch++;
 
-      if (processedInBatch >= applyBatchSize) {
+      if (processedInBatch >= this.batch.size) {
         applyPendingChanges();
         processedInBatch = 0;
+        // Let SQLite writes keep pace: "stopped" then means written.
+        await view.sqlSettled();
+        this.batch.applied();
         if (stopRequested()) {
           return;
         }
+        this.batch.next();
       }
     }
 

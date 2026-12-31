@@ -1,3 +1,4 @@
+import { BatchSize } from "../BatchSize";
 import type { ProcessChangesCursor } from "../../types";
 import type { IVirtualViewDataProvider, VirtualViewUpdateOptions } from "../virtualviews/IVirtualViewDataProvider";
 import type { VirtualView } from "../virtualviews/VirtualView";
@@ -129,6 +130,7 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
    * the pending filing documents, so an interrupted run goes on with them.
    */
   private unfinished: Set<string> | null = null;
+  private readonly batch = new BatchSize();
 
   constructor(options: SummaryVirtualViewDataProviderOptions) {
     this.origin = options.origin;
@@ -410,9 +412,9 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
     const unordered = ordered ? null : [...this.candidateEntries(forced, delta, entryOf)];
     const candidates: Iterable<DocumentSummaryEntry> | AsyncIterable<DocumentSummaryEntry> = ordered?.entries ?? unordered!;
     const total = ordered ? ordered.total : unordered!.length;
-    let batchSize = Math.max(1, options?.applyBatchSize ?? DEFAULT_ROW_BATCH);
     // What is left is written with every batch: not too often for many.
-    if (unordered) batchSize = Math.max(batchSize, Math.ceil(total / 20));
+    const atLeast = unordered ? Math.ceil(total / 20) : 1;
+    this.batch.start(options, DEFAULT_ROW_BATCH, atLeast);
     let processed = 0;
     let inBatch = 0;
     let lastPause = Date.now();
@@ -421,7 +423,7 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
       for await (const entry of candidates) {
         this.evaluateEntry(entry, change, columns, textScores, textScoresRaw);
         processed++;
-        if (++inBatch < batchSize || processed === total) continue;
+        if (++inBatch < this.batch.size || processed === total) continue;
         // Batch boundary: apply, checkpoint, report, maybe stop.
         inBatch = 0;
         if (unordered) {
@@ -440,6 +442,7 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
           this.appliedPosition = null;
           throw error;
         }
+        this.batch.applied(atLeast);
         if (options?.signal && Date.now() - lastPause > PAUSE_AFTER_MS) {
           await new Promise((resolve) => setTimeout(resolve, 0));
           lastPause = Date.now();
@@ -450,6 +453,7 @@ export class SummaryVirtualViewDataProvider implements IVirtualViewDataProvider,
           this.lastTextScores = textScores;
           return;
         }
+        this.batch.next();
       }
       this.unfinished = null;
     } finally {

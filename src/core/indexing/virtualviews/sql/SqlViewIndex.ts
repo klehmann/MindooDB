@@ -64,6 +64,8 @@ export interface ViewChangeBatch {
   removals: Iterable<string>;
   /** Documents (re)entering the view with their column values (`decryptionKeyId` optional). */
   additions: Iterable<{ docId: string; values: Record<string, unknown>; decryptionKeyId?: string }>;
+  /** Written with the change, as `writeState` does. */
+  state?: unknown;
 }
 
 /** A stored row of a document: its keys and the keys of its category path (root '' first). */
@@ -82,6 +84,8 @@ export class SqlViewIndex {
   private initialized = false;
   /** Counts the changes made through this index (navigators re-read what they hold when it moves). */
   private generation = 0;
+  /** The state in the table as last written here. */
+  private writtenState: string | null = null;
 
   constructor(
     private readonly sql: SqliteExecutor,
@@ -192,6 +196,7 @@ export class SqlViewIndex {
   /** Deletes the view's rows, categories and state. */
   async clear(): Promise<void> {
     await this.init();
+    this.writtenState = null;
     for (const table of Object.values(SQL_VIEW_TABLES)) {
       await this.sql.run(`DELETE FROM ${table} WHERE view_id = ?`, [this.viewId]);
     }
@@ -202,6 +207,7 @@ export class SqlViewIndex {
   /** Deletes the view entirely (rows, categories, state). */
   async drop(): Promise<void> {
     await this.init();
+    this.writtenState = null;
     for (const table of Object.values(SQL_VIEW_TABLES)) {
       await this.sql.run(`DELETE FROM ${table} WHERE view_id = ?`, [this.viewId]);
     }
@@ -225,6 +231,7 @@ export class SqlViewIndex {
     if (own) return false;
     const source = await this.sql.get(`SELECT state FROM ${t.meta} WHERE view_id = ?`, [sourceViewId]);
     if (!source) return false;
+    this.writtenState = null;
     await this.sql.exec("BEGIN IMMEDIATE");
     try {
       for (const table of [t.row, t.cat, t.doc]) {
@@ -405,9 +412,11 @@ export class SqlViewIndex {
       }
 
       await this.writeDeltas(deltas);
-      await this.removeEmptyCategories([...deltas.keys()].filter((key) => key !== ""));
+      if (removed > 0) await this.removeEmptyCategories([...deltas.keys()].filter((key) => key !== ""));
+      if (batch.state !== undefined) await this.writeState(batch.state);
       await this.sql.exec("COMMIT");
     } catch (error) {
+      this.writtenState = null;
       await this.sql.exec("ROLLBACK").catch(() => {});
       throw error;
     }
@@ -488,10 +497,12 @@ export class SqlViewIndex {
 
   async writeState(state: unknown): Promise<void> {
     await this.init();
-    await this.sql.run(`INSERT OR REPLACE INTO ${SQL_VIEW_TABLES.meta} (view_id, state) VALUES (?, ?)`, [
-      this.viewId,
-      JSON.stringify(state),
-    ]);
+    const json = JSON.stringify(state);
+    // Unchanged after a stopped run, for example: no commit for nothing.
+    if (json === this.writtenState) return;
+    this.writtenState = null;
+    await this.sql.run(`INSERT OR REPLACE INTO ${SQL_VIEW_TABLES.meta} (view_id, state) VALUES (?, ?)`, [this.viewId, json]);
+    this.writtenState = json;
   }
 
   /** Removes the documents of an origin that were encrypted with a key (key revoked). */

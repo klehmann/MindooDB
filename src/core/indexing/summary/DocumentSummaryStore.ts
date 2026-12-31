@@ -1,3 +1,4 @@
+import { BatchSize } from "../BatchSize";
 import type { IterateChangesOptions, MindooDB, ProcessChangesCursor } from "../../types";
 import type { LocalCacheStore } from "../../cache/LocalCacheStore";
 import { isPreEpochFeedCursor } from "../../utils/feedCursor";
@@ -89,6 +90,7 @@ function hashDocId(docId: string): number {
  */
 export class DocumentSummaryStore implements ICacheable {
   private readonly db: MindooDB;
+  private readonly batch = new BatchSize();
   private config: ResolvedSummaryConfig;
   private configFingerprint: string;
   /**
@@ -534,7 +536,7 @@ export class DocumentSummaryStore implements ICacheable {
     await this.seedConfigFromSetupDoc();
     await this.ensureRestored();
 
-    const applyBatchSize = options?.applyBatchSize ?? 100;
+    this.batch.start(options, 100);
     const onProgress = options?.onProgress;
     const signal = options?.signal;
 
@@ -573,12 +575,14 @@ export class DocumentSummaryStore implements ICacheable {
       processed++;
       processedInBatch++;
 
-      if (processedInBatch >= applyBatchSize) {
+      if (processedInBatch >= this.batch.size) {
         processedInBatch = 0;
         this.cacheManager?.markDirty();
+        this.batch.applied();
         if (stopRequested()) {
           return;
         }
+        this.batch.next();
       }
     }
 
@@ -609,12 +613,14 @@ export class DocumentSummaryStore implements ICacheable {
         processed++;
         processedInBatch++;
 
-        if (processedInBatch >= applyBatchSize) {
+        if (processedInBatch >= this.batch.size) {
           processedInBatch = 0;
           this.cacheManager?.markDirty();
+          this.batch.applied();
           if (stopRequested()) {
             return;
           }
+          this.batch.next();
         }
       }
       if (!restarted) {

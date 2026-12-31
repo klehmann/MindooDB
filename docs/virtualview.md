@@ -656,6 +656,8 @@ Key behaviors:
 - **Interruption is always clean**: the current batch is applied to the view before the run stops, so the view state and the provider cursor stay consistent. Nothing is half-applied.
 - **Resumption is automatic**: the provider cursor points at the last applied document, so the next `update()` call continues exactly where the interrupted run stopped — no work is repeated. This also holds across app restarts when the provider state is persisted via `exportCacheState()` / `importCacheState()` (which the view cache does automatically).
 
+Instead of `applyBatchSize`, `applyBatchMs` asks for batches that take about so many milliseconds, writing them included. The number of documents follows from the batches before, so the first ones can be off. For a view kept in SQLite each batch is a commit: very short batches make the whole run longer.
+
 `countChangesSince(cursor)` is also available directly on the database for building "N documents pending" indicators before starting an update.
 
 `phase` names what the run does: `summary`, `fulltext` or `view`. Views on the summary buffer (the default for `withDB`) go through these phases, and all report progress and can be stopped:
