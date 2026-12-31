@@ -2719,11 +2719,20 @@ export interface BulkChangeOptions extends ChangeOptions {
   batchSize?: number;
 }
 
-/** Result of `MindooDB.changeDocs()` and `applyDocumentUpdates()`. */
+/** Options accepted by `MindooDB.undeleteDocuments()`. */
+export interface BulkUndeleteOptions extends UndeleteOptions, Pick<BulkChangeOptions, "batchSize"> {}
+
+/**
+ * Result of `MindooDB.changeDocs()`, `applyDocumentUpdates()` and
+ * `undeleteDocuments()`.
+ */
 export interface BulkChangeResult {
   /** Ids of the changed documents, without repetition. */
   changed: string[];
-  /** Ids left alone because the document is missing, deleted or not readable. */
+  /**
+   * Ids left alone because the document is missing, deleted (for an undelete:
+   * not deleted) or not readable.
+   */
   skipped: string[];
 }
 
@@ -6663,6 +6672,18 @@ export interface MindooDB {
    * @return A promise that resolves when the document is undeleted
    */
   undeleteDocument(docId: string, options?: UndeleteOptions): Promise<void>;
+
+  /**
+   * Undelete many documents with few store writes.
+   *
+   * Every document gets the same entry as with its own `undeleteDocument()`,
+   * after the same checks. The entries are written in parts and reported like
+   * those of {@link changeDocs}. Documents that are missing, purged, not
+   * deleted or not readable are skipped and listed.
+   *
+   * @param docIds IDs of the documents to bring back.
+   */
+  undeleteDocuments(docIds: string[], options?: BulkUndeleteOptions): Promise<BulkChangeResult>;
 
   /**
    * Change a document. This internally produces a binary Automerge change

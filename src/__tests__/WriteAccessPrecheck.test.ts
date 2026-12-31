@@ -248,6 +248,36 @@ describe("client write-policy prechecks (§9)", () => {
     expect((await change([ids[0], ids[1], ids[3]])).changed).toEqual([ids[0], ids[1], ids[3]]);
   }, 90000);
 
+  it("undeleteDocuments checks every document before writing any", async () => {
+    const crm = await writerTenant.openDB("crm");
+    const alice = { signingKeyPair: aliceSigning, signingKeyPassword: alicePassword };
+    const bob = { signingKeyPair: bobSigning, signingKeyPassword: bobPassword };
+    const ids: string[] = [];
+    for (let n = 0; n < 4; n++) {
+      const doc = await crm.createDocument({
+        ...(n === 2 ? bob : alice),
+        bypassAccessControlPrecheck: true,
+        initialValues: { form: "CRMContact", myeditors: [aliceUsername] },
+      });
+      ids.push(doc.getId());
+    }
+    for (const [n, id] of ids.entries()) {
+      await crm.deleteDocument(id, { ...(n === 2 ? bob : alice), bypassAccessControlPrecheck: true });
+    }
+    const deleted = async () => ids.filter((id) => !live.includes(id));
+    let live: string[] = await crm.getAllDocumentIds();
+    expect(await deleted()).toEqual(ids);
+    // Only the author may undelete, and the third one is Bob's.
+    await expect(crm.undeleteDocuments(ids, alice)).rejects.toBeInstanceOf(AccessDeniedError);
+    live = await crm.getAllDocumentIds();
+    expect(await deleted()).toEqual(ids);
+    const error = await crm.undeleteDocuments(ids, { ...alice, batchSize: 2 }).then(() => null, (e) => e);
+    expect(error).toBeInstanceOf(BulkChangeError);
+    expect((error as BulkChangeError).changed).toEqual(ids.slice(0, 2));
+    live = await crm.getAllDocumentIds();
+    expect(await deleted()).toEqual(ids.slice(2));
+  }, 90000);
+
   it("takes the Tier 2 before-state from the change, not from the mutable document cache", async () => {
     const crm = await writerTenant.openDB("crm");
     const doc = await crm.createDocument({

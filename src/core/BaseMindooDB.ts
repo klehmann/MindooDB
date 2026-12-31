@@ -49,6 +49,7 @@ import {
   UndeleteOptions,
   BulkChangeOptions,
   BulkChangeResult,
+  BulkUndeleteOptions,
   ChangeOptions,
   PatchOptions,
   CUSTOM_DOC_ID_REGEX,
@@ -700,6 +701,8 @@ interface ChangeBatch {
   bytes: number;
   /** Attachments the callbacks uploaded, removed again if the part fails. */
   uploads: Array<{ docId: string; attachmentId: string }>;
+  /** The changes bring deleted documents back. */
+  undelete: boolean;
 }
 
 interface InternalDoc {
@@ -16425,15 +16428,56 @@ export class BaseMindooDB implements MindooDB {
     );
   }
 
+  async undeleteDocuments(
+    docIds: string[],
+    options: BulkUndeleteOptions = {},
+  ): Promise<BulkChangeResult> {
+    const { signingKeyPair, signingKeyPassword } = options;
+    const changeMessage = encodeChangeAttribution(options.attribution);
+    return this.runBulkChange("undeleteDocuments", docIds, options.batchSize, async (docId, _index, batch) => {
+      const fork = await this.forkForBatch(docId, batch);
+      await this.assertLifecycleMutationAllowed(
+        "doc_undelete",
+        signingKeyPair,
+        signingKeyPassword,
+        this.usernameHashFromInternalDoc(fork),
+        docId,
+      );
+      if (!fork.isDeleted) return false;
+      const { newDoc, now, fullEntry, automergeHash, entryId } = await this.prepareLifecycleEntry(
+        fork,
+        "doc_undelete",
+        signingKeyPair,
+        signingKeyPassword,
+        options.bypassAccessControlPrecheck,
+        changeMessage,
+      );
+      this.registerAutomergeHashMapping(docId, automergeHash, entryId);
+      fork.doc = newDoc;
+      fork.isDeleted = false;
+      batch.changes.push({
+        fork,
+        entries: [fullEntry],
+        changeBytes: [Automerge.getLastLocalChange(newDoc)!],
+        now,
+        signingKeyPair,
+        signingKeyPassword,
+      });
+      batch.bytes += fullEntry.encryptedData.byteLength;
+    }, true);
+  }
+
   /**
    * Runs `prepare` for every id and writes the prepared changes in parts, see
-   * {@link MindooDB.changeDocs}.
+   * {@link MindooDB.changeDocs}. `prepare` returns false for a document that
+   * needs no change.
    */
   private async runBulkChange(
     operation: string,
     docIds: string[],
     batchSize: number | undefined,
-    prepare: (docId: string, index: number, batch: ChangeBatch) => Promise<void>,
+    prepare: (docId: string, index: number, batch: ChangeBatch) => Promise<void | false>,
+    undelete = false,
   ): Promise<BulkChangeResult> {
     this.assertWritable(operation);
     for (const docId of docIds) this.assertDraftMayWrite(docId);
@@ -16448,10 +16492,10 @@ export class BaseMindooDB implements MindooDB {
 
     let next = 0;
     while (next < docIds.length) {
-      const batch: ChangeBatch = { forks: new Map(), changes: [], bytes: 0, uploads: [] };
+      const batch: ChangeBatch = { forks: new Map(), changes: [], bytes: 0, uploads: [], undelete };
       const end = Math.min(docIds.length, next + maxDocs);
       // An id that occurs again waits for its earlier change.
-      const running = new Map<string, Promise<void>>();
+      const running = new Map<string, Promise<unknown>>();
       try {
         // Loading, encrypting and signing mostly wait, so several documents
         // are prepared at a time (as in deleteDocuments).
@@ -16464,7 +16508,7 @@ export class BaseMindooDB implements MindooDB {
               const run = (running.get(docId) ?? Promise.resolve()).then(() => prepare(docId, index, batch));
               running.set(docId, run.catch(() => undefined));
               try {
-                await run;
+                if ((await run) === false) skipped.add(docId);
               } catch (error) {
                 if (this.isSkippedInBulk(error, docId)) {
                   skipped.add(docId);
@@ -16506,13 +16550,13 @@ export class BaseMindooDB implements MindooDB {
     const seqBeforeLoad = this.index.get(docId)?.changeSeq;
     const loaded = await this.loadDocumentInternal(docId);
     if (!loaded) throw new DocumentNotFoundError(docId);
-    if (loaded.isDeleted) throw new DocumentDeletedError(docId);
+    if (loaded.isDeleted && !batch.undelete) throw new DocumentDeletedError(docId);
     await this.assertCurrentSealedAccess(loaded);
     // The number says which state was copied. Of a document that is not cached
     // any more only the one from before the load is certain.
     const cached = this.docCache.get(docId);
     const current = cached ?? loaded;
-    if (current.isDeleted) throw new DocumentDeletedError(docId);
+    if (current.isDeleted && !batch.undelete) throw new DocumentDeletedError(docId);
     const doc: InternalDoc = { ...current, doc: Automerge.clone(current.doc) };
     batch.forks.set(docId, { doc, changeSeq: cached ? this.index.get(docId)?.changeSeq : seqBeforeLoad });
     return doc;
@@ -16527,11 +16571,12 @@ export class BaseMindooDB implements MindooDB {
     changed: Set<string>,
     skipped: Set<string>,
   ): Promise<void> {
-    // Deleted, or no longer readable, while the part was prepared.
+    // Deleted (or brought back by someone else), or no longer readable, while
+    // the part was prepared.
     const gone = new Set<string>();
     for (const [docId, { doc }] of batch.forks) {
       const entry = this.index.get(docId);
-      const readable = !entry || (!entry.isDeleted && entry.accessState === "visible");
+      const readable = !entry || (entry.isDeleted === batch.undelete && entry.accessState === "visible");
       if (!readable || !(await this.tenant.hasDecryptionKey(doc.decryptionKeyId))) gone.add(docId);
     }
     const changes = batch.changes.filter((change) => !gone.has(change.fork.id));
@@ -16575,6 +16620,7 @@ export class BaseMindooDB implements MindooDB {
           (doc) => Automerge.applyChanges(doc, bytes)[0],
         );
         cached.lastModified = Math.max(cached.lastModified, last.now);
+        if (batch.undelete) cached.isDeleted = false;
       } else if (this.index.get(docId)?.changeSeq === fork.changeSeq) {
         internalDoc = fork.doc;
         internalDoc.lastModified = last.now;
@@ -16583,7 +16629,7 @@ export class BaseMindooDB implements MindooDB {
         // new number makes the next read apply this one to its L2 record.
         const entry = this.index.get(docId)!;
         this.updateIndex(
-          docId, Math.max(entry.lastModified, last.now), entry.isDeleted, entry.decryptionKeyId,
+          docId, Math.max(entry.lastModified, last.now), entry.isDeleted && !batch.undelete, entry.decryptionKeyId,
           "visible", entry.awaitingWitness, entry.witnessed, true,
         );
         continue;
@@ -16607,7 +16653,8 @@ export class BaseMindooDB implements MindooDB {
     }
 
     const user = (await this.tenant.getCurrentUserId()).userSigningPublicKey;
-    for (const { internalDoc, last } of written) {
+    // Like undeleteDocument, a bulk undelete writes no snapshots.
+    for (const { internalDoc, last } of batch.undelete ? [] : written) {
       await this.maybeWriteSnapshotForDocument(internalDoc, {
         signingKeyPair: last.signingKeyPair,
         signingKeyPassword: last.signingKeyPassword,

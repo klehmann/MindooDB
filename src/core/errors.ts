@@ -72,7 +72,8 @@ export function isDocumentMissingError(error: unknown): boolean {
 }
 
 /**
- * Error thrown by `MindooDB.changeDocs()` and `applyDocumentUpdates()` when a
+ * Error thrown by `MindooDB.changeDocs()`, `applyDocumentUpdates()` and
+ * `undeleteDocuments()` when a
  * later part of the call fails after earlier parts were written. Nothing of
  * the failed part and of the parts after it was written.
  */

@@ -175,4 +175,22 @@ describe("concurrent change and delete on two replicas", () => {
     },
     60000,
   );
+
+  it("a bulk undelete keeps what another device changed or undeleted meanwhile", async () => {
+    const ids = [await sharedDocument(), await sharedDocument(), await sharedDocument()];
+    await editorDb.deleteDocuments(ids);
+    // The other device has not seen the delete yet and edits the first one.
+    const doc = await deleterDb.getDocument(ids[0]);
+    await deleterDb.changeDoc(doc, (d) => { d.getData().title = "Edited elsewhere"; });
+    await sync("editor first");
+    await deleterDb.undeleteDocument(ids[1]);
+    await sync("editor first");
+
+    expect(await editorDb.undeleteDocuments(ids)).toEqual({ changed: [ids[0], ids[2]], skipped: [ids[1]] });
+    await sync("editor first");
+    for (const db of [editorDb, deleterDb]) {
+      expect(await db.getAllDocumentIds()).toEqual(expect.arrayContaining(ids));
+      expect((await db.getDocument(ids[0])).getData()).toMatchObject({ title: "Edited elsewhere", status: "draft" });
+    }
+  }, 60000);
 });

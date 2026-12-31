@@ -643,7 +643,8 @@ It writes in parts of up to 200 changes, each completely or not at all. If a
 later part fails, a `BulkChangeError` names in `changed` what is already
 written. Missing, deleted and unreadable documents are skipped and listed in
 `skipped`. `applyDocumentUpdates` does the same for prepared updates, and
-`createDocuments` and `deleteDocuments` for creating and deleting.
+`undeleteDocuments` brings deleted documents back in the same way.
+`createDocuments` and `deleteDocuments` create and delete many at once.
 
 ### 6.3 Plan for growth before you need to
 

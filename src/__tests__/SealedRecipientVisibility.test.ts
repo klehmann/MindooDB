@@ -123,6 +123,23 @@ describe("sealed recipient visibility", () => {
     expect(by).toEqual(["bob again", "alice", "bob again"]);
   });
 
+  it("undeleteDocuments brings sealed documents back for all readers", async () => {
+    const db = await alice.tenant.openDB("bulkundo");
+    const ids: string[] = [];
+    for (let n = 0; n < 3; n++) {
+      ids.push((await db.createDocument({ recipients: [bob.username], initialValues: { n } })).getId());
+    }
+    await syncAll(fixture, "bulkundo");
+    const bobDb = await bob.tenant.openDB("bulkundo");
+    await bobDb.deleteDocuments(ids);
+    expect((await bobDb.undeleteDocuments(ids)).changed).toEqual(ids);
+    await syncAll(fixture, "bulkundo");
+    expect(await Promise.all(ids.map(async (id) => (await db.getDocument(id)).getData().n))).toEqual([0, 1, 2]);
+    const carolDb = await carol.tenant.openDB("bulkundo");
+    await carolDb.syncStoreChanges();
+    expect(await carolDb.undeleteDocuments(ids)).toEqual({ changed: [], skipped: ids });
+  });
+
   it("readers can change; non-recipients and removed readers cannot", async () => {
     const db = await alice.tenant.openDB("rw");
     const doc = await db.createDocument({

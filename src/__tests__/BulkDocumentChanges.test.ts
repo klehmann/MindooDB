@@ -253,4 +253,45 @@ describe("bulk document changes", () => {
     expect(dataA.n).toBeUndefined();
     expect(dataB).toMatchObject({ title: "later", m: { deep: 1 } });
   }, 30000);
+
+  it("undeletes many documents, one write and one event per part", async () => {
+    const ids = await create(300);
+    const [alive, purged] = [ids[0], ids[1]];
+    await db.deleteDocuments(ids.slice(1));
+    await db.purgeDocumentHistory(purged);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const events: any[] = [];
+    const stop = db.addChangeListener!((event) => events.push(event));
+    let result: any;
+    const sizes = await writes(async () => {
+      result = await db.undeleteDocuments([...ids, ids[5], "missing"], { batchSize: 200, attribution: { kind: "agent", via: "test" } as any });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    stop();
+    expect(events.length).toBeLessThanOrEqual(2);
+    expect(result.changed).toEqual(ids.slice(2));
+    expect(result.skipped).toEqual([alive, purged, "missing"]);
+    expect(sizes).toEqual([198, 100]);
+    const back = await stored(ids.slice(2));
+    expect(back.map((d) => d.n)).toEqual(ids.slice(2).map((_, k) => k + 2));
+    expect((await db.getAllDocumentIds()).length).toBe(299);
+    // They can be deleted and changed again.
+    expect((await db.changeDocs(ids.slice(2, 5), (d) => { d.getData().n = -1; })).changed).toHaveLength(3);
+    await db.deleteDocuments(ids.slice(2, 5));
+    expect((await db.undeleteDocuments(ids.slice(2, 5))).changed).toEqual(ids.slice(2, 5));
+    expect((await stored(ids.slice(2, 5))).map((d) => d.n)).toEqual([-1, -1, -1]);
+  }, 60000);
+
+  it("undelete leaves everything deleted when its write fails", async () => {
+    const ids = await create(6);
+    await db.deleteDocuments(ids);
+    const internal = db as any;
+    const put = internal.putLocalEntries;
+    internal.putLocalEntries = () => Promise.reject(new Error("disk full"));
+    await expect(db.undeleteDocuments(ids)).rejects.toThrow("disk full");
+    internal.putLocalEntries = put;
+    expect(await db.getAllDocumentIds()).toEqual([]);
+    expect((await db.undeleteDocuments(ids)).changed).toEqual(ids);
+    expect(await db.getAllDocumentIds()).toHaveLength(6);
+  }, 30000);
 });

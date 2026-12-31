@@ -434,6 +434,19 @@ describe.each([
     for (const [n, id] of ids.entries()) expect((await live.getDocument(id)).getData().stage).toBe(`bulk-${n}`);
   }, 30000);
 
+  it("undeletes many documents in a draft and leaves the live database alone until commit", async () => {
+    const live = await openLive();
+    const ids = await seed(live, 12, random(5));
+    await live.deleteDocuments(ids);
+    const draft = await tenant.createDraft!({ label: "bulk undelete" });
+    const inDraft = await draft.openDB("crm");
+    expect((await inDraft.undeleteDocuments(ids, { batchSize: 5 })).changed).toEqual(ids);
+    expect(await inDraft.getAllDocumentIds()).toEqual(expect.arrayContaining(ids));
+    expect((await live.getAllDocumentIds()).filter((id) => ids.includes(id))).toEqual([]);
+    expect((await draft.commit()).finished).toBe(true);
+    expect(await live.getAllDocumentIds()).toEqual(expect.arrayContaining(ids));
+  }, 30000);
+
   it("keeps parallel drafts apart and commits them one after the other", async () => {
     const live = await openLive();
     const ids = await seed(live, 6, random(9));

@@ -56,7 +56,7 @@ await db.undeleteDocument(doc.getId(), { attribution });
 | `changeDoc`, `changeDocs` | `ChangeOptions.attribution` |
 | `applyDocumentUpdate`, `applyDocumentUpdates`, `applyJsonPatch`, `applyTextPatch`, `applyRichTextPatch`, `applyRichTextStepsPatch` | last argument `PatchOptions.attribution` |
 | `deleteDocument`, `deleteDocuments` | `DeleteOptions.attribution` |
-| `undeleteDocument` | `UndeleteOptions.attribution` |
+| `undeleteDocument`, `undeleteDocuments` | `UndeleteOptions.attribution` |
 | `addRecipients`, `removeRecipients`, `setRecipients` | `RecipientChangeOptions.attribution` |
 
 Notes:
