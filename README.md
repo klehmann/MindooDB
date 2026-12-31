@@ -11,6 +11,10 @@ Use AI to explore this repository:
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/klehmann/MindooDB)
 
+[![MindooDB platform overview: Your data. Your keys. Every device. Click to watch the three-minute video.](./docs/images/video-platform-overview.jpg)](https://mindoodb.com/en/mindoodb/#watch-and-listen)
+
+**[MindooDB](#key-features)** is the database for your own apps. **[Haven](#mindoodb-haven--the-graphical-client)** is the ready-made workspace built on it, with chat, calls, mail, office apps and an app platform.
+
 ## The Problem
 
 Traditional databases trust the server. If your hosting provider is compromised, your data is exposed. Even "encrypted at rest" solutions decrypt data on the server to answer queries. **MindooDB takes a different approach**: encryption keys never leave your clients, and all querying happens on the client.
@@ -51,23 +55,50 @@ Public keys are not secret and travel the same way: users and their devices are 
 | 🔗 **Tamperproof History** | Append-only and hash-chained, so any tampering is detectable. |
 | 🤝 **Collaboration** | Built on [Automerge](https://automerge.org/) CRDTs. Concurrent edits merge automatically. |
 | 🔑 **Fine-grained Access** | Named encryption keys for sensitive documents, shared only with the users you choose. |
+| 📊 **Queries & Views** | Filters, joins, totals and live queries, plus categorized [Virtual Views](./docs/virtualview.md) across databases and tenants, all computed on the device. |
 | 🔎 **Full-Text Search & OCR** | Built-in encrypted full-text index. The Haven client extracts text from PDF/Office files and OCRs images. |
+| 🧭 **Vector & Geo Search** | Find documents [by meaning](./docs/vector-search.md) or [by place](./docs/geo-search.md), without telling a server what you look for. |
+| 📎 **Encrypted Attachments** | Files of any size, in encrypted chunks, with streaming in both directions. |
+| ⏱️ **Time Travel** | Open a document or a whole database [as it was on any day](./docs/timetravel.md). |
+| ⚡ **Live Messages** | Encrypted [real-time messages](#live-messages) between everyone who has a database open: typing, presence, cursors, call signaling. The server passes them on and stores nothing. |
+| 📡 **Server or Peer-to-Peer** | Sync over HTTPS, or over [Iroh](./docs/iroh.md) with servers behind a NAT and [directly between devices](./docs/p2psync.md). |
+| 📝 **Drafts** | Collect changes [on one device](./docs/drafts.md), for example those of an AI agent, and commit or discard them after a review. |
+| 🎟️ **Guests** | [Tickets](./docs/accesscontrol.md#614-guest-tickets-ptkt_ticketid-built-in) let people outside the tenant into exactly what you share. |
+
+### Watch how it works inside
+
+| [![How MindooDB stores your data](./docs/images/video-deep-dive-storage.jpg)](https://www.youtube.com/watch?v=Lj3e-CQ-OW8) | [![How MindooDB stays fast](./docs/images/video-deep-dive-speed.jpg)](https://www.youtube.com/watch?v=SNRqcWTYUhQ) | [![Where the indexes live](./docs/images/video-deep-dive-indexes.jpg)](https://www.youtube.com/watch?v=epk4OpXtlgU) |
+|---|---|---|
+| **How MindooDB stores your data**: changes, signatures and a history nobody can rewrite | **How MindooDB stays fast**: changes feed, summaries, views and smart sync | **Where the indexes live**: SQLite, from a hundred to a million documents |
 
 ## MindooDB Haven — the graphical client
 
-MindooDB is the database engine. **[Haven](https://haven.mindoodb.com)** is the graphical workspace you actually look at — a browser-based, installable PWA that turns MindooDB into a calm, end-to-end encrypted collaboration client you can use without writing any code.
+MindooDB is the database engine. **[Haven](https://haven.mindoodb.com)** is the graphical workspace you actually look at: an end-to-end encrypted place for a team's communication, documents and apps, usable without writing any code. It runs in the browser, as a [desktop app for macOS and Windows](https://mindoodb.com/en/downloads/), and as a public beta on iPhone, iPad and Android.
+
+[![The Haven film: one workspace on every device your team owns. Click to watch, 70 seconds.](./docs/images/video-haven.jpg)](https://mindoodb.com/haven-film/?lang=en)
+
+**Work together**
+
+- **Chat and calls**: encrypted rooms and direct messages, audio and video calls with screen sharing, and guests who join from a link without an account.
+- **Send files directly**: in a direct message, a file can go straight from your device to the other person's over Iroh, without being stored on a server.
+- **Mail, calendar and contacts**: between members without any mail provider, through your own mail gateway, or with the accounts you already have (Microsoft 365, Google, IMAP/CalDAV, JMAP, HCL Domino).
+- **Office documents**: Word, Excel and PowerPoint files, PDFs and sketches, edited together and offline.
+- **Multi-tenant by design**: work, personal and cross-company tenants side by side, each with its own members and keys.
+
+**Build and automate**
+
+- **App runtime**: MindooDB apps, built with the [App SDK](https://github.com/klehmann/mindoodb-app-sdk), run in a sandbox and see only the databases you grant. Hosted apps also run offline.
+- **App Store and App Builder**: install finished apps with one click, or [describe the one you are missing](https://github.com/klehmann/mindoodb-app-builder) and have it built.
+- **AI agents**: agents work with the tools the apps offer, after you switched that on. Their changes can wait in a draft until you have checked them.
+
+**Stay in control**
+
+- **Local-first**: everything is served from an encrypted replica on the device. The server is only needed for sync and only sees ciphertext.
+- **Workspace of tiles**: databases, apps, notes, web pages, videos and diagrams on pages you arrange, like home screens on a phone.
+- **Virtual Views**: categorized, totaled lists across databases and tenants, exportable to `.xlsx`.
+- **History**: compare any two revisions side by side and explore the signed change graph of every edit.
 
 ![MindooDB Haven workspace](./docs/images/haven-workspace.png)
-
-Haven is the fastest way to see MindooDB in action, and a real home for day-to-day work:
-
-- **Local-first & offline** — everything is served from a browser-local replica, so browsing, editing, and searching stay instant and keep working with no network. The server is only contacted on sync, and only ever sees ciphertext.
-- **Workspace of tiles** — arrange databases, apps, notes, web pages, videos, and live diagrams as draggable tiles across multiple pages, like home screens on a phone.
-- **App runtime** — launches MindooDB apps (built with the [App SDK](https://github.com/klehmann/mindoodb-app-sdk)) inside a sandboxed iframe, brokering every read and write through a permissioned bridge. Hosted apps can even run offline from Haven's own service worker.
-- **Virtual Views** — spreadsheet-like trees that filter, categorize, sort, and total documents across one database, several databases, or even several tenants — exportable to `.xlsx`.
-- **Database Browser & history** — inspect documents, compare any two revisions side by side, and explore the full signed change graph (DAG) of every edit.
-- **Multi-tenant by design** — run work, personal, and cross-company tenants side by side, each cryptographically independent, all in one browser.
-- **Installable PWA** — add it to an iPhone, iPad, or Android home screen and launch it in standalone mode; encrypted `.mdbhaven-backup` files move a whole environment between browsers.
 
 Haven Community is **free** and is the same client the MindooDB team uses in-house. Try it at **[haven.mindoodb.com](https://haven.mindoodb.com)**, read the full [Haven Handbook](./docs/haven-handbook.md), or explore more at [mindoodb.com](https://www.mindoodb.com).
 
@@ -85,7 +116,7 @@ pnpm add mindoodb
 
 > 📱 **React Native / Expo?** See the [React Native setup guide](./docs/reactnative.md) for mobile-specific instructions with native performance.
 >
-> ☕ **Kotlin or Java?** See [MindooDB for Kotlin and Java](./docs/kotlin-jvm.md): a coroutine client that drives the same engine through a Node.js sidecar.
+> 🦀 **Swift, Kotlin, Java, Flutter or Rust?** The [MindooDB core in Rust](https://github.com/klehmann/mindoodb-rs) has native SDKs for these platforms, and also for React Native, browsers and Node.js. It is an early version that uses the same protocol, so both kinds of clients work together in one tenant.
 
 ### Pick Your Runtime
 
@@ -275,6 +306,33 @@ Documents near in meaning, by vectors your app computes: `db.query({ near: { fie
 
 See: [Full-Text Search](./docs/fulltext-search.md), [Vector Search](./docs/vector-search.md)
 
+### Live Messages
+
+"Anna is typing", who has the document open, where a cursor is: this matters now and is worthless in a minute, so it should not end up in an append-only history. Every database therefore has a **live channel** for messages between the clients that have it open right now:
+
+```typescript
+import { isLiveTransport, openLiveChannel } from "mindoodb";
+
+const remote = await tenant.connectToServer("https://sync.example.com", "chat");
+if (isLiveTransport(remote)) {
+  const live = openLiveChannel(tenant, remote, { keyId: "default" });
+
+  live.onMessage(({ from, type, data }) => {
+    if (type === "typing") console.log(`${from} is typing`, data);
+  });
+  await live.send("typing", { room: "lobby" });
+}
+```
+
+- **Encrypted and signed**: the server relays ciphertext, and `from` is checked against the tenant directory. With a named key or a group key, only its holders can read the messages.
+- **Nothing is stored**: a message reaches whoever is connected, once. What must arrive belongs in a document.
+- **Small and seldom**: up to 8,000 bytes per message and 40 messages in ten seconds per client.
+- **Needs a server over HTTP(S)**: the channel is not available over Iroh or between peers yet.
+
+This is what Haven apps use for typing indicators, presence, call signaling, and for the offer of a direct file transfer. In a Haven app it is `session.live` of the [App SDK](https://github.com/klehmann/mindoodb-app-sdk).
+
+See: [Live channel](./docs/network-sync-protocol.md#575a-live-channel-supportslivechannel)
+
 ## Security
 
 ### Cryptographic Guarantees
@@ -325,11 +383,12 @@ Append-only storage means nothing is silently lost:
 ## Use Cases
 
 - **Multi-Tenant SaaS**: Each customer isolated with encrypted data
-- **Collaborative Editing**: Real-time co-editing with signed changes
+- **Collaborative Editing**: Several people edit the same document, even offline, and signed changes merge
 - **Secure File Sharing**: Named keys for need-to-know access
 - **Audit-Critical Systems**: Tamperproof history meets compliance requirements
 - **Local-First Apps**: Full functionality without network; sync when connected
 - **Mobile Apps**: End-to-end encrypted sync with native performance
+- **Chat & Presence**: Messages as encrypted documents, typing and presence as [live messages](#live-messages)
 - **Data Migration**: Import existing records with their original creation dates so [Time Travel](./docs/timetravel.md) reflects real history — see the [mindoodb-data-import](https://github.com/klehmann/mindoodb-data-import) example CLI (backdated import + server push)
 
 See: [Use Cases Documentation](./docs/usecases/README.md)
@@ -358,6 +417,8 @@ See: [Use Cases Documentation](./docs/usecases/README.md)
 - [Access Control & Governance](./docs/accesscontrol.md) — Encryption-key read access, admin-signed write policies, the two-tier model, witness receipts and trusted-time enforcement
 - [Invitations](./docs/invitations.md) — Invitation links and the admin-only join-request inbox: requests go to the server sealed to the admins, the admin admits matching ones in bulk, discovery brings the device in
 - [P2P Sync](./docs/p2psync.md) — Peer-to-peer synchronization
+- [Live channel](./docs/network-sync-protocol.md#575a-live-channel-supportslivechannel) — Encrypted ephemeral messages between connected clients
+- [Drafts](./docs/drafts.md) — Keep changes on one device until somebody has reviewed them
 - [Iroh transport](./docs/iroh.md) — QUIC sync without a public HTTPS URL (server, Node CLI, Haven, React Native)
 - [Attachments](./docs/attachments.md) — File storage and streaming
 - [Data Import Example](https://github.com/klehmann/mindoodb-data-import) — CLI tool that imports external data into MindooDB with historical `createdAt` timestamps for Time Travel
