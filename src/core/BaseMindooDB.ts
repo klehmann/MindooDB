@@ -1193,9 +1193,17 @@ export class BaseMindooDB implements MindooDB {
    * summary and full-text entries, so the document stayed readable but missing
    * from the summary, every view and the full-text index. At open, every
    * document with its own sealed key series is re-emitted once
-   * ({@link reemitOwnSealedDocumentsOnce}).
+   * ({@link reemitSealedDocumentsOnce}).
    */
   private sealedTrustHealReemitPending = false;
+  /**
+   * Set while restoring a metadata checkpoint written when the first read of a
+   * cached sealed document in a fresh session could drop its entry from the
+   * summary and the full-text index (see {@link keyForCachedDocument}). Every
+   * readable document of a sealed key series is then re-emitted once
+   * ({@link reemitSealedDocumentsOnce}).
+   */
+  private sealedFirstReadReemitPending = false;
   /** The restored checkpoint took deletions from metadata alone (see {@link repairRefusedDeletionsOnce}). */
   private refusedDeletionRepairPending = false;
   /**
@@ -4227,6 +4235,9 @@ export class BaseMindooDB implements MindooDB {
     if (!this.sealedTrustHealReemitPending) {
       checkpoint.sealedTrustHealReemitted = true;
     }
+    if (!this.sealedFirstReadReemitPending) {
+      checkpoint.sealedFirstReadReemitted = true;
+    }
     // Marks the cached verdicts as judged with the group members at the
     // trusted time of each entry (see groupVerdictRejudgePending).
     if (!this.groupVerdictRejudgePending) {
@@ -4535,6 +4546,7 @@ export class BaseMindooDB implements MindooDB {
         this.legacyCheckpointNeedsAuthorTrustScan = true;
       }
       this.sealedTrustHealReemitPending = checkpoint.sealedTrustHealReemitted !== true;
+      this.sealedFirstReadReemitPending = checkpoint.sealedFirstReadReemitted !== true;
       this.groupVerdictRejudgePending = checkpoint.groupVerdictsAtTrustedTime !== true;
       this.refusedDeletionRepairPending = checkpoint.deletionsJudged !== true;
       // Unreadable-document tally. Missing field means the checkpoint predates
@@ -6661,8 +6673,8 @@ export class BaseMindooDB implements MindooDB {
       this.cacheMetaDirty = true;
       this.cacheManager?.markDirty();
     }
-    if (this.sealedTrustHealReemitPending) {
-      this.reemitOwnSealedDocumentsOnce();
+    if (this.sealedTrustHealReemitPending || this.sealedFirstReadReemitPending) {
+      this.reemitSealedDocumentsOnce();
     }
     if (this.pendingUntrustedAuthors.size === 0) {
       return;
@@ -6671,21 +6683,25 @@ export class BaseMindooDB implements MindooDB {
   }
 
   /**
-   * One-time repair (see {@link sealedTrustHealReemitPending}): bump the
-   * changeSeq of every readable document sealed with its own key series
-   * (`$sealed:<docId>`: internal mail, deposited drafts, guest deposits), so
-   * the summary buffer, views and the full-text index re-read them. Documents
-   * of a group key series are written by the group's own members and were not
-   * affected. Cheap: only the index is touched; consumers re-read lazily.
+   * One-time repair (see {@link sealedTrustHealReemitPending} and
+   * {@link sealedFirstReadReemitPending}): bump the changeSeq of every readable
+   * sealed document, so the summary buffer, views and the full-text index
+   * re-read them. The author-trust heal lost documents sealed with their own
+   * key series (`$sealed:<docId>`: internal mail, deposited drafts, guest
+   * deposits), the first read after a restart also those of a group's key
+   * series. Cheap: only the index is touched; consumers re-read lazily.
    */
-  private reemitOwnSealedDocumentsOnce(): void {
+  private reemitSealedDocumentsOnce(): void {
+    const ownSeriesOnly = !this.sealedFirstReadReemitPending;
     this.sealedTrustHealReemitPending = false;
+    this.sealedFirstReadReemitPending = false;
     let reemitted = 0;
     for (const entry of this.index.toArray()) {
       if (
         entry.accessState !== "visible" ||
         entry.isDeleted ||
-        sealedKeyDocId(entry.decryptionKeyId) !== entry.docId
+        !isSealedKeyId(entry.decryptionKeyId) ||
+        (ownSeriesOnly && sealedKeyDocId(entry.decryptionKeyId) !== entry.docId)
       ) {
         continue;
       }
@@ -6702,7 +6718,7 @@ export class BaseMindooDB implements MindooDB {
       reemitted++;
     }
     if (reemitted > 0) {
-      this.logger.info(`Re-emitted ${reemitted} document(s) with their own sealed key for the summary, views and full-text index`);
+      this.logger.info(`Re-emitted ${reemitted} sealed document(s) for the summary, views and full-text index`);
     }
     this.cacheMetaDirty = true;
     this.cacheManager?.markDirty();
@@ -18378,6 +18394,23 @@ export class BaseMindooDB implements MindooDB {
   }
 
   /**
+   * Whether this replica holds the key of a cached document. The key of a sealed
+   * series (`$sealed:<docId>`) lives only in the session and is known once its
+   * wraps were read: right after a start it is missing for documents this user
+   * can read very well. The wraps decide then, not the empty session cache;
+   * otherwise the caller drops the cached copy together with the document's
+   * summary and full-text entries, and as the document did not change, nothing
+   * would bring those back.
+   */
+  private async keyForCachedDocument(cached: InternalDoc): Promise<boolean> {
+    if (await this.tenant.hasDecryptionKey(cached.decryptionKeyId)) return true;
+    if (!isSealedKeyId(cached.decryptionKeyId)) return false;
+    const entries = await this.scanAllMetadata(this.store, { docId: cached.id });
+    await this.ingestSealed(cached.decryptionKeyId, entries);
+    return this.tenant.hasDecryptionKey(cached.decryptionKeyId);
+  }
+
+  /**
    * Try to satisfy a document load from the persisted L2 cache without
    * going through the full signature-verify + decrypt + Automerge replay
    * pipeline.
@@ -18459,7 +18492,7 @@ export class BaseMindooDB implements MindooDB {
     // KeyBag cannot resolve the doc's key, scrub the cached copy and
     // refuse to surface it instead of returning plaintext for which the
     // caller no longer has authorization.
-    if (!(await this.tenant.hasDecryptionKey(internal.decryptionKeyId))) {
+    if (!(await this.keyForCachedDocument(internal))) {
       await this.purgeMaterializedDocument(docId);
       return null;
     }
@@ -20149,7 +20182,7 @@ export class BaseMindooDB implements MindooDB {
       // Belt-and-braces: even if the index says visible, recheck the
       // KeyBag before returning plaintext. Catches races where a key
       // was just removed but the index has not been reconciled yet.
-      if (!(await this.tenant.hasDecryptionKey(cached.decryptionKeyId))) {
+      if (!(await this.keyForCachedDocument(cached))) {
         await this.purgeMaterializedDocument(docId);
         return null;
       }
