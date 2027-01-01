@@ -157,6 +157,8 @@ export interface SummaryTable {
   addMask?(draftKey: string, docIds: readonly string[]): Promise<void>;
   /** Show the base rows of these documents again (`null`: every document of `draftKey`). */
   removeMask?(draftKey: string, docIds: readonly string[] | null): Promise<void>;
+  /** The documents masked for `draftKey`. */
+  listMask?(draftKey: string): Promise<string[]>;
 }
 
 /** A {@link LocalCacheStore} that also offers a {@link SummaryTable}. */
@@ -644,6 +646,14 @@ END;
         );
       }
     });
+  }
+
+  async listMask(draftKey: string): Promise<string[]> {
+    await this.init();
+    const rows = await this.enqueue(() =>
+      this.executor.all(`SELECT doc_id FROM ${this.prefix}summary_mask WHERE summary_key = ?`, [draftKey]),
+    );
+    return rows.map((row) => String(row.doc_id));
   }
 
   async removeMask(draftKey: string, docIds: readonly string[] | null): Promise<void> {

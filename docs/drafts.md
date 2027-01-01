@@ -93,6 +93,12 @@ in the cache (metadata, documents, summary rows and mask). With `docIds`,
 only those documents' draft entries are deleted and the draft instance reads
 them again from the live store.
 
+Documents can also leave a draft while its indexes are not open (for example
+a commit of some documents right after a restart). The draft's summary and
+full-text index compare what they kept with the touched set when they are
+restored, and drop rows and mask entries of documents that are no longer in
+the draft.
+
 ## How it works
 
 ```

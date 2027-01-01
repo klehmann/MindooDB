@@ -280,12 +280,27 @@ export class DraftSummaryStore implements ICacheable {
 
   /** Touched-set version whose documents are in the table's mask. */
   private maskedVersion = 0;
+  /** The comparison of the mask of earlier sessions with the touched set (once). */
+  private maskCheck: Promise<void> | null = null;
+
+  /** Documents that left the draft while this was not open are still masked: show their live rows again. */
+  private async dropStaleMask(table: SummaryTable): Promise<void> {
+    try {
+      const key = this.inner.getCachePrefix();
+      const stale = ((await table.listMask?.(key)) ?? []).filter((docId) => !this.touched.has(docId));
+      if (stale.length > 0) await table.removeMask?.(key, stale);
+    } catch (error) {
+      this.maskCheck = null;
+      throw error;
+    }
+  }
 
   async syncTable(): Promise<SummaryTable | null> {
     const [base, inner] = await Promise.all([this.base.syncTable(), this.inner.syncTable()]);
     if (!base || !inner || base !== inner || typeof base.registerOverlay !== "function" || typeof base.addMask !== "function") {
       return null;
     }
+    await (this.maskCheck ??= this.dropStaleMask(base));
     const version = this.touched.version();
     if (version !== this.maskedVersion) {
       await base.addMask(this.inner.getCachePrefix(), this.touched.addedSince(this.maskedVersion));
@@ -301,6 +316,8 @@ export class DraftSummaryStore implements ICacheable {
    * again.
    */
   async forget(docIds: readonly string[]): Promise<void> {
+    // Before the restore, the entries of earlier sessions are not known yet.
+    await this.inner.ensureRestored();
     for (const docId of docIds) this.inner.removeDocument(docId);
     const table = await this.inner.syncTable();
     if (table?.removeMask) {

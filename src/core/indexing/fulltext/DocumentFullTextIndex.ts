@@ -930,17 +930,40 @@ export class DocumentFullTextIndex implements ICacheable {
     return written;
   }
 
-  private async ensureRestored(): Promise<void> {
+  /** Wait until the persisted state is restored. @internal Used by DraftFullTextIndex. */
+  async ensureRestored(): Promise<void> {
     if (this.restored || !this.cacheManager) {
       this.restored = true;
       return;
     }
     if (!this.restorePromise) {
-      this.restorePromise = this.restoreFromCache().finally(() => {
+      this.restorePromise = this.restoreFromCache().then(() => this.pruneFiltered()).finally(() => {
         this.restored = true;
       });
     }
     return this.restorePromise;
+  }
+
+  /**
+   * Drop restored documents the document filter does not accept any more: a
+   * document left the draft (committed, discarded or purged) while this
+   * index was not open. The changefeed does not report it.
+   */
+  private async pruneFiltered(): Promise<void> {
+    const filter = this.docFilter;
+    if (!filter) return;
+    let docIds: string[];
+    try {
+      docIds = this.table
+        ? ((await this.table.listDocIds?.(this.getCachePrefix())) ?? [])
+        : [...new Set([...(this.engine.docIds?.() ?? []), ...this.vectors.docIds()])];
+    } catch {
+      this.reset();
+      return;
+    }
+    for (const docId of docIds) {
+      if (!filter(docId)) this.removeDocument(docId);
+    }
   }
 
   /**

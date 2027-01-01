@@ -15,6 +15,8 @@ export interface SearchEngineAdapter {
   /** Remove a document from the index (no-op when absent). */
   remove(docId: string): void;
   has(docId: string): boolean;
+  /** The ids of every indexed document (engines that hold them in memory). */
+  docIds?(): string[];
   search(query: string, options?: FulltextSearchOptions): FulltextSearchHit[];
   getDocumentCount(): number;
   /** All field names the index currently knows. */
@@ -181,6 +183,10 @@ export class MiniSearchAdapter implements SearchEngineAdapter {
 
   has(docId: string): boolean {
     return this.docs.has(docId);
+  }
+
+  docIds(): string[] {
+    return [...this.docs.keys()];
   }
 
   search(query: string, options?: FulltextSearchOptions): FulltextSearchHit[] {
