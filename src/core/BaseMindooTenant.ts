@@ -3369,6 +3369,9 @@ export class BaseMindooTenant implements MindooTenant {
     if (!deviceLabel) {
       throw new Error("Device label is required when granting access");
     }
+    // Somebody may approve the same request again, for example after a later step
+    // failed. What is already there stays as it is, so the directory does not grow.
+    const hasBootstrap = await (directory as BaseMindooTenantDirectory).hasDeviceJoinBootstrap(publicUserId);
     await directory.registerUser(
       publicUserId,
       options.adminSigningKey,
@@ -3423,12 +3426,15 @@ export class BaseMindooTenant implements MindooTenant {
           ? request.deviceSelfGrantPublicKey.trim()
           : "";
       if (options.allowDeviceSelfGrant && selfGrantKey && publishedPublicKey === userPublicKey) {
-        await (directory as BaseMindooTenantDirectory).setDeviceSelfGrant(
-          username,
-          selfGrantKey,
-          options.adminSigningKey,
-          options.adminPassword,
-        );
+        const granted = await (directory as BaseMindooTenantDirectory).getDeviceSelfGrant(username);
+        if (!granted || granted.revokedAt !== undefined || !signingKeysEqual(granted.signingPublicKey, selfGrantKey)) {
+          await (directory as BaseMindooTenantDirectory).setDeviceSelfGrant(
+            username,
+            selfGrantKey,
+            options.adminSigningKey,
+            options.adminPassword,
+          );
+        }
       }
       if (wrapDefault && publishedPublicKey === userPublicKey) {
         await (directory as BaseMindooTenantDirectory).autoDistributeKeysToUser(
@@ -3539,23 +3545,25 @@ export class BaseMindooTenant implements MindooTenant {
       }
     }
 
-    const rsa = new RSAEncryption(this.cryptoAdapter, this.logger.createChild("RSAEncryption"));
-    const wrappedJoinResponse = await wrapDeviceJoinBootstrap(
-      rsa,
-      {
+    if (!hasBootstrap) {
+      const rsa = new RSAEncryption(this.cryptoAdapter, this.logger.createChild("RSAEncryption"));
+      const wrappedJoinResponse = await wrapDeviceJoinBootstrap(
+        rsa,
+        {
+          username,
+          tenantLabel: joinResponse.tenantLabel,
+          adminUsername: joinResponse.adminUsername,
+        },
+        request.encryptionPublicKey,
+      );
+      await (directory as BaseMindooTenantDirectory).attachDeviceJoinBootstrap(
         username,
-        tenantLabel: joinResponse.tenantLabel,
-        adminUsername: joinResponse.adminUsername,
-      },
-      request.encryptionPublicKey,
-    );
-    await (directory as BaseMindooTenantDirectory).attachDeviceJoinBootstrap(
-      username,
-      request.signingPublicKey,
-      wrappedJoinResponse,
-      options.adminSigningKey,
-      options.adminPassword,
-    );
+        request.signingPublicKey,
+        wrappedJoinResponse,
+        options.adminSigningKey,
+        options.adminPassword,
+      );
+    }
 
     // Tenants created before `tenantsetup` recorded administrators have no
     // entry, leaving members with a fingerprint instead of a name. A grant is
