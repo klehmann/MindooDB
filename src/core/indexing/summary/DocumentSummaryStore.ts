@@ -1403,17 +1403,37 @@ export class DocumentSummaryStore implements ICacheable {
     this.pendingTombstones = [...tombstones, ...this.pendingTombstones];
   }
 
-  private async ensureRestored(): Promise<void> {
+  /** Wait until the persisted state is restored. @internal Used by DraftSummaryStore. */
+  async ensureRestored(): Promise<void> {
     if (this.restored || !this.cacheManager) {
       this.restored = true;
       return;
     }
     if (!this.restorePromise) {
-      this.restorePromise = this.restoreFromCache().finally(() => {
+      this.restorePromise = this.restoreFromCache().then(() => this.pruneFiltered()).finally(() => {
         this.restored = true;
       });
     }
     return this.restorePromise;
+  }
+
+  /**
+   * Drop restored entries the document filter does not accept any more: a
+   * document left the draft (committed, discarded or purged) while this
+   * summary was not open. The changefeed does not report it.
+   */
+  private async pruneFiltered(): Promise<void> {
+    const filter = this.docFilter;
+    if (!filter) return;
+    try {
+      if (this.lazy) await this.loadAllFromTable();
+    } catch {
+      this.reset();
+      return;
+    }
+    for (const docId of [...this.entries.keys()]) {
+      if (!filter(docId)) this.removeDocument(docId);
+    }
   }
 
   /**

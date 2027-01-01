@@ -420,6 +420,93 @@ describe.each([
     expect(await snapshot(reopened)).toEqual(expected);
   }, 30000);
 
+  it.each([
+    { how: "discard", open: "nothing" },
+    { how: "commit", open: "nothing" },
+    { how: "discard", open: "database" },
+    { how: "commit", open: "indexes" },
+  ] as const)("drops a document from the draft's indexes after a restart ($how, $open opened before)", async ({ how, open }) => {
+    const live = await openLive();
+    await live.setFulltextSetup!({ enabled: true });
+    const ids = await seed(live, 8, random(4));
+    const draft = await tenant.startDraft!();
+    const inDraft = await draft.openDB("crm");
+    for (const index of [1, 2]) {
+      await inDraft.changeDoc(await inDraft.getDocument(ids[index]), (d) => {
+        const data = d.getData();
+        data.stage = "in-draft";
+        data.title = "Zebra";
+      });
+    }
+    await inDraft.deleteDocument(ids[3]);
+    const rows = async (db: MindooDB, query: MindooQuery) => (await db.query!(query)).rows.map((row) => ids.indexOf(row.docId)).filter((i) => i >= 0).sort();
+    const stage = (value: string): MindooQuery => ({ filter: v.eq(v.field("stage"), value) });
+    const text = (query: string) => ({ text: { query } }) as MindooQuery;
+    const hits = async (db: MindooDB, query: string) => (await db.searchText!(query)).hits.map((hit) => ids.indexOf(hit.docId)).sort();
+    expect(await rows(inDraft, stage("in-draft"))).toEqual([1, 2]);
+    expect(await rows(inDraft, text("zebra"))).toEqual([1, 2]);
+
+    await restart();
+    const again = (await tenant.getActiveDraft!())!;
+    const liveAgain = await openLive();
+    if (open !== "nothing") {
+      const opened = await again.openDB("crm");
+      if (open === "indexes") {
+        // Created, but nothing read from the cache yet.
+        opened.getSummaryStore!();
+        opened.getFullTextIndex!();
+      }
+    }
+    const part = { dbId: "crm", docIds: [ids[1], ids[3]] };
+    if (how === "commit") await again.commit(part);
+    else await again.discard(part);
+    await liveAgain.changeDoc(await liveAgain.getDocument(ids[1]), (d) => {
+      const data = d.getData();
+      data.stage = "live-now";
+      data.title = "Giraffe";
+    });
+
+    const db = await again.openDB("crm");
+    await db.syncStoreChanges();
+    const left = how === "commit" ? [0, 1, 2, 4, 5, 6, 7] : [0, 1, 2, 3, 4, 5, 6, 7];
+    expect(await rows(db, {})).toEqual(left);
+    expect(await rows(db, stage("in-draft"))).toEqual([2]);
+    expect(await rows(db, stage("live-now"))).toEqual([1]);
+    expect(await rows(db, text("zebra"))).toEqual([2]);
+    expect(await rows(db, text("giraffe"))).toEqual([1]);
+    expect(await hits(db, "zebra")).toEqual([2]);
+    expect(await hits(db, "giraffe")).toEqual([1]);
+    expect(await hits(db, "deal")).toEqual(left.filter((i) => i !== 1 && i !== 2));
+  }, 30000);
+
+  it("leaves no index tables, rows or masks of ended drafts", async () => {
+    if (!sql) return;
+    const live = await openLive();
+    await live.setFulltextSetup!({ enabled: true });
+    const ids = await seed(live, 4, random(5));
+    await live.query!({});
+    await live.searchText!("deal");
+    const count = (query: string) => Number((sqlite.prepare(query).get() as { n: number }).n);
+    const tables = () => count("SELECT count(*) AS n FROM sqlite_master WHERE name LIKE 'fts_%'");
+    const before = tables();
+    for (const how of ["commit", "discard"] as const) {
+      const draft = await tenant.createDraft!();
+      const db = await draft.openDB("crm");
+      await db.changeDoc(await db.getDocument(ids[0]), (d) => {
+        d.getData().title = `Deal ${how}`;
+      });
+      await db.query!({});
+      await db.query!({ text: { query: "deal" } } as MindooQuery);
+      expect(tables()).toBeGreaterThan(before);
+      await draft[how]();
+      expect(tables()).toBe(before);
+    }
+    expect(count("SELECT count(*) AS n FROM summary_mask")).toBe(0);
+    expect(count("SELECT count(*) AS n FROM fts_mask")).toBe(0);
+    expect(count("SELECT count(DISTINCT summary_key) AS n FROM summary_row")).toBe(1);
+    expect((await live.searchText!("deal")).hits).toHaveLength(4);
+  }, 30000);
+
   it("changes many documents in a draft and leaves the live database alone until commit", async () => {
     const live = await openLive();
     const ids = await seed(live, 12, random(4));

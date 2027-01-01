@@ -78,12 +78,18 @@ export interface FulltextTable {
   ): Promise<Array<{ docId: string; size: number; bits: Uint8Array }>>;
   /** `small` of the vectors these documents have in a field. */
   readVectors?(indexKey: string, field: string, docIds: readonly string[]): Promise<Map<string, Uint8Array>>;
+  /** The ids of every document of the index (with text or vectors). */
+  listDocIds?(indexKey: string): Promise<string[]>;
   clear(indexKey: string): Promise<void>;
+  /** Like {@link clear}, and removes the index's own tables: for an index that is not used again. */
+  drop?(indexKey: string): Promise<void>;
   clearAll(): Promise<void>;
   /** Hide these documents of the base index behind the draft index `draftKey` (docs/drafts.md). */
   addMask?(draftKey: string, docIds: readonly string[]): Promise<void>;
   /** Show them again (`null`: every document of `draftKey`). */
   removeMask?(draftKey: string, docIds: readonly string[] | null): Promise<void>;
+  /** The documents masked for `draftKey`. */
+  listMask?(draftKey: string): Promise<string[]>;
   /**
    * The matches of the base index's source without the documents masked
    * for `draftKey`, plus the draft index's source: a draft's search in SQL.
@@ -406,6 +412,14 @@ CREATE TABLE IF NOT EXISTS ${p}fts_meta (
     });
   }
 
+  async listMask(draftKey: string): Promise<string[]> {
+    await this.init();
+    const rows = await this.enqueue(() =>
+      this.executor.all(`SELECT doc_id FROM ${this.prefix}fts_mask WHERE index_key = ?`, [draftKey]),
+    );
+    return rows.map((row) => String(row.doc_id));
+  }
+
   async removeMask(draftKey: string, docIds: readonly string[] | null): Promise<void> {
     await this.init();
     await this.enqueue(async () => {
@@ -501,6 +515,33 @@ CREATE TABLE IF NOT EXISTS ${p}fts_meta (
       await this.executor.run(`DELETE FROM ${names.docs}`);
       await this.executor.run(`DELETE FROM ${this.prefix}fts_meta WHERE index_key = ?`, [indexKey]);
       await this.executor.run(`DELETE FROM ${this.prefix}fts_mask WHERE index_key = ?`, [indexKey]);
+    });
+  }
+
+  async listDocIds(indexKey: string): Promise<string[]> {
+    await this.init();
+    return this.enqueue(async () => {
+      const names = await this.ensureIndexTables(indexKey);
+      const vectors = await this.vectorTable(names, false);
+      const rows = await this.executor.all(
+        `SELECT doc_id FROM ${names.docs}${vectors ? ` UNION SELECT doc_id FROM ${vectors}` : ""}`,
+      );
+      return rows.map((row) => String(row.doc_id));
+    });
+  }
+
+  async drop(indexKey: string): Promise<void> {
+    await this.init();
+    await this.enqueue(async () => {
+      const names = this.names(indexKey);
+      this.created.delete(names.text);
+      this.vectorTables.delete(`${names.text}_vec`);
+      // The meta record first: without it an index starts empty, should a later statement fail.
+      await this.executor.run(`DELETE FROM ${this.prefix}fts_meta WHERE index_key = ?`, [indexKey]);
+      await this.executor.run(`DELETE FROM ${this.prefix}fts_mask WHERE index_key = ?`, [indexKey]);
+      for (const table of [`${names.text}_vec`, names.docs, names.text]) {
+        await this.executor.exec(`DROP TABLE IF EXISTS ${table}`);
+      }
     });
   }
 

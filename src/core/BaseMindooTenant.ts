@@ -2877,7 +2877,12 @@ export class BaseMindooTenant implements MindooTenant {
     }
     // A mask without rows has no meta record: clear the summary key itself too.
     await summaryTable?.clear(`${prefix}/summary`).catch(() => undefined);
-    await getFulltextTable(cacheStore)?.clear(`${prefix}/fulltext`).catch(() => undefined);
+    // The index's tables too: every draft has its own.
+    const fulltextTable = getFulltextTable(cacheStore);
+    await (fulltextTable?.drop
+      ? fulltextTable.drop(`${prefix}/fulltext`)
+      : fulltextTable?.clear(`${prefix}/fulltext`)
+    )?.catch(() => undefined);
   }
 
   /**

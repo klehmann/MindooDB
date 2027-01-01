@@ -123,6 +123,10 @@ class VectorSet {
     this.bits = new Uint32Array(this.words * 64);
   }
 
+  ids(): string[] {
+    return [...this.places.keys()];
+  }
+
   put(docId: string, bits: Uint8Array, small: Uint8Array | null): void {
     let place = this.places.get(docId);
     if (place === undefined) {
@@ -220,6 +224,11 @@ export class VectorIndex {
     if (this.inTable) this.pending.set(docId, rows);
     if (this.loading.size > 0) this.changedMeanwhile.push([docId, rows]);
     return this.apply(docId, rows, (field) => !this.inTable || this.loaded.has(field)) || this.inTable;
+  }
+
+  /** The documents with vectors in memory. */
+  docIds(): string[] {
+    return [...new Set([...this.sets.values()].flatMap((set) => set.ids()))];
   }
 
   private apply(docId: string, rows: FulltextVectorRow[], wanted: (field: string) => boolean): boolean {

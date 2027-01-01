@@ -1,5 +1,5 @@
 import type { CacheManager, ICacheable } from "../cache/CacheManager";
-import type { FulltextSqlSource } from "../cache/FulltextTable";
+import type { FulltextSqlSource, FulltextTable } from "../cache/FulltextTable";
 import type { LocalCacheStore } from "../cache/LocalCacheStore";
 import type { DocumentFullTextIndex } from "../indexing/fulltext/DocumentFullTextIndex";
 import { DEFAULT_NEAR_LIMIT, type VectorHit, type VectorSearch } from "../indexing/fulltext/VectorIndex";
@@ -31,6 +31,8 @@ import type { DraftTouchedSet } from "./DraftSummaryStore";
  */
 export class DraftFullTextIndex implements ICacheable {
   private maskedVersion = 0;
+  /** The comparison of the mask of earlier sessions with the touched set (once). */
+  private maskCheck: Promise<void> | null = null;
 
   constructor(
     private readonly base: DocumentFullTextIndex,
@@ -164,17 +166,33 @@ export class DraftFullTextIndex implements ICacheable {
     return table.overlaySqlSource(base === "none" ? null : base, own === "none" ? null : own, this.inner.getCachePrefix());
   }
 
+  /** Documents that left the draft while this was not open are still masked: show their live rows again. */
+  private async dropStaleMask(table: FulltextTable): Promise<void> {
+    try {
+      const key = this.inner.getCachePrefix();
+      const stale = ((await table.listMask?.(key)) ?? []).filter((docId) => !this.touched.has(docId));
+      if (stale.length > 0) await table.removeMask?.(key, stale);
+    } catch (error) {
+      this.maskCheck = null;
+      throw error;
+    }
+  }
+
   /** Put the documents touched since the last call into the table's mask. */
   private async syncMask(): Promise<void> {
     const table = this.inner.getTable();
+    if (!table?.addMask) return;
+    await (this.maskCheck ??= this.dropStaleMask(table));
     const version = this.touched.version();
-    if (!table?.addMask || version === this.maskedVersion) return;
+    if (version === this.maskedVersion) return;
     await table.addMask(this.inner.getCachePrefix(), this.touched.addedSince(this.maskedVersion));
     this.maskedVersion = version;
   }
 
   /** Documents left the draft (already out of the touched set): drop them from the draft's index and mask. */
   async forget(docIds: readonly string[]): Promise<void> {
+    // Before the restore, the documents of earlier sessions are not known yet.
+    await this.inner.ensureRestored();
     for (const docId of docIds) this.inner.removeDocument(docId);
     const table = this.inner.getTable();
     if (table?.removeMask) await table.removeMask(this.inner.getCachePrefix(), docIds);
