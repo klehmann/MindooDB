@@ -706,6 +706,11 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       }
 
       const existing = (await this.listKeyDistributions()).find((v) => v.keyId === keyId);
+      if (existing && (await this.hasEveryKeyVersion(existing, username, keyVersions, publicKeyOverride))) {
+        // Approving the same request again must not grow the directory.
+        this.logger.debug(`autoDistributeKeysToUser: "${username}" already gets every version of "${keyId}"`);
+        continue;
+      }
       const pushtoNames = new Set<string>(
         (existing?.pushtoUsernames ?? [])
           .map((u) => u.trim())
@@ -722,6 +727,14 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       let mergedIn = false;
       for (const pushtoUsername of pushtoNames) {
         const isNew = pushtoUsername.trim() === username.trim();
+        if (!isNew && !(await this.getUserPublicKeys(pushtoUsername))) {
+          // A removed or fully revoked person keeps their published User-Key, but no
+          // device of theirs may open the key any more, and publishing refuses them.
+          this.logger.info(
+            `autoDistributeKeysToUser: "${pushtoUsername}" has no active device; leaving them out of "${keyId}"`,
+          );
+          continue;
+        }
         const override = isNew ? publicKeyOverride : undefined;
         const wrapped = await this.wrapKeyForUser(keyId, pushtoUsername, override);
         if (wrapped) {
@@ -742,10 +755,8 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
           pushto.push(perDevice);
           continue;
         }
-        // No User-Key and no active device: nothing of theirs could open the key any
-        // more (a removed or fully revoked person), so they leave the distribution.
         this.logger.warn(
-          `autoDistributeKeysToUser: "${pushtoUsername}" has neither a visible User-Key nor an active device; ` +
+          `autoDistributeKeysToUser: "${pushtoUsername}" has neither a visible User-Key nor a device to wrap to; ` +
             `leaving them out of "${keyId}"`,
         );
       }
@@ -786,6 +797,26 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       );
       this.logger.info(`autoDistributeKeysToUser: merged "${username}" into distribution for "${keyId}"`);
     }
+  }
+
+  /**
+   * Whether `view` already pushes every version in `keyVersions` to `username`,
+   * wrapped for their current User-Key (`publicKey`, or else the published one).
+   */
+  private async hasEveryKeyVersion(
+    view: KeyDistributionView,
+    username: string,
+    keyVersions: KeyVersionRef[],
+    publicKey?: string,
+  ): Promise<boolean> {
+    const userKey =
+      publicKey ??
+      (await (this.tenant as BaseMindooTenant).getUserKeyManager().publishedUserKeyFor(username))?.publicKey;
+    if (!userKey) return false;
+    const fingerprint = await this.encryptionKeyFingerprint(userKey);
+    const hash = (await this.usernameHashCandidates(username)).find((h) => view.pushto_users_hashes.includes(h));
+    const wraps = hash ? view.pushto_users_keys[`${hash}|${fingerprint}`] : undefined;
+    return !!wraps && keyVersions.every((version) => !!wraps[version.fingerprint]);
   }
 
   /**
@@ -4639,6 +4670,18 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
         administrationPrivateKeyPassword,
       );
     }
+  }
+
+  /** Whether the grant lists exactly this active device, and with a join bootstrap. */
+  async hasDeviceJoinBootstrap(device: PublicUserId): Promise<boolean> {
+    return (await this.findGrantAccessDocuments(device.username)).some((grant) =>
+      extractActiveKeyPairs(grant.getData()).some(
+        (pair) =>
+          signingKeysEqual(pair.signingPublicKey, device.userSigningPublicKey) &&
+          pair.encryptionPublicKey === device.userEncryptionPublicKey &&
+          !!pair.joinResponseWrapped,
+      ),
+    );
   }
 
   /**
