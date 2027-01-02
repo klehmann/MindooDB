@@ -1,3 +1,4 @@
+import type { CreateFetchKeyOptions, FetchKey } from "./fetchkeys/FetchKey";
 import type { AdminKeyInfo } from "./accesscontrol/adminKeys";
 import type { KeyBag } from "./keys/KeyBag";
 import type { InvitationLink } from "./joinrequests/types";
@@ -1105,6 +1106,14 @@ export interface MindooTenant {
    * @return The Ed25519 signature over the domain-prefixed bytes.
    */
   signDomainStatement(domain: string, statement: Uint8Array): Promise<Uint8Array>;
+
+  /**
+   * Make a key with which this device fetches new entries while the app is in
+   * the background and the password is not at hand, see `fetchInBackground`.
+   * It only reads, entries stay encrypted, and removing the device ends it.
+   * Renew it whenever the app is open: it expires after 30 days by default.
+   */
+  createFetchKey(options?: CreateFetchKeyOptions): Promise<FetchKey>;
 
   /**
    * Verify a domain-separated statement signature against a named public key.

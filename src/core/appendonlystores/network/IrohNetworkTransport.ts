@@ -1,3 +1,4 @@
+import type { FetchKeyCertificate } from "../../fetchkeys/FetchKeyCertificate";
 import type {
   StoreEntry,
   StoreEntryMetadata,
@@ -161,7 +162,10 @@ export class IrohNetworkTransport implements NetworkTransport {
     }>;
   }
 
-  requestChallenge(username?: string, options?: { signingPublicKey?: string }): Promise<string> {
+  requestChallenge(
+    username?: string,
+    options?: { signingPublicKey?: string; fetchKey?: FetchKeyCertificate },
+  ): Promise<string> {
     return this.call("requestChallenge", [username, options]) as Promise<string>;
   }
 

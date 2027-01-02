@@ -117,6 +117,7 @@ import { signingKeysEqual } from "./accesscontrol/DirectoryStateNode";
 import { extractActiveKeyPairs } from "./accesscontrol/grantKeys";
 import * as shares from "./personalShares";
 import * as teamShares from "./teamShares";
+import { createFetchKey, type CreateFetchKeyOptions, type FetchKey } from "./fetchkeys/FetchKey";
 import { namedExport } from "./utils/dynamicImportInterop";
 
 /**
@@ -1783,6 +1784,18 @@ export class BaseMindooTenant implements MindooTenant {
     const bytes = buildDomainStatementBytes(domain, statement);
     this.logger.debug(`Signing ${statement.byteLength}-byte statement under domain "${domain}"`);
     return this.signPayload(bytes);
+  }
+
+  async createFetchKey(options?: CreateFetchKeyOptions): Promise<FetchKey> {
+    return createFetchKey(
+      this.cryptoAdapter,
+      {
+        tenantId: this.tenantId,
+        signingPublicKey: this.currentUser.userSigningKeyPair.publicKey as string,
+        signingKey: await this.getDecryptedSigningKey(),
+      },
+      options,
+    );
   }
 
   /**

@@ -1204,7 +1204,7 @@ export class MindooDBServerCore {
 
   async challenge(req: ServerRequest): Promise<ServerResponse> {
     try {
-      const { username, signingPublicKey } = req.body;
+      const { username, signingPublicKey, fetchKey } = req.body;
 
       // The username is optional: a client may identify itself by its device
       // signing public key instead, so the server never needs the cleartext
@@ -1219,7 +1219,10 @@ export class MindooDBServerCore {
       const authService = await this.tenantManager.getAuthService(req.tenantId!);
       const challenge = await authService.generateChallenge(
         typeof username === "string" ? username : undefined,
-        typeof signingPublicKey === "string" ? { signingPublicKey } : undefined,
+        {
+          ...(typeof signingPublicKey === "string" ? { signingPublicKey } : {}),
+          ...(fetchKey !== undefined && fetchKey !== null ? { fetchKey } : {}),
+        },
       );
 
       return jsonResponse(200, { challenge });
@@ -1470,7 +1473,7 @@ export class MindooDBServerCore {
       const token = extractToken(req);
       const validDbId = validateDbId(req.query.dbId);
       const serverStore = await this.serverStore(req, validDbId, storeKind);
-      const capabilities = await serverStore.handleGetCapabilities(token, { allowGuest: true });
+      const capabilities = await serverStore.handleGetCapabilities(token, { allowGuest: true, allowFetchKey: true });
       // HTTP-layer features on top of the transport-agnostic capability set:
       // binary octet-stream framing routes (phase 3) and the SSE change feed
       // (phase 5) exist only over HTTP.
