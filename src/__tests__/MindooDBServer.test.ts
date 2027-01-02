@@ -60,7 +60,7 @@ describe("MindooDBServer", () => {
   });
 
   test("returns 413 for oversized json request bodies", async () => {
-    const response = await fetch(`${baseUrl}/health`, {
+    const response = await fetch(`${baseUrl}/device/challenge`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

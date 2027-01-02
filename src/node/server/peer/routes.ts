@@ -4,7 +4,7 @@
  * `/system/cluster/*` (administration), live in `server/peer/clusterHttp.ts`.
  */
 
-import { Router, type Request, type Response } from "express";
+import { Router, type Request, type RequestHandler, type Response } from "express";
 import type { SyncEventBus } from "../../../server/SyncEventBus";
 import type { ClusterManager } from "../../../server/peer/ClusterManager";
 import {
@@ -28,6 +28,8 @@ declare global {
 
 export interface PeerRouterDeps {
   cluster: ClusterManager;
+  /** Reads the JSON body of a peer that signed in. */
+  parseJson: RequestHandler;
   eventBus: SyncEventBus;
   listTenants(): string[];
   listDatabases(tenantId: string): string[] | Promise<string[]>;
@@ -36,7 +38,7 @@ export interface PeerRouterDeps {
 export function createPeerRouter(deps: PeerRouterDeps): Router {
   const router = Router();
   const handlers = new PeerHttpHandlers(deps);
-  const requirePeer = guard((req) => handlers.peerGuard(req));
+  const requirePeer = [guard((req) => handlers.peerGuard(req)), deps.parseJson];
 
   router.post("/challenge", route((req) => handlers.challenge(req)));
   router.post("/authenticate", route((req) => handlers.authenticate(req)));

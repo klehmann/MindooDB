@@ -1095,6 +1095,22 @@ export class MindooDBServerCore {
   }
 
   /**
+   * Refuse a sync request whose token neither this tenant nor the cluster
+   * issued, before its body is read. Like {@link resolveSyncPrincipal} this
+   * leaves revocation to the handler.
+   */
+  async syncTokenGuard(req: ServerRequest): Promise<ServerResponse | null> {
+    if (req.syncPrincipal) return null;
+    try {
+      const token = extractToken(req);
+      if (await this.options.cluster?.resolvePeerName(token)) return null;
+      throw new NetworkError("INVALID_TOKEN" as any, "Invalid or expired token");
+    } catch (error) {
+      return errorResponse(error);
+    }
+  }
+
+  /**
    * Authenticate a timestamp request with the tenant's existing bearer token
    * and record the principal for rate-limit bucketing.
    *
