@@ -46,6 +46,8 @@ async function freePort(): Promise<number> {
 
 export interface RunningWorker {
   baseUrl: string;
+  /** Port of the V8 inspector (memory measurements). */
+  inspectorPort: number;
   /** Fire the cron trigger once (as Cloudflare does every minute). */
   triggerCron(): Promise<void>;
   stop(): Promise<void>;
@@ -112,6 +114,7 @@ export async function startCloudflareWorker(options: {
   );
 
   const port = await freePort();
+  const inspectorPort = await freePort();
   let output = "";
   const child: ChildProcess = spawn(
     wrangler,
@@ -123,6 +126,8 @@ export async function startCloudflareWorker(options: {
       "127.0.0.1",
       "--port",
       String(port),
+      "--inspector-port",
+      String(inspectorPort),
       "--show-interactive-dev-session=false",
     ],
     { cwd: dir, env: { ...process.env, WRANGLER_SEND_METRICS: "false" }, stdio: ["ignore", "pipe", "pipe"] },
@@ -141,6 +146,7 @@ export async function startCloudflareWorker(options: {
 
   return {
     baseUrl: `http://127.0.0.1:${port}`,
+    inspectorPort,
     triggerCron: async () => {
       const response = await fetch(`http://127.0.0.1:${port}/__scheduled?cron=*+*+*+*+*`);
       if (!response.ok) throw new Error(`Cron trigger failed: HTTP ${response.status}`);

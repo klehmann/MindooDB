@@ -41,7 +41,14 @@ import { deviceKeyIndexWatchesDb } from "../server/DeviceKeyIndex";
 import { EventStreamAccess } from "../server/EventStreamAccess";
 import { SyncEventBus, type SyncChangeEvent } from "../server/SyncEventBus";
 import { buildAuthRateLimitKey, buildSyncRateLimitKey, buildTimestampRateLimitKey } from "../server/rateLimits";
-import { isEventStreamResponse, type ServerRequest, type SyncEventPublisher, type SyncEventStreamSpec } from "../server/http/types";
+import {
+  isEventStreamResponse,
+  isJsonResponse,
+  type ServerRequest,
+  type ServerResponse,
+  type SyncEventPublisher,
+  type SyncEventStreamSpec,
+} from "../server/http/types";
 import type { ServerConfig, TenantConfig, TrustedServer } from "../server/types";
 import { PeerAuthService } from "../server/peer/PeerAuthService";
 import { guardStoreAgainstPurgedDocuments } from "../core/appendonlystores/purgedDocumentGuard";
@@ -78,6 +85,16 @@ import {
   type HostSettings,
 } from "./host";
 import type { DurableObjectState, MindooCloudflareEnv } from "./types";
+import {
+  ByteBudget,
+  ByteReader,
+  contentLength,
+  isBinaryEntriesRequest,
+  storeUploadInBatches,
+  UPLOAD_BATCH_BYTES,
+  UPLOAD_BUDGET_BYTES,
+  UploadBodyError,
+} from "./uploadStream";
 
 const DIRECTORY_DB_ID = "directory";
 /** How long tenant config and keys from the server object are trusted. */
@@ -127,6 +144,8 @@ export class MindooDatabaseObject {
    * isolate has 128 MB. Metadata requests are not queued.
    */
   private payloadQueue: Promise<unknown> = Promise.resolve();
+  /** What uploads hold while they arrive, before their turn in the queue. */
+  private readonly uploadBudget = new ByteBudget(UPLOAD_BUDGET_BYTES);
 
   private withPayloadSlot<T>(work: () => Promise<T>): Promise<T> {
     const run = this.payloadQueue.then(work, work);
@@ -667,8 +686,14 @@ export class MindooDatabaseObject {
     if (route.kind === "joinRequest" && route.id !== undefined) {
       params[route.op === "invitation" ? "invitationId" : "requestId"] = route.id;
     }
+    const isUpload =
+      route.kind === "sync" &&
+      route.name === "putEntriesBinary" &&
+      request.body !== null &&
+      isBinaryEntriesRequest(request);
     const parsed = await toServerRequest(request, {
       params,
+      bodyStaysInStream: isUpload,
       jsonBodyLimitBytes: this.settings.jsonBodyLimitBytes,
     });
     if (parsed instanceof Response) return parsed;
@@ -721,7 +746,7 @@ export class MindooDatabaseObject {
       }
 
       case "sync":
-        return this.sync(request, req, route.storeKind, route.name);
+        return this.sync(request, req, route.storeKind, route.name, isUpload);
 
       case "joinRequest":
         return this.joinRequest(req, route.op);
@@ -764,6 +789,7 @@ export class MindooDatabaseObject {
     req: ServerRequest,
     storeKind: StoreKind,
     name: Parameters<MindooDBServerCore["sync"]>[0],
+    isUpload: boolean,
   ): Promise<Response> {
     const core = this.core!;
     await this.refreshDirectoryReplica(false);
@@ -787,8 +813,17 @@ export class MindooDatabaseObject {
         : toResponse(response);
     }
 
+    if (isUpload) return this.upload(request, req, storeKind);
+    return toResponse(await this.runSync(name, req, storeKind));
+  }
+
+  private async runSync(
+    name: Parameters<MindooDBServerCore["sync"]>[0],
+    req: ServerRequest,
+    storeKind: StoreKind,
+  ): Promise<ServerResponse> {
     const carriesPayload = PAYLOAD_ROUTES.has(name);
-    const run = () => core.sync(name, req, storeKind);
+    const run = () => this.core!.sync(name, req, storeKind);
     let response = carriesPayload ? await this.withPayloadSlot(run) : await run();
     // A grant or a new device key may have reached the directory a moment
     // ago: refresh the replica once and retry a denied request.
@@ -799,7 +834,55 @@ export class MindooDatabaseObject {
     ) {
       response = carriesPayload ? await this.withPayloadSlot(run) : await run();
     }
-    return toResponse(response);
+    return response;
+  }
+
+  /**
+   * `putEntriesBinary` from the request stream. Attachment chunks are stored
+   * while the rest still arrives, as if the client had sent smaller requests;
+   * an upload that breaks off leaves complete chunks, which the next attempt
+   * finds. Document entries of one request are checked together and stay one
+   * batch.
+   */
+  private async upload(request: Request, req: ServerRequest, storeKind: StoreKind): Promise<Response> {
+    const limitBytes = this.settings.jsonBodyLimitBytes;
+    const reader = new ByteReader(request.body!, limitBytes);
+    const receipts: unknown[] = [];
+    const rejected: unknown[] = [];
+    let failure: ServerResponse | null = null;
+    const store = async (rawBody: Uint8Array): Promise<boolean> => {
+      const response = await this.runSync("putEntriesBinary", { ...req, rawBody }, storeKind);
+      if (response.status !== 200 || !isJsonResponse(response)) {
+        failure = response;
+        return false;
+      }
+      const ack = response.json as { receipts: unknown[]; rejected: unknown[] };
+      for (const receipt of ack.receipts) receipts.push(receipt);
+      for (const entry of ack.rejected) rejected.push(entry);
+      return true;
+    };
+
+    try {
+      if (storeKind === StoreKind.attachments) {
+        await storeUploadInBatches(reader, this.uploadBudget, UPLOAD_BATCH_BYTES, store);
+      } else {
+        const bytes = contentLength(request) ?? limitBytes ?? UPLOAD_BUDGET_BYTES;
+        await this.uploadBudget.reserve(bytes);
+        try {
+          await store(await reader.rest(contentLength(request)));
+        } finally {
+          this.uploadBudget.release(bytes);
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof UploadBodyError)) throw error;
+      failure = { status: error.status, json: { error: error.message } };
+    }
+    if (failure) {
+      await reader.discard();
+      return toResponse(failure);
+    }
+    return jsonResponse(200, { success: true, receipts, rejected });
   }
 
   /**
