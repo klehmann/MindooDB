@@ -106,6 +106,15 @@ describe("uploads from the request stream", () => {
   });
 });
 
+test("an upload that stops arriving is given up, and frees the budget", async () => {
+  const message = encodeBinaryEntryMessage({ header, entries: entries(3, 700) });
+  const stuck = new ReadableStream<Uint8Array>({ start: (controller) => controller.enqueue(message.subarray(0, 1000)) });
+  const budget = new ByteBudget(1000);
+  const upload = storeUploadInBatches(new ByteReader(stuck, null, 20), budget, 2000, async () => true);
+  await expect(upload).rejects.toMatchObject({ status: 408 });
+  expect(budget.tryReserve(1000)).toBe(true);
+});
+
 describe("answers in parts", () => {
   const parts = (count: number, bytes = 400) => {
     let i = 1;
@@ -146,6 +155,20 @@ describe("answers in parts", () => {
     budget.release(1000);
     await last;
     await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(budget.tryReserve(1000)).toBe(true);
+  });
+
+  test("a client that stops taking in the answer frees the budget, and may still go on", async () => {
+    const budget = new ByteBudget(1000);
+    const slow = streamParts(budget, first(budget), 400, parts(3), 20).getReader();
+    await slow.read();
+    await slow.read();
+    expect(budget.tryReserve(1000)).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(budget.tryReserve(1000)).toBe(true);
+    budget.release(1000);
+    expect((await slow.read()).value).toEqual(new Uint8Array(3).fill(2));
+    expect((await slow.read()).done).toBe(true);
     expect(budget.tryReserve(1000)).toBe(true);
   });
 

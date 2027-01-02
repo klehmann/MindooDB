@@ -21,10 +21,12 @@ export const DOWNLOAD_PART_BYTES = 512 * 1024;
 export const DOWNLOAD_PART_ENTRIES = 200;
 /** The header of an upload holds its format and the database id. */
 const MAX_HEADER_BYTES = 64 * 1024;
+/** How long a client that neither sends nor takes in anything keeps its share of the budget. */
+export const STALL_TIMEOUT_MS = 30_000;
 
-/** The body is not a complete binary entry message (400), or too large (413). */
+/** The body is not a complete binary entry message (400), stopped arriving (408), or is too large (413). */
 export class UploadBodyError extends Error {
-  constructor(readonly status: 400 | 413, message: string) {
+  constructor(readonly status: 400 | 408 | 413, message: string) {
     super(message);
     this.name = "UploadBodyError";
   }
@@ -47,14 +49,33 @@ export class ByteReader {
   private chunk: Uint8Array = new Uint8Array(0);
   private received = 0;
 
-  constructor(stream: ReadableStream<Uint8Array>, private readonly limitBytes: number | null) {
+  constructor(
+    stream: ReadableStream<Uint8Array>,
+    private readonly limitBytes: number | null,
+    private readonly stallTimeoutMs = STALL_TIMEOUT_MS,
+  ) {
     this.reader = stream.getReader();
+  }
+
+  private async read(): Promise<ReadableStreamReadResult<Uint8Array>> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stalled = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new UploadBodyError(408, "Request body stopped arriving")),
+        this.stallTimeoutMs,
+      );
+    });
+    try {
+      return await Promise.race([this.reader.read(), stalled]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** Load the next piece if none is left; false at the end of the stream. */
   private async fill(): Promise<boolean> {
     while (this.chunk.byteLength === 0) {
-      const { value, done } = await this.reader.read();
+      const { value, done } = await this.read();
       if (done) return false;
       this.received += value.byteLength;
       if (this.limitBytes !== null && this.received > this.limitBytes) {
@@ -278,25 +299,36 @@ export type NextPart = () => Promise<{ bytes: number; load: () => Promise<Uint8A
  * client costs one part and not the whole answer. `first` is loaded already,
  * with `firstBytes` reserved. A failure breaks the transfer off: the client
  * sees an incomplete answer and asks again.
+ *
+ * workerd does not call `cancel` when the client goes away. So a part that has
+ * not left after `stallTimeoutMs` gives its share back; a client that is only
+ * slow still gets the rest.
  */
 export function streamParts(
   budget: ByteBudget,
   first: Uint8Array,
   firstBytes: number,
   next: NextPart,
+  stallTimeoutMs = STALL_TIMEOUT_MS,
 ): ReadableStream<Uint8Array> {
   let held = firstBytes;
   let ready: Uint8Array | null = first;
   let cancelled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const release = () => {
+    clearTimeout(timer);
     if (held > 0) budget.release(held);
     held = 0;
+  };
+  const send = (controller: ReadableStreamDefaultController<Uint8Array>, bytes: Uint8Array) => {
+    controller.enqueue(bytes);
+    timer = setTimeout(release, stallTimeoutMs);
   };
   return new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
         if (ready) {
-          controller.enqueue(ready);
+          send(controller, ready);
           ready = null;
           return;
         }
@@ -309,7 +341,7 @@ export function streamParts(
           const bytes = cancelled ? null : await part.load();
           // The client may have left while this part waited or was loaded.
           if (cancelled || !bytes) return release();
-          controller.enqueue(bytes);
+          send(controller, bytes);
         } catch (error) {
           release();
           controller.error(error);
