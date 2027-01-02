@@ -413,6 +413,11 @@ const INTERNAL_MAIL_WINDOW_MS = 60 * 60 * 1000;
 /** How often the internal-mail counters are pruned at most. */
 const INTERNAL_MAIL_PRUNE_INTERVAL_MS = 60 * 1000;
 
+/** The key of one `getEntries` response; filled by the first part of it. */
+export interface TransportSession {
+  opened?: { encryptionPublicKey: string; wrappedSessionKey: Uint8Array; sessionKey: CryptoKey };
+}
+
 export class ServerNetworkContentAddressedStore {
   private localStore: ContentAddressedStore;
   private directory: MindooTenantDirectory;
@@ -1167,10 +1172,14 @@ export class ServerNetworkContentAddressedStore {
    * that the per-entry format would have used for each entry, so the "only
    * the granted user can read this" guarantee is unchanged while the RSA
    * cost drops from O(entries) to O(1) per batch on both sides.
+   *
+   * A host that answers one request in parts passes the same `session` for
+   * each: the parts share the key, and every part checks the reader's rights.
    */
   async handleGetEntriesSessionWrapped(
     token: string,
-    ids: string[]
+    ids: string[],
+    session: TransportSession = {},
   ): Promise<SessionEncryptedEntriesBatch> {
     this.logger.debug(`Handling session-wrapped getEntries request for ${ids.length} entries`);
 
@@ -1178,18 +1187,23 @@ export class ServerNetworkContentAddressedStore {
       await this.loadServableEntriesForReader(token, ids);
 
     const subtle = this.cryptoAdapter.getSubtle();
-    const sessionKeyBytes = this.cryptoAdapter.getRandomValues(new Uint8Array(32));
-    const wrappedSessionKey = await this.rsaEncryption.wrapKey(
-      sessionKeyBytes,
-      encryptionPublicKey,
-    );
-    const sessionKey = await subtle.importKey(
-      "raw",
-      sessionKeyBytes.buffer as ArrayBuffer,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt"],
-    );
+    if (!session.opened) {
+      const sessionKeyBytes = this.cryptoAdapter.getRandomValues(new Uint8Array(32));
+      session.opened = {
+        encryptionPublicKey,
+        wrappedSessionKey: await this.rsaEncryption.wrapKey(sessionKeyBytes, encryptionPublicKey),
+        sessionKey: await subtle.importKey(
+          "raw",
+          sessionKeyBytes.buffer as ArrayBuffer,
+          { name: "AES-GCM", length: 256 },
+          false,
+          ["encrypt"],
+        ),
+      };
+    } else if (session.opened.encryptionPublicKey !== encryptionPublicKey) {
+      throw new NetworkError(NetworkErrorType.INVALID_TOKEN, "The reader's key changed during the transfer");
+    }
+    const { wrappedSessionKey, sessionKey } = session.opened;
 
     const entries: NetworkSessionEncryptedEntry[] = [];
     for (const entry of servableEntries) {

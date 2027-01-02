@@ -300,9 +300,12 @@ npm run config -- --url http://localhost:8787 get
 - **Platform limits** (Workers Paid, as of 2026) and how the server stays
   inside them:
   - *128 MB memory per isolate:* requests that carry entry payloads run one at
-    a time per database object, and peer replication moves one small batch at
-    a time (16 attachment chunks). Directory caches grow by roughly 50–60 KB
-    per directory user (≈ 30 MB at 500 users).
+    a time per database object. Attachment uploads are stored while the rest
+    still arrives, and answers with entries are loaded in parts of about
+    512 KB while the client takes them in; together, all transfers of a
+    database hold at most 24 MB of entries. Peer replication moves one small
+    batch at a time (16 attachment chunks). Directory caches grow by roughly
+    50–60 KB per directory user (≈ 30 MB at 500 users).
   - *CPU time per request:* raised to 5 minutes in `wrangler.jsonc`
     (`limits.cpu_ms`); a cron tick replicates for at most 4 minutes and
     continues on the next tick.

@@ -7,16 +7,13 @@
  * - `/:tenantId/auth/*`, `/:tenantId/timestamps/*`, the event stream → the
  *   tenant's `directory` object
  * - `/:tenantId/sync/:kind/:op` → the object of the database named by `dbId`
- *   (query string for GET, JSON body, or the binary message header)
+ *   (query string for GET, JSON body, or the binary message header; the rest
+ *   of a binary upload is passed on unread)
  *
  * Paths, status codes and bodies match the Node server. The cron trigger
  * drives peer replication (`scheduled`).
  */
 
-import {
-  BINARY_ENTRIES_CONTENT_TYPE,
-  decodeBinaryEntryMessage,
-} from "../core/appendonlystores/network/binaryEntryFraming";
 import { validateIdentifier, validateTenantIdFormat, ValidationError } from "../server/validation";
 import {
   clientAddressKey,
@@ -41,6 +38,7 @@ import {
 } from "./host";
 import { MAX_PUBLIC_BODY_BYTES } from "../server/http/MindooDBServerCore";
 import type { ExecutionContext, MindooCloudflareEnv } from "./types";
+import { contentLength, isBinaryEntriesRequest, peekUploadDbId } from "./entryStreams";
 
 const DIRECTORY_DB_ID = "directory";
 const JOIN_REQUESTS_DB_ID = "joinrequests";
@@ -49,7 +47,7 @@ const JOIN_REQUESTS_DB_ID = "joinrequests";
 function forward(
   request: Request,
   url: URL,
-  body: Uint8Array | null,
+  body: Uint8Array | ReadableStream<Uint8Array> | null,
   headers: Record<string, string>,
 ): Request {
   const forwarded = new Headers();
@@ -71,14 +69,6 @@ function syncDbId(request: Request, url: URL, body: Uint8Array | null, name: str
     return name === "events" ? dbId || DIRECTORY_DB_ID : dbId;
   }
   if (!body) return undefined;
-  const contentType = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-  if (contentType === BINARY_ENTRIES_CONTENT_TYPE) {
-    try {
-      return decodeBinaryEntryMessage(body).header.dbId;
-    } catch {
-      return undefined;
-    }
-  }
   try {
     return (JSON.parse(new TextDecoder().decode(body)) as { dbId?: unknown })?.dbId;
   } catch {
@@ -158,8 +148,23 @@ async function handle(
   } catch {
     return jsonResponse(400, { error: "Invalid tenant ID format" });
   }
-  const body = await readBody();
-  if (body instanceof Response) return body;
+  // Uploads pass through as a stream: many at once would not fit into memory.
+  // The database object stops one that grows beyond the limit on the way.
+  const isUpload = route.kind === "sync" && route.name === "putEntriesBinary" && isBinaryEntriesRequest(request);
+  let body: Uint8Array | ReadableStream<Uint8Array> | null;
+  let uploadDbId: unknown;
+  if (isUpload && request.body) {
+    const length = contentLength(request);
+    const limit = createHostSettings(env).jsonBodyLimitBytes;
+    if (length !== null && limit !== null && length > limit) {
+      return jsonResponse(413, { error: "Request body too large" });
+    }
+    ({ dbId: uploadDbId, body } = await peekUploadDbId(request.body, length));
+  } else {
+    const read = await readBody();
+    if (read instanceof Response) return read;
+    body = read;
+  }
   const toObject = (dbId: string, extra: Record<string, string> = {}) =>
     databaseObject(env, tenantId, dbId).fetch(
       forward(request, url, body, {
@@ -196,7 +201,10 @@ async function handle(
 
   let dbId: string;
   try {
-    dbId = validateIdentifier(syncDbId(request, url, body, route.name), "dbId");
+    dbId = validateIdentifier(
+      isUpload ? uploadDbId : syncDbId(request, url, body as Uint8Array | null, route.name),
+      "dbId",
+    );
   } catch (error) {
     // The object reports a missing tenant first, as the Node server does.
     const message = error instanceof ValidationError ? error.message : "Invalid dbId";
