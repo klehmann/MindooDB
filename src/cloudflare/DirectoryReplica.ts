@@ -1,5 +1,6 @@
 /**
- * A database object's read-only copy of the tenant's directory.
+ * A database object's read-only copy of the tenant's directory, or of its user
+ * directory, where people certify their own devices.
  *
  * The directory is small, but every database object needs all of it, and
  * Cloudflare bills each row and each index entry an object writes or reads. As
@@ -52,6 +53,8 @@ export class DirectoryReplica {
   constructor(
     private readonly sql: SqlStorage,
     dbId: string,
+    /** Where the pages are kept. */
+    private readonly table: "directory_replica" | "userdirectory_replica" = "directory_replica",
   ) {
     this.docs = new InMemoryContentAddressedStore(dbId, StoreKind.docs);
     this.attachments = new InMemoryContentAddressedStore(dbId, StoreKind.attachments);
@@ -74,10 +77,10 @@ export class DirectoryReplica {
       }
     }
     this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS directory_replica (page INTEGER NOT NULL, part INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (page, part)) WITHOUT ROWID",
+      `CREATE TABLE IF NOT EXISTS ${this.table} (page INTEGER NOT NULL, part INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (page, part)) WITHOUT ROWID`,
     );
     const rows = this.sql
-      .exec<{ page: number; bytes: ArrayBuffer }>("SELECT page, bytes FROM directory_replica ORDER BY page, part")
+      .exec<{ page: number; bytes: ArrayBuffer }>(`SELECT page, bytes FROM ${this.table} ORDER BY page, part`)
       .toArray();
     for (let at = 0; at < rows.length; ) {
       const number = rows[at].page;
@@ -115,7 +118,7 @@ export class DirectoryReplica {
   private writePage(bytes: Uint8Array): void {
     for (let part = 0; part * ROW_BYTES < bytes.byteLength; part++) {
       this.sql.exec(
-        "INSERT INTO directory_replica (page, part, bytes) VALUES (?, ?, ?)",
+        `INSERT INTO ${this.table} (page, part, bytes) VALUES (?, ?, ?)`,
         this.nextPage,
         part,
         bytes.slice(part * ROW_BYTES, (part + 1) * ROW_BYTES).buffer,
@@ -137,6 +140,6 @@ export class DirectoryReplica {
     const before = this.nextPage;
     this.pages = 0;
     for (const bytes of merged) this.writePage(bytes);
-    this.sql.exec("DELETE FROM directory_replica WHERE page < ?", before);
+    this.sql.exec(`DELETE FROM ${this.table} WHERE page < ?`, before);
   }
 }
