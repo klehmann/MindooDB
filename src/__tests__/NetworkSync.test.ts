@@ -29,6 +29,8 @@ import type {
   StoreCompactionStatus,
 } from "../core/types";
 import { bloomMightContainId } from "../core/appendonlystores/bloom";
+import { syncEntriesBetweenStores, type SyncScanCursorRecord } from "../core/appendonlystores/syncStores";
+import { LogLevel, MindooLogger } from "../core/logging";
 import type { PublicUserId } from "../core/userid";
 import type { ContentAddressedStore, PutEntriesAck, StoreHead } from "../core/appendonlystores/types";
 
@@ -764,6 +766,57 @@ describe("Network Sync", () => {
       const [first, second] = await Promise.all([clientStore.getEntries(["hash1", "hash2"]), clientStore.getEntries(["hash1", "hash2"])]);
       expect(first.map((e) => e.id).sort()).toEqual(["hash1", "hash2"]);
       expect(second.map((e) => e.id).sort()).toEqual(["hash1", "hash2"]);
+    });
+
+    describe("answers that lack entries", () => {
+      const ids = Array.from({ length: 5 }, (_, i) => `hash${i}`);
+      /** The transport's answers, each changed by `change`; the requested ids. */
+      const answers = (change: (batch: SessionEncryptedEntriesBatch, call: number) => void) => {
+        const asked: string[][] = [];
+        const original = mockTransport.getEntriesSessionWrapped.bind(mockTransport);
+        jest.spyOn(mockTransport, "getEntriesSessionWrapped").mockImplementation(async (token, some) => {
+          asked.push(some);
+          const batch = await original(token, some);
+          change(batch, asked.length);
+          return batch;
+        });
+        return asked;
+      };
+      beforeEach(() => serverStore.putEntries(ids.map((id, i) => createMockEntry(`doc${i}`, id, 1000 + i))));
+
+      test("fetches what a cut answer lacks", async () => {
+        const asked = answers((batch, call) => void (call === 1 && batch.entries.splice(2)));
+        expect((await clientStore.getEntries(ids)).map((entry) => entry.id)).toEqual(ids);
+        expect(asked).toEqual([ids, ids.slice(2)]);
+      });
+
+      test("fails when the rest never arrives, and the cursor stays", async () => {
+        const local = new InMemoryContentAddressedStoreFactory().createStore("local").docStore;
+        const cursors = new Map<string, SyncScanCursorRecord>();
+        const pull = () =>
+          syncEntriesBetweenStores(clientStore, local, undefined, {
+            logger: new MindooLogger(LogLevel.ERROR, "test", false),
+            cursors: {
+              get: (key) => cursors.get(key) ?? null,
+              save: (key, record) => void cursors.set(key, record),
+              delete: (key) => void cursors.delete(key),
+            },
+          });
+        let broken = true;
+        answers((batch) => {
+          if (broken) batch.entries = batch.entries.filter((entry) => ids.indexOf(entry.id) < 2);
+        });
+        await expect(pull()).rejects.toThrow("left out 3 of 5 entries");
+        broken = false;
+        await pull();
+        expect((await local.getAllIds()).sort()).toEqual(ids);
+      });
+
+      test("takes what the server does not have for left out", async () => {
+        const asked = answers(() => {});
+        expect((await clientStore.getEntries([...ids, "gone"])).map((entry) => entry.id)).toEqual(ids);
+        expect(asked).toEqual([[...ids, "gone"], ["gone"]]);
+      });
     });
 
     // --- sync-v5 phase 5: live change subscription via the client store ---

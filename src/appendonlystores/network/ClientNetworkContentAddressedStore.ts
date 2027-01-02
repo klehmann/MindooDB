@@ -265,11 +265,37 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
 
   /**
    * Get entries from the remote store by their IDs.
-   * 
+   *
+   * The remote leaves out what it does not have or may not show. An answer that
+   * was cut off between two entries looks the same, and a sync that took it for
+   * complete would move its cursor past the rest. So the client asks again for
+   * what is lacking, and fails if the remote then still knows of it.
+   *
    * @param ids The IDs of entries to retrieve
    * @returns The entries with decrypted payloads
    */
   async getEntries(ids: string[]): Promise<StoreEntry[]> {
+    const entries: StoreEntry[] = [];
+    let missing = [...new Set(ids)];
+    while (missing.length > 0) {
+      const answer = await this.fetchEntries(missing);
+      entries.push(...answer);
+      const received = new Set(answer.map((entry) => entry.id));
+      const rest = missing.filter((id) => !received.has(id));
+      if (rest.length === missing.length) break;
+      missing = rest;
+    }
+    // Answers keep the order of the request, so a cut takes the last one.
+    if (missing.length > 0 && (await this.getEntryMetadata(missing[missing.length - 1]))) {
+      throw new NetworkError(
+        NetworkErrorType.SERVER_ERROR,
+        `Remote left out ${missing.length} of ${ids.length} entries although it has them`,
+      );
+    }
+    return entries;
+  }
+
+  private async fetchEntries(ids: string[]): Promise<StoreEntry[]> {
     if (ids.length === 0) {
       return [];
     }

@@ -269,6 +269,9 @@ export async function storeUploadInBatches(
   }
 }
 
+/** A length prefix without the bytes it announces: every client refuses the message as truncated. */
+const BROKEN_OFF = new Uint8Array(4).fill(255);
+
 /** One part of an answer and the bytes to set aside for it; null: nothing left. */
 export type NextPart = () => Promise<{ bytes: number; load: () => Promise<Uint8Array> } | null>;
 
@@ -276,8 +279,12 @@ export type NextPart = () => Promise<{ bytes: number; load: () => Promise<Uint8A
  * An answer made while the client takes it in. Each part is loaded when the
  * one before has left, and holds its share of the budget until then, so a slow
  * client costs one part and not the whole answer. `first` is loaded already,
- * with `firstBytes` reserved. A failure breaks the transfer off: the client
- * sees an incomplete answer and asks again.
+ * with `firstBytes` reserved.
+ *
+ * The status has left before a later part can fail. Breaking the stream off is
+ * not enough then: a client behind a hop that turns this into a regular end
+ * gets whole entries and takes them for all there are. So the answer ends with
+ * {@link BROKEN_OFF}, which no client can read as an entry.
  */
 export function streamParts(
   budget: ByteBudget,
@@ -312,7 +319,10 @@ export function streamParts(
           controller.enqueue(bytes);
         } catch (error) {
           release();
-          controller.error(error);
+          if (cancelled) return;
+          console.error("[streamParts] Answer broken off:", error);
+          controller.enqueue(BROKEN_OFF);
+          controller.close();
         }
       },
       cancel() {

@@ -345,6 +345,8 @@ repeated per entry:
 
 Metadata stays JSON (small, schema-flexible); only the payload bytes — encrypted and therefore incompressible — travel raw. The header JSON carries a format discriminator (`mdb-entries-v2` for get responses, `mdb-put-v2` for put requests) plus batch-level fields: the get response carries the base64 `wrappedSessionKey` (binary get always uses the session-key encryption of 5.7.2); the put request carries `tenantId`/`dbId`. `putEntriesBinary` returns the same JSON witness-receipt/rejection response as `putEntries` (see 5.7.6), and clients partition binary bodies against the server's advertised body-size limit exactly like the JSON path.
 
+A server that sends the get response in parts may fail after the `200` has left. It then ends the body with the length prefix `0xFFFFFFFF` and nothing behind it, which every client refuses as a truncated message. A body that just ends after an entry cannot be told from a complete one that leaves out entries the reader may not see. A client that receives fewer entries than it asked for therefore requests the rest again; if nothing more arrives, it checks with `getEntryMetadata` whether the server still has the last one, and if so fails instead of moving its cursor on.
+
 #### 5.7.4 Pipelining and parallelism
 
 Two client-side changes overlap work that previously ran strictly sequentially — no new endpoints, no capability flag:

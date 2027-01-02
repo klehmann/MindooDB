@@ -149,12 +149,21 @@ describe("answers in parts", () => {
     expect(budget.tryReserve(1000)).toBe(true);
   });
 
-  test("a failure breaks the answer off", async () => {
+  test.each(["next", "load"])("no client takes an answer for complete after a failure (%s)", async (where) => {
+    const log = jest.spyOn(console, "error").mockImplementation(() => {});
     const budget = new ByteBudget(1000);
-    const body = streamParts(budget, first(budget), 400, async () => {
-      throw new Error("revoked");
-    });
-    await expect(new Response(body).arrayBuffer()).rejects.toThrow("revoked");
+    expect(budget.tryReserve(400)).toBe(true);
+    const fail = async () => {
+      throw new Error("read failed");
+    };
+    const message = encodeBinaryEntryMessage({ header, entries: entries(2, 100) });
+    expect(decodeBinaryEntryMessage(message).entries).toHaveLength(2);
+    const body = streamParts(budget, message, 400, async () => (where === "next" ? fail() : { bytes: 400, load: fail }));
+    // Also where the transport turns the break into a regular end.
+    const received = new Uint8Array(await new Response(body).arrayBuffer());
+    expect(() => decodeBinaryEntryMessage(received)).toThrow("Truncated");
     expect(budget.tryReserve(1000)).toBe(true);
+    expect(log).toHaveBeenCalled();
+    log.mockRestore();
   });
 });
