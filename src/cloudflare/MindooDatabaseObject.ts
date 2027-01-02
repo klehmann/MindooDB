@@ -30,6 +30,7 @@ import {
   formatSyncChangeEvent,
   formatSyncHeartbeat,
   formatSyncHelloEvent,
+  saysNothingAgainstAccess,
   SYNC_EVENT_HEARTBEAT_MS,
 } from "../server/http/MindooDBServerCore";
 import { TenantManager } from "../server/TenantManager";
@@ -37,6 +38,7 @@ import { CapabilityMatcher } from "../server/CapabilityMatcher";
 import { SystemAdminAuthService } from "../server/SystemAdminAuth";
 import { DeviceDiscoveryService, lookupDeviceInTenant } from "../server/DeviceDiscoveryService";
 import { deviceKeyIndexWatchesDb } from "../server/DeviceKeyIndex";
+import { EventStreamAccess } from "../server/EventStreamAccess";
 import { SyncEventBus, type SyncChangeEvent } from "../server/SyncEventBus";
 import { buildAuthRateLimitKey, buildSyncRateLimitKey, buildTimestampRateLimitKey } from "../server/rateLimits";
 import { isEventStreamResponse, type ServerRequest, type SyncEventPublisher, type SyncEventStreamSpec } from "../server/http/types";
@@ -775,11 +777,13 @@ export class MindooDatabaseObject {
 
     if (name === "events") {
       if (request.headers.get(INTERNAL_HEADER.eventsGatePassed) === "1") {
-        return this.openEventStream({ tenantId: req.tenantId!, storeKind });
+        return this.openEventStream({ tenantId: req.tenantId!, storeKind }, () =>
+          this.mayKeepGatedEventStream(req, storeKind),
+        );
       }
       const response = await core.sync("events", req, storeKind);
       return isEventStreamResponse(response)
-        ? this.openEventStream(response.events)
+        ? this.openEventStream(response.events, () => core.mayKeepEventStream(req, storeKind))
         : toResponse(response);
     }
 
@@ -798,8 +802,27 @@ export class MindooDatabaseObject {
     return toResponse(response);
   }
 
+  /**
+   * Whether a stream that is gated on another database may stay open: the
+   * device has to be granted in this directory object, and that database's
+   * object, which the Worker asked when the stream opened, has to agree again.
+   */
+  private async mayKeepGatedEventStream(req: ServerRequest, storeKind: StoreKind): Promise<boolean> {
+    const core = this.core!;
+    const inDirectory = { ...req, query: { ...req.query, dbId: DIRECTORY_DB_ID } };
+    if (!(await core.mayKeepEventStream(inDirectory, storeKind))) return false;
+    const dbId = String(req.query.dbId);
+    const { headers } = await core.withRenewedToken(req);
+    const gate = await databaseObject(this.env, req.tenantId!, dbId).fetch(
+      `${INTERNAL_ORIGIN}/${req.tenantId}/sync/${storeKind}/capabilities?dbId=${encodeURIComponent(dbId)}`,
+      { headers: { ...internalHeaders(req.tenantId!, dbId), authorization: headers.authorization! } },
+    );
+    await gate.body?.cancel();
+    return saysNothingAgainstAccess(gate.status);
+  }
+
   /** Server-Sent-Events stream on the tenant's event bus (directory object only). */
-  private openEventStream(subscription: SyncEventStreamSpec): Response {
+  private openEventStream(subscription: SyncEventStreamSpec, mayStay: () => Promise<boolean>): Response {
     const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
     const writer = writable.getWriter();
     const encoder = new TextEncoder();
@@ -807,6 +830,7 @@ export class MindooDatabaseObject {
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      access.stop();
       clearInterval(heartbeat);
       unsubscribe();
       writer.close().catch(() => undefined);
@@ -816,12 +840,17 @@ export class MindooDatabaseObject {
       writer.write(encoder.encode(frame)).catch(cleanup);
     };
 
+    const access = new EventStreamAccess(subscription.tenantId, mayStay, cleanup);
     write(formatSyncHelloEvent());
     const unsubscribe = this.eventBus.subscribe((event) => {
       const frame = formatSyncChangeEvent(subscription, event);
       if (frame) write(frame);
+      access.onChange(event);
     });
-    const heartbeat = setInterval(() => write(formatSyncHeartbeat(Date.now())), SYNC_EVENT_HEARTBEAT_MS);
+    const heartbeat = setInterval(() => {
+      write(formatSyncHeartbeat(Date.now()));
+      access.verify();
+    }, SYNC_EVENT_HEARTBEAT_MS);
     console.log(
       `[MindooDatabaseObject] SSE subscriber connected tenant=${subscription.tenantId} storeKind=${subscription.storeKind} subscribers=${this.eventBus.listenerCount}`,
     );

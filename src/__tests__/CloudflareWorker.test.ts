@@ -11,13 +11,13 @@
  *   MINDOODB_CLOUDFLARE_TESTS=1 WRANGLER_BIN=/path/to/wrangler pnpm test CloudflareWorker
  */
 
+import { runEventStreamRevocationScenario, tokenFor } from "./_helpers/eventStreamScenario";
 import { IsolatedInMemoryStoreFactory } from "./_helpers/multiDevice";
 import { findWrangler, startCloudflareWorker, type RunningWorker } from "./_helpers/cloudflareWorker";
 import { BaseMindooTenantFactory } from "../core/BaseMindooTenantFactory";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
-import { decryptPrivateKey } from "../core/crypto/privateKeyEncryption";
 import { MindooDBServerAdmin } from "../core/MindooDBServerAdmin";
-import { StoreKind, type EncryptedPrivateKey, type MindooTenant, type PrivateUserId } from "../core/types";
+import { StoreKind, type MindooTenant, type PrivateUserId } from "../core/types";
 
 const enabled = process.env.MINDOODB_CLOUDFLARE_TESTS === "1" && findWrangler() !== null;
 const describeWorker = enabled ? describe : describe.skip;
@@ -56,36 +56,6 @@ async function addDoc(tenant: MindooTenant, dbId: string, title: string) {
   await db.changeDoc(doc, async (d) => {
     d.getData().title = title;
   });
-}
-
-/** Sync token for `user` from the tenant's auth endpoints (raw HTTP). */
-async function tokenFor(baseUrl: string, tenantId: string, user: PrivateUserId, password: string): Promise<string> {
-  const crypto = new NodeCryptoAdapter();
-  const post = async (path: string, body: unknown) => {
-    const response = await fetch(`${baseUrl}/${tenantId}${path}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    expect(response.status).toBe(200);
-    return response.json() as Promise<any>;
-  };
-  const { challenge } = await post("/auth/challenge", {
-    signingPublicKey: user.userSigningKeyPair.publicKey,
-  });
-  const keyBytes = await decryptPrivateKey(
-    crypto,
-    user.userSigningKeyPair.privateKey as EncryptedPrivateKey,
-    password,
-    "signing",
-  );
-  const subtle = crypto.getSubtle();
-  const key = await subtle.importKey("pkcs8", keyBytes, { name: "Ed25519" }, false, ["sign"]);
-  const signature = Buffer.from(
-    await subtle.sign({ name: "Ed25519" }, key, new TextEncoder().encode(challenge)),
-  ).toString("base64");
-  const { token } = await post("/auth/authenticate", { challenge, signature });
-  return token;
 }
 
 describeWorker("MindooDB server on Cloudflare (wrangler dev)", () => {
@@ -268,6 +238,29 @@ describeWorker("MindooDB server on Cloudflare (wrangler dev)", () => {
       body: JSON.stringify({ dbId: "notes" }),
     });
     expect(anonymous.status).toBe(401);
+
+    await runEventStreamRevocationScenario({
+      baseUrl: worker.baseUrl,
+      tenant: a.tenant,
+      factory: a.factory,
+      adminUser: a.adminUser,
+      adminPassword: PASSWORD,
+      push: (dbId) =>
+        push(
+          a.tenant,
+          worker.baseUrl,
+          dbId,
+          dbId === "directory" ? { user: a.adminUser, password: PASSWORD } : undefined,
+        ),
+    });
+
+    // Small bodies only before a sign-in.
+    const tooLarge = await fetch(`${worker.baseUrl}/${tenantA}/auth/challenge`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ x: "x".repeat(100 * 1024) }),
+    });
+    expect(tooLarge.status).toBe(413);
 
     // Object-internal routes are not reachable from outside, even with the
     // marker header and a tenant named like the route.

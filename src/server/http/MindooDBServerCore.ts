@@ -250,6 +250,21 @@ function validateDbId(dbId: unknown): string {
   return validateIdentifier(dbId, "dbId");
 }
 
+/**
+ * For the repeated access check of an open event stream: a server that is busy
+ * or failing says nothing about the access, the next check will.
+ */
+export function saysNothingAgainstAccess(status: number): boolean {
+  return status === 200 || status === 429 || status >= 500;
+}
+
+/**
+ * Largest body of a request that anybody can send without a sign-in
+ * (challenges, sign-ins, join requests). The general limit is meant for
+ * entries of known devices.
+ */
+export const MAX_PUBLIC_BODY_BYTES = 64 * 1024;
+
 /** `event: hello` frame that opens every sync event stream. */
 export function formatSyncHelloEvent(): string {
   return `event: hello\ndata: ${JSON.stringify({ protocolVersion: "sync-v5" })}\n\n`;
@@ -1452,6 +1467,25 @@ export class MindooDBServerCore {
   }
 
   /**
+   * The request that opened an event stream, with a token that has not expired
+   * (see `AuthenticationService.renewForOpenStream`). Not to be sent to the client.
+   */
+  async withRenewedToken(req: ServerRequest): Promise<ServerRequest> {
+    const token = extractToken(req);
+    const authService = await this.tenantManager.getAuthService(req.tenantId!);
+    const renewed = await authService.renewForOpenStream(token);
+    return renewed ? { ...req, headers: { ...req.headers, authorization: `Bearer ${renewed}` } } : req;
+  }
+
+  /**
+   * Whether the subscriber of an open event stream would still be let in: the
+   * gates of {@link syncEvents} again, except that the token may have expired.
+   */
+  async mayKeepEventStream(req: ServerRequest, storeKind: StoreKind): Promise<boolean> {
+    return saysNothingAgainstAccess((await this.syncEvents(await this.withRenewedToken(req), storeKind)).status);
+  }
+
+  /**
    * SSE live change feed (sync-v5, phase 5).
    *
    * `GET /:tenantId/sync/:storeKind/events` — Bearer-authenticated like every
@@ -1462,9 +1496,9 @@ export class MindooDBServerCore {
    * database given in `?dbId=` (default `directory`, which every tenant member
    * can read): it validates the token and runs the database-open gate. Events
    * carry only `{dbId, storeKind, epoch, maxReceiptOrder}` — metadata, never
-   * content. The host keeps the stream open with a heartbeat every 30 s. Token
-   * expiry does not tear down an open stream; the events are non-sensitive
-   * change hints and a reconnect re-authenticates.
+   * content. The host keeps the stream open with a heartbeat every 30 s and
+   * ends it when {@link mayKeepEventStream} says no. Token expiry alone does
+   * not tear down an open stream.
    */
   async syncEvents(req: ServerRequest, storeKind: StoreKind): Promise<ServerResponse> {
     try {

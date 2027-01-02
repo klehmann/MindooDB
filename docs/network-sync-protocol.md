@@ -323,7 +323,7 @@ Two client-side changes overlap work that previously ran strictly sequentially �
 
 #### 5.7.5 Live change feed via SSE (`supportsChangeEvents`)
 
-Instead of polling, a client can subscribe to `GET /sync/:storeKind/events?dbId=<gate-db>` — a Server-Sent-Events stream, Bearer-authenticated like every other sync route. (Native `EventSource` cannot send an `Authorization` header, so the SDK consumes the stream with a fetch reader.) The read gate for the database given in `?dbId=` (default `directory`) is enforced at subscribe time.
+Instead of polling, a client can subscribe to `GET /sync/:storeKind/events?dbId=<gate-db>` — a Server-Sent-Events stream, Bearer-authenticated like every other sync route. (Native `EventSource` cannot send an `Authorization` header, so the SDK consumes the stream with a fetch reader.) The read gate for the database given in `?dbId=` (default `directory`) is enforced at subscribe time, again with every heartbeat, and right away when the tenant's `directory` or `userdirectory` changes: the server ends the stream of a device that lost its access. An expired token alone does not end an open stream.
 
 After every accepted `putEntries` write, the server publishes:
 
