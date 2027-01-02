@@ -919,6 +919,14 @@ identifier because it is the per-device identity already present on every store 
 target. Targeting by signing key wipes exactly one device and leaves the user's other
 devices intact; list several keys to wipe several devices.
 
+**Letting a wiped device in again.** `registerUser` and `approveJoinRequest` drop
+the wipe directive for the device they admit, on all grants of the person; the
+directives for the person's other devices stay. Without that, the directive of the
+earlier removal would delete the tenant right after the device joined again.
+Until it is admitted, `/device/discover` does not name the tenant to a person without any active device or to a
+wipe-targeted device, so a device that waits for its admission does not join early
+and wipe itself.
+
 The wipe is an **explicit, opt-in directive** — it is deliberately **not** triggered
 automatically when a signing key disappears from `userSigningPublicKeys`. Revocation
 (removing keys) and wipe (this field) are independent: an admin can revoke without
@@ -1941,7 +1949,7 @@ server's live checks.
 
 | Method | Purpose |
 |--------|---------|
-| `addAdminKey({ signingPublicKey, encryptionPublicKey, name, label?, validFrom? }, rootKey, password)` | root only; writes the admin-key document and the `tenantsetup` entry |
+| `addAdminKey({ signingPublicKey, encryptionPublicKey, name, label?, validFrom?, validUntil? }, rootKey, password)` | root only; writes the admin-key document and the `tenantsetup` entry. `validUntil` must be in the future; adding the same key after its end opens a new window |
 | `setAdminKeyValidity(signingPublicKey, { validUntil?, validFrom? }, rootKey, password)` | root only; deactivate as of a date (future allowed), `validUntil: null` reactivates |
 | `listAdminKeys()` | delegated keys at the head: window, name, `status` (`active`, `ending`, `ended`, `scheduled`), `pending` while the latest revision awaits a witness |
 | `getAdminKeysAt(T)` | the same, as of trusted time `T` |
@@ -1956,7 +1964,9 @@ an admin request; the root approves it and returns an admin response:
 - `tenant.approveAdminRequest(request, { adminSigningKey, adminPassword, ... })`
   (root) writes the documents and returns `mdb://admin-response/...`, which names
   the root as `adminSigningPublicKey` and wraps `default` and `$publicinfos`
-  RSA-OAEP to the new admin key, like a v3 join response.
+  RSA-OAEP to the new admin key, like a v3 join response. For somebody who only
+  helps for a while, `validUntil` ends the admin by itself. The end concerns the
+  admin key only: the person stays a member until they are removed.
 - `factory.acceptAdminResponse(response, { adminIdentity, password, keyBag? })`
   checks the response belongs to this identity and, given a KeyBag, imports the keys.
 

@@ -585,6 +585,9 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     // device key pair (§6.5 multi-device / join-request for a second device)
     // instead of rejecting — one grant document holds all of a user's devices.
     const existingDocs = await this.findGrantAccessDocuments(userId.username);
+    if (existingDocs.length > 0) {
+      await this.dropWipeForAdmittedDevice(userId, administrationPrivateKey, administrationPrivateKeyPassword);
+    }
     const activeDocs = existingDocs.filter(
       (doc) => extractSigningPublicKeys(doc.getData()).length > 0,
     );
@@ -711,6 +714,46 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       administrationPrivateKey,
       administrationPrivateKeyPassword,
     );
+  }
+
+  /**
+   * Whoever lets a device in again does not want it wiped any more (§6.5). The
+   * directive of an earlier removal stays on the person's old grant and would
+   * delete the tenant right after the device joined. Called before the device
+   * gets its grant: a sync in between must not show it the grant together with
+   * the directive.
+   */
+  private async dropWipeForAdmittedDevice(
+    device: PublicUserId,
+    administrationPrivateKey: EncryptedPrivateKey,
+    administrationPrivateKeyPassword: string,
+  ): Promise<void> {
+    const isDevice = (key: string) => signingKeysEqual(key, device.userSigningPublicKey);
+    await this.editGrantArrays(
+      device.username,
+      administrationPrivateKey,
+      administrationPrivateKeyPassword,
+      (data) => {
+        data.wipeRequestedForSigningKeys = extractWipeRequestedSigningKeys(data).filter((k) => !isDevice(k));
+      },
+      (data) => extractWipeRequestedSigningKeys(data).some(isDevice),
+    );
+  }
+
+  /**
+   * Whether a device other than `signingPublicKey` can still act for the person:
+   * an active one on a grant, or one the person certified (userkeys.md §9.6).
+   */
+  async hasOtherActiveDevice(username: string, signingPublicKey: string): Promise<boolean> {
+    const isOther = (key: string) => !signingKeysEqual(key, signingPublicKey);
+    for (const grant of await this.findGrantAccessDocuments(username)) {
+      const data = grant.getData();
+      if (extractSigningPublicKeys(data).some(isOther)) return true;
+      if (typeof data.username_hash !== "string") continue;
+      const certified = await this.listCertifiedDevices(data.username_hash);
+      if (certified.some((c) => isOther(c.deviceSigningPublicKey))) return true;
+    }
+    return false;
   }
 
   /**
@@ -1317,7 +1360,8 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
    *
    * The key becomes effective at the witness time of this write (or at
    * `validFrom`, if later). Other replicas honor it once a trusted witness has
-   * stamped the document.
+   * stamped the document. With `validUntil` it ends by itself at that time; the
+   * same key can be added again afterwards.
    */
   async addAdminKey(
     admin: {
@@ -1326,6 +1370,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       name: string;
       label?: string;
       validFrom?: number;
+      validUntil?: number;
     },
     administrationPrivateKey: EncryptedPrivateKey,
     administrationPrivateKeyPassword: string,
@@ -1342,6 +1387,11 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     }
     if (signingKeysEqual(admin.signingPublicKey, rootPair.publicKey)) {
       throw new Error("addAdminKey: the root admin key is always an administrator");
+    }
+    if (admin.validUntil !== undefined) {
+      if (!Number.isFinite(admin.validUntil) || admin.validUntil <= Math.max(semanticNow(), admin.validFrom ?? 0)) {
+        throw new Error("addAdminKey: validUntil must be in the future and after validFrom");
+      }
     }
     const directoryDB = await this.getDirectoryDB();
     const subtle = this.tenant.getCryptoAdapter().getSubtle();
@@ -1366,7 +1416,8 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
         } else {
           delete data.validFrom;
         }
-        delete data.validUntil;
+        if (admin.validUntil !== undefined) data.validUntil = admin.validUntil;
+        else delete data.validUntil;
       },
       { signingKeyPair: rootPair, signingKeyPassword: administrationPrivateKeyPassword },
     );
@@ -6533,11 +6584,14 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     administrationPrivateKey: EncryptedPrivateKey,
     administrationPrivateKeyPassword: string,
     mutate: (data: Record<string, unknown>) => void,
+    only?: (data: Record<string, unknown>) => boolean,
   ): Promise<void> {
-    const grants = await this.findGrantAccessDocuments(username);
-    if (grants.length === 0) {
+    const all = await this.findGrantAccessDocuments(username);
+    if (all.length === 0) {
       throw new Error(`No active grant found for user "${username}"`);
     }
+    const grants = only ? all.filter((grant) => only(grant.getData())) : all;
+    if (grants.length === 0) return;
     const baseTenant = this.tenant as BaseMindooTenant;
     const directoryDB = await this.getDirectoryDB();
     const adminSigningKeyPair: SigningKeyPair = await this.adminKeyPair(administrationPrivateKey, administrationPrivateKeyPassword);

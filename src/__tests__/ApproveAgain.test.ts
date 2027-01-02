@@ -7,7 +7,10 @@ import {
   type MultiDeviceFixture,
 } from "./_helpers/multiDevice";
 import { BaseMindooTenantFactory } from "../core/BaseMindooTenantFactory";
+import type { BaseMindooTenantDirectory } from "../core/BaseMindooTenantDirectory";
 import { USER_DIRECTORY_DB_ID, type JoinRequest } from "../core/types";
+import { lookupDeviceInTenant } from "../server/DeviceDiscoveryService";
+import type { TenantManager } from "../server/TenantManager";
 
 describe("join approval after a removal, and once more", () => {
   jest.setTimeout(240000);
@@ -71,6 +74,50 @@ describe("join approval after a removal, and once more", () => {
       await letIn(request, name);
       await letIn(request, name);
       expect(await written()).toEqual(before);
+    }
+  });
+
+  it("keeps the User-Key and the wipe of another device while the person still has one", async () => {
+    const keys = () => alice.tenant.getUserKeyManager!().publishedUserKeyFor("CN=cleo/O=team");
+    const admin = [fixture.adminUser.userSigningKeyPair.privateKey, fixture.adminPassword] as const;
+    const directory = (await alice.tenant.openDirectory()) as BaseMindooTenantDirectory;
+    const first = await ask();
+    const lost = await ask();
+    await letIn(first, "CN=cleo/O=team");
+    await letIn(lost, "CN=cleo/O=team");
+    await directory.requestDeviceWipe("CN=cleo/O=team", [lost.signingPublicKey], ...admin);
+    const before = await keys();
+    await letIn(await ask(), "CN=cleo/O=team");
+    expect((await keys())!.publicKey).toBe(before!.publicKey);
+    expect((await directory.getUserSigningKeyUniverse("CN=cleo/O=team")).wipeRequested).toEqual([lost.signingPublicKey]);
+
+    // Nobody is left: whoever comes now brings the key that counts.
+    await directory.revokeUser("CN=cleo/O=team", {}, ...admin);
+    const back = await ask();
+    await letIn(back, "CN=cleo/O=team");
+    expect((await keys())!.publicKey).toBe(back.userPublicKey);
+  });
+
+  // Otherwise a device that asks to come back joins before it is let in again, and wipes itself.
+  it("does not name a removed device a member until it is let in again", async () => {
+    const admin = [fixture.adminUser.userSigningKeyPair.privateKey, fixture.adminPassword] as const;
+    const directory = (await alice.tenant.openDirectory()) as BaseMindooTenantDirectory;
+    const phone = await ask();
+    const server = {
+      getTenant: async () => ({
+        directory,
+        context: { config: { adminSigningPublicKey: "sign", adminEncryptionPublicKey: "encrypt" } },
+      }),
+    } as unknown as TenantManager;
+    const isMember = async () => (await lookupDeviceInTenant(server, "t", phone.signingPublicKey)) !== null;
+    await letIn(phone, "CN=cleo/O=team");
+    expect(await isMember()).toBe(true);
+    for (const requestDataWipe of [false, true]) {
+      await directory.revokeUser("CN=cleo/O=team", { requestDataWipe }, ...admin);
+      expect(await isMember()).toBe(false);
+      await letIn(phone, "CN=cleo/O=team");
+      expect(await isMember()).toBe(true);
+      expect((await directory.getUserSigningKeyUniverse("CN=cleo/O=team")).wipeRequested).toEqual([]);
     }
   });
 });

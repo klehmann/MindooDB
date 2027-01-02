@@ -695,6 +695,10 @@ export class BaseMindooTenant implements MindooTenant {
     return this.sharedAdminKeys.givePart(docId, secret, deviceFingerprint);
   }
 
+  async saveOwnAdminKeyPart(docId: string, part: import("./recovery/adminKeyParts").AdminKeyPart): Promise<void> {
+    return this.sharedAdminKeys.saveOwnPart(docId, part);
+  }
+
   async getOwnAdminKeyPart(docId: string): Promise<import("./recovery/adminKeyParts").AdminKeyPart | null> {
     return this.sharedAdminKeys.ownPart(docId);
   }
@@ -3404,8 +3408,17 @@ export class BaseMindooTenant implements MindooTenant {
     // Somebody may approve the same request again, for example after a later step
     // failed. What is already there stays as it is, so the directory does not grow.
     const hasBootstrap = await (directory as BaseMindooTenantDirectory).hasDeviceJoinBootstrap(publicUserId);
-    if (typeof request.userPublicKey === "string" && request.userPublicKey.trim()) {
+    const userPublicKey =
+      typeof request.userPublicKey === "string" ? request.userPublicKey.trim() : "";
+    if (userPublicKey) {
       await this.publishOwnUserKeyBeforeApproving(username);
+      // Somebody who lost or wiped every device comes back with new keys.
+      await this.userKeys.dropUserKeysNobodyHolds({
+        username,
+        joining: { signingPublicKey: request.signingPublicKey, userPublicKey },
+        signingKeyPair: approverKeyPair,
+        signingKeyPassword: options.adminPassword,
+      });
     }
     await directory.registerUser(
       publicUserId,
@@ -3432,8 +3445,6 @@ export class BaseMindooTenant implements MindooTenant {
       );
     }
 
-    const userPublicKey =
-      typeof request.userPublicKey === "string" ? request.userPublicKey.trim() : "";
     if (userPublicKey) {
       const userKeyDoc = await this.userKeys.createPendingFromJoin({
         username,
@@ -3676,6 +3687,7 @@ export class BaseMindooTenant implements MindooTenant {
         name,
         ...(label ? { label } : {}),
         ...(typeof options.validFrom === "number" ? { validFrom: options.validFrom } : {}),
+        ...(options.validUntil !== undefined ? { validUntil: options.validUntil } : {}),
       },
       options.adminSigningKey,
       options.adminPassword,

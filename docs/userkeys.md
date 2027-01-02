@@ -287,6 +287,10 @@ The phone then discovers the tenant, bootstraps, and finds the wrap already wait
 
 This is the fast path, and it is worth designing for: there is no dialog, no second step, and nothing for the user to confirm. It applies whenever the person adding the device is the person approving it.
 
+### 4.3b A person who comes back with a new key
+
+Somebody who was removed with a wipe has no device left that holds their user key. When they join again under the same name, their device makes a new one. `approveJoinRequest` then deletes the published key document that nobody can open any more and publishes the new key, so `default` is wrapped to a key the person has. This happens only if the person has no other active device; as long as one is left, the published key stays and that device hands it to the new one. Documents that only the old key could open (`userdirectory` personal wraps, sealed documents) stay closed.
+
 ### 4.4 Scenario C: an additional device approved by an administrator
 
 Alice does not hold the admin identity, so an administrator approves her phone. The administrator is a different person, so the user key wrap is deferred and the phone lands in a genuine waiting state.
@@ -1513,6 +1517,8 @@ With the emergency code, `readAdminEmergencyCode(code).parts[0]` takes the place
 
 A request waits ten minutes. The answer is encrypted for a key that exists only in the memory of the asking device, because entries stay in the history after a document is deleted: a device that is stolen later must not find a second part there.
 
+MindooDB Haven splits the secret of an administrator before there is a second device and keeps the parts outside of `userdirectory`. It publishes the key with `shareAdminKey({ …, keepSecret: true, devices: [] })`, and each of its devices adds the part it already has with `saveOwnAdminKeyPart(docId, part)`. The printed code stays valid, and no device gets a second part. `keepSecret` takes only a generated secret (64 hex digits), never a password.
+
 ### 13.4 Adding and losing devices
 
 - **A device added later** gets its part with `giveAdminKeyPart(docId, secret, fingerprint)` while the key is open. Do this only for a device the person has just added knowingly, never automatically for every device that shows up: whoever steals a device can certify another one with it (section 9.6), and would then have two parts.
@@ -1530,10 +1536,11 @@ Documents of a shared administrator key count only as long as the device that cr
 
 | Call | Purpose |
 |---|---|
-| `tenant.shareAdminKey({ admin, adminPassword, devices? })` | New secret, `adminkey` document and one part per own device; replaces an earlier sharing of the same administrator. Returns `docId`, `admin`, `secret`, `emergencyCode`, `holders`. |
+| `tenant.shareAdminKey({ admin, adminPassword, keepSecret?, devices? })` | New secret, `adminkey` document and one part per own device; replaces an earlier sharing of the same administrator. Returns `docId`, `admin`, `secret`, `emergencyCode`, `holders`. |
 | `tenant.listSharedAdminKeys()` | The person's shared administrators, the newest sharing of each. |
 | `tenant.listAdminKeyPartHolders(docId)` | Devices with a part. |
 | `tenant.giveAdminKeyPart(docId, secret, fingerprint)` | A part for one more own device. |
+| `tenant.saveOwnAdminKeyPart(docId, part)` | Publish the part this device already has of a kept secret. |
 | `tenant.getOwnAdminKeyPart(docId)` | This device's part or `null`. |
 | `tenant.openSharedAdminKey(docId, otherPart)` | The secret, checked against the identity. |
 | `tenant.requestAdminKeyPart(docId, reason)` / `readAdminKeyPartAnswer(asked)` / `withdrawAdminKeyPartRequest(asked)` | Ask the other devices; `state` is `waiting`, `allowed`, `refused` or `expired`. |

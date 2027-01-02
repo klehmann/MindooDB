@@ -93,4 +93,37 @@ describe("sealed documents after the User-Key arrives", () => {
     expect(stillHidden).not.toContain(docId);
     expect(stillHidden).toContain(daves.getId());
   });
+
+  /**
+   * After a restart the host opens the tenant without the password of the
+   * person's own User-Key, so the key has to come from this device's wrap in
+   * the User-Key document. The sealed documents in userdirectory ask for it
+   * while userdirectory is still opening: looking for the wrap in there waited
+   * for the opening, which waited for the key. In Haven a device that was
+   * reloaded right after pairing never synced again.
+   */
+  it("opens the user directory of a restarted device that has the User-Key only as a wrap", async () => {
+    const restarted = await phone.factory.openTenant(
+      fixture.tenantId,
+      fixture.adminUser.userSigningKeyPair.publicKey,
+      fixture.adminUser.userEncryptionKeyPair.publicKey,
+      phone.user,
+      phone.password,
+      phone.keyBag,
+    );
+    await restarted.getEncryptionPrivateKeyForReconcile();
+    const password = jest.spyOn(restarted, "getCurrentUserPassword").mockReturnValue("");
+    let timer: ReturnType<typeof setTimeout>;
+    const late = new Promise<"late">((resolve) => (timer = setTimeout(() => resolve("late"), 15000)));
+    try {
+      const db = await Promise.race([restarted.openDB(USER_DIRECTORY_DB_ID), late]);
+      if (db === "late") throw new Error("userdirectory never opens");
+      // Once it is open, the key is found and the documents appear.
+      await db.syncStoreChanges();
+      expect(await db.getAllDocumentIds({ idPrefix: "wks" })).toHaveLength(1);
+    } finally {
+      clearTimeout(timer!);
+      password.mockRestore();
+    }
+  });
 });

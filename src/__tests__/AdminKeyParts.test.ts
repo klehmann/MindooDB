@@ -10,6 +10,13 @@ import {
   createAdminEmergencyCode,
   readAdminEmergencyCode,
 } from "../core/recovery";
+import { StoreKind } from "../core/appendonlystores/types";
+import {
+  createStoreIrohHandler,
+  IrohPeerStore,
+  listenForIrohPeers,
+} from "../core/appendonlystores/network/IrohNetworkTransport";
+import { createLoopbackIrohPair } from "../core/appendonlystores/network/IrohStreamIO";
 import { decryptPrivateKey } from "../core/crypto/privateKeyEncryption";
 import { USER_DIRECTORY_DB_ID, type PrivateUserId } from "../core/types";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
@@ -186,6 +193,39 @@ describe("an administrator key on several devices of one person", () => {
     tablet = await addOwnDevice("tablet");
   });
 
+  test("devices ask and answer over Iroh, without a server", async () => {
+    const shared = await share(phone);
+    await sync();
+
+    // From here on, the two only meet over Iroh.
+    const { a, b } = createLoopbackIrohPair();
+    const tablets = (await tablet.tenant.openDB(USER_DIRECTORY_DB_ID)).getStore();
+    void listenForIrohPeers(b, createStoreIrohHandler(tablets));
+    const peer = new IrohPeerStore(a, "loopback:b", tablets.getId(), StoreKind.docs);
+    const meet = async () => {
+      const db = await phone.tenant.openDB(USER_DIRECTORY_DB_ID);
+      await db.pushChangesTo(peer);
+      await db.pullChangesFrom(peer);
+      await (await tablet.tenant.openDB(USER_DIRECTORY_DB_ID)).syncStoreChanges();
+    };
+    for (const allow of [false, true]) {
+      const asked = await phone.tenant.requestAdminKeyPart!(shared.docId, "Let Ben in");
+      await meet();
+      const requests = await tablet.tenant.listAdminKeyPartRequests!();
+      expect(requests.map((r) => [r.id, r.device, r.reason])).toEqual([[asked.id, "phone", "Let Ben in"]]);
+      await tablet.tenant.answerAdminKeyPartRequest!(asked.id, allow);
+      await meet();
+      const answer = await phone.tenant.readAdminKeyPartAnswer!(asked);
+      expect(answer.state).toBe(allow ? "allowed" : "refused");
+      if (answer.state === "allowed") {
+        expect(await phone.tenant.openSharedAdminKey!(shared.docId, answer.part)).toBe(shared.secret);
+      }
+      await phone.tenant.withdrawAdminKeyPartRequest!(asked);
+      await meet();
+      expect(await tablet.tenant.listAdminKeyPartRequests!()).toEqual([]);
+    }
+  });
+
   test("two devices open it together, and one of them can say no", async () => {
     const shared = await share(phone);
     expect(shared.holders.map((h) => h.label).sort()).toEqual(["phone", "tablet"]);
@@ -234,6 +274,43 @@ describe("an administrator key on several devices of one person", () => {
     // The emergency code stands in for the other device.
     const { parts } = readAdminEmergencyCode(shared.emergencyCode);
     expect(await tablet.tenant.openSharedAdminKey!(shared.docId, parts[0]!)).toBe(shared.secret);
+  });
+
+  test("a secret that was split before (Haven) is kept, each device adds its own part", async () => {
+    const { crypto, adminUser, adminPassword } = fixture;
+    await expect(phone.tenant.shareAdminKey!({ admin: adminUser, adminPassword, keepSecret: true })).rejects.toMatchObject({
+      code: "wrong-secret",
+    });
+    const first = await share(phone);
+    const [onPhone, onTablet, onPaper] = await makeAdminKeyParts(crypto, first.secret, [1, 77, 250]);
+    const kept = await phone.tenant.shareAdminKey!({
+      admin: first.admin,
+      adminPassword: first.secret,
+      keepSecret: true,
+      devices: [],
+    });
+    expect([kept.secret, kept.emergencyCode, kept.holders]).toEqual([first.secret, first.emergencyCode, []]);
+    expect(kept.admin.userSigningKeyPair).toEqual(first.admin.userSigningKeyPair);
+    await phone.tenant.saveOwnAdminKeyPart!(kept.docId, onPhone!);
+    await sync();
+    await tablet.tenant.saveOwnAdminKeyPart!(kept.docId, onTablet!);
+    await sync();
+    // It has one already: a second one would open the key with this device alone.
+    await tablet.tenant.saveOwnAdminKeyPart!(kept.docId, onPaper!);
+    await phone.tenant.giveAdminKeyPart!(kept.docId, kept.secret, (await phone.tenant.listAdminKeyPartHolders!(kept.docId))[1]!.fingerprint);
+    expect(await tablet.tenant.getOwnAdminKeyPart!(kept.docId)).toEqual(onTablet);
+    expect((await tablet.tenant.listAdminKeyPartHolders!(kept.docId)).map((h) => [h.label, h.x]).sort()).toEqual([
+      ["phone", 1],
+      ["tablet", 77],
+    ]);
+
+    const asked = await tablet.tenant.requestAdminKeyPart!(kept.docId, "Let Ben in");
+    await sync();
+    await phone.tenant.answerAdminKeyPartRequest!(asked.id, true);
+    await sync();
+    const answer = await tablet.tenant.readAdminKeyPartAnswer!(asked);
+    if (answer.state !== "allowed") throw new Error(answer.state);
+    expect(await tablet.tenant.openSharedAdminKey!(kept.docId, answer.part)).toBe(first.secret);
   });
 
   test("a request nobody answers expires", async () => {

@@ -84,6 +84,12 @@ export interface ShareAdminKeyInput {
   admin: PrivateUserId;
   adminPassword: string;
   /**
+   * `adminPassword` already is a secret as {@link generateAdminKeySecret}
+   * makes them, and parts of it exist (MindooDB Haven makes them before there
+   * is a second device). Keep it, so they and the emergency code stay valid.
+   */
+  keepSecret?: boolean;
+  /**
    * Encryption-key fingerprints of the own devices that get a part. Default:
    * every own device that holds the User-Key, without rescue devices. It
    * fails with `doubtful-devices` if a device that was removed since had added
@@ -325,8 +331,20 @@ export class SharedAdminKeyManager {
         );
       }
     }
-    const secret = generateAdminKeySecret(crypto);
-    const admin = await this.withPassword(input.admin, input.adminPassword, secret);
+    if (input.keepSecret && !/^[0-9a-f]{64}$/.test(input.adminPassword)) {
+      // One part reveals nothing only because the secret is random (§13.2).
+      throw new SharedAdminKeyError("wrong-secret", "Only a generated secret can be kept, not a password.");
+    }
+    const secret = input.keepSecret ? input.adminPassword : generateAdminKeySecret(crypto);
+    // A kept one stays byte for byte as it is: by that a device recognizes what its part belongs to.
+    const admin = input.keepSecret
+      ? {
+          username: input.admin.username,
+          userSigningKeyPair: input.admin.userSigningKeyPair,
+          userEncryptionKeyPair: input.admin.userEncryptionKeyPair,
+        }
+      : await this.withPassword(input.admin, input.adminPassword, secret);
+    await this.checkSecret(admin, secret);
     const signingKey = normalizePublicKeyPem(admin.userSigningKeyPair.publicKey);
     const earlier = new Set(
       (await this.ownDocs(KEY_TYPE))
@@ -375,6 +393,21 @@ export class SharedAdminKeyManager {
     await this.writePart(docId, secret, device);
   }
 
+  /**
+   * Publish the part this device already has of a secret that was kept
+   * ({@link ShareAdminKeyInput.keepSecret}). Giving it another one would leave
+   * two parts on one device, which open the key alone.
+   */
+  async saveOwnPart(docId: string, part: AdminKeyPart): Promise<void> {
+    await this.find(docId);
+    if (!isAdminKeyPart(part)) throw new SharedAdminKeyError("no-part", "The part is damaged.");
+    const me = await this.ownFingerprint();
+    if ((await this.listHolders(docId)).some((holder) => holder.fingerprint === me)) return;
+    const device = (await this.userKeys.listOwnDevicesHoldingUserKey()).find((d) => d.fingerprint === me);
+    if (!device) throw new SharedAdminKeyError("unknown-device", "This device does not hold the User-Key yet.");
+    await this.writeSealedPart(docId, device, part);
+  }
+
   private async writePart(
     docId: string,
     secret: string,
@@ -395,12 +428,20 @@ export class SharedAdminKeyManager {
     }
     if (x === null) throw new SharedAdminKeyError("too-many-devices", "Too many devices have a part.");
     const [part] = await makeAdminKeyParts(crypto, secret, [x]);
+    await this.writeSealedPart(docId, device, part!);
+  }
+
+  private async writeSealedPart(
+    docId: string,
+    device: { fingerprint: string; encryptionPublicKey: string; label?: string },
+    part: AdminKeyPart,
+  ): Promise<void> {
     await this.write(PART_TYPE, {
       key: docId,
       device: device.fingerprint,
       label: device.label ?? "",
-      x,
-      sealed: await this.sealPart(part!, device.encryptionPublicKey),
+      x: part.x,
+      sealed: await this.sealPart({ x: part.x, y: part.y }, device.encryptionPublicKey),
     });
   }
 

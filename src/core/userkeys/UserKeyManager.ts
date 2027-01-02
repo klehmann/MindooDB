@@ -901,7 +901,7 @@ export class UserKeyManager {
     }
   }
 
-  async getDecryptedUserKeyBytes(): Promise<Uint8Array | null> {
+  async getDecryptedUserKeyBytes(options?: { withoutUserDirectory?: boolean }): Promise<Uint8Array | null> {
     const user = this.tenant.getCurrentPrivateUser();
     const pair = user.userKeyPair;
     if (this.decryptedUserKeyBytes) {
@@ -927,6 +927,7 @@ export class UserKeyManager {
     // A joined device holds the User-Key only as a wrap to its device key, and
     // the host may have seeded this identity's own (different) bytes over it.
     // Recover from the wrap so wrapping/reconcile is not lost for the session.
+    if (options?.withoutUserDirectory) return null;
     const fromWrap = await this.ownDeviceWrapPrivateKeyBytes(pair.publicKey);
     if (!fromWrap) return null;
     this.decryptedUserKeyBytes = fromWrap;
@@ -981,9 +982,9 @@ export class UserKeyManager {
     }
   }
 
-  async getDecryptedUserKey(): Promise<CryptoKey | null> {
+  async getDecryptedUserKey(options?: { withoutUserDirectory?: boolean }): Promise<CryptoKey | null> {
     if (this.decryptedUserKeyCache) return this.decryptedUserKeyCache;
-    const bytes = await this.getDecryptedUserKeyBytes();
+    const bytes = await this.getDecryptedUserKeyBytes(options);
     if (!bytes) return null;
     const key = await importRsaOaepPrivateKey(this.tenant.getCryptoAdapter(), bytes, false);
     this.decryptedUserKeyCache = key;
@@ -1034,7 +1035,7 @@ export class UserKeyManager {
    * user directory, and this device's decrypted User-Key bytes.
    */
   private async reconcileKeysStamp(): Promise<ReconcileKeysStamp> {
-    const canUseUserDirectory = this.canReconcileAgainstUserDirectory();
+    const canUseUserDirectory = this.canReconcileAgainstUserDirectory() && !this.userDirectoryIsOpening();
     let userDirectorySeq: number | null = null;
     let directorySeq: number | null = null;
     if (canUseUserDirectory) {
@@ -1071,7 +1072,7 @@ export class UserKeyManager {
     // device generated). Opening userdirectory during directory bring-up
     // races a second Automerge WASM heap — only do it when that DB is
     // already fetched or already open on this tenant instance.
-    const canUseUserDirectory = this.canReconcileAgainstUserDirectory();
+    const canUseUserDirectory = this.canReconcileAgainstUserDirectory() && !this.userDirectoryIsOpening();
     let resolvedDocId: string | undefined;
     if (canUseUserDirectory) {
       try {
@@ -1095,7 +1096,11 @@ export class UserKeyManager {
       }
     }
     if (keys.length === 0) {
-      const current = await this.getDecryptedUserKey();
+      // Opening the user directory reads its sealed documents, and they ask for
+      // these keys: looking for the device wrap in there would wait for the
+      // opening that waits for us. Once it is open, the stamp changes and the
+      // keys are resolved again.
+      const current = await this.getDecryptedUserKey({ withoutUserDirectory: this.userDirectoryIsOpening() });
       if (current) keys.push(current);
     }
     this.reconcileKeysIdentity = seen.size > 0 ? [...seen].sort().join(",") : keys.length > 0 ? "local" : "";
@@ -1149,7 +1154,7 @@ export class UserKeyManager {
     signingKeyPair: { publicKey: string; privateKey: import("../types").EncryptedPrivateKey };
     signingKeyPassword: string;
   }): Promise<MindooDoc> {
-    const binding = await this.mintBindingForUsername(input.username);
+    const binding = await this.mintBindingForUsername(input.username, undefined, true);
     if (!binding) {
       throw new Error(`Cannot create user key: no grant for "${input.username}"`);
     }
@@ -1655,6 +1660,15 @@ export class UserKeyManager {
    * starts reconcile during initialize, which re-enters `updateUnifiedCache`
    * and unbounded-allocates Automerge/AES heaps.
    */
+  /** Whether the user directory is being opened right now: waiting for it from within its own opening never ends. */
+  private userDirectoryIsOpening(): boolean {
+    return (
+      typeof this.tenant.isDatabaseReady === "function" &&
+      this.tenant.isDatabaseOpen?.(USER_DIRECTORY_DB_ID) === true &&
+      !this.tenant.isDatabaseReady(USER_DIRECTORY_DB_ID)
+    );
+  }
+
   private canReconcileAgainstUserDirectory(): boolean {
     if (this.userDirectoryFetched) return true;
     if (typeof this.tenant.isDatabaseReady === "function") {
@@ -2090,6 +2104,36 @@ export class UserKeyManager {
     });
   }
 
+  /**
+   * For approving a join request: deletes the person's published User-Key if it
+   * is not the joining device's and no other device of theirs is left that could
+   * hand it over. Otherwise the keys of the tenant would be wrapped for a key
+   * nobody has, and the person would join without being able to read anything.
+   * What was sealed for the old key stays unreadable for them either way.
+   */
+  async dropUserKeysNobodyHolds(input: {
+    username: string;
+    joining: { signingPublicKey: string; userPublicKey: string };
+    signingKeyPair: SigningKeyPair;
+    signingKeyPassword: string;
+  }): Promise<void> {
+    const directory = await this.directory();
+    const same = (pem: string) => pem.replace(/\s+/g, "") === input.joining.userPublicKey.replace(/\s+/g, "");
+    let previous: string | null = null;
+    for (;;) {
+      const published = await this.resolvePublishedUserKeyDocument(input.username);
+      if (!published || published.doc.getId() === previous) return;
+      const epoch = currentUserKeyEpoch(published.payload);
+      if (epoch && same(published.payload.userKeys[epoch].publicKey)) return;
+      if (previous === null && (await directory.hasOtherActiveDevice(input.username, input.joining.signingPublicKey))) {
+        return;
+      }
+      previous = published.doc.getId();
+      console.info("[userkeys] replacing a User-Key that no device holds any more", { docId: previous });
+      await this.deletePublishedUserKeyFor(input);
+    }
+  }
+
   async publishedUserKeyFor(username: string): Promise<{
     publicKey: string;
     fingerprint: string;
@@ -2265,6 +2309,13 @@ export class UserKeyManager {
       }
     }
     if (revokedFps.size === 0) return;
+    // A device that was let in again is active on a newer grant.
+    for (const device of await this.devicesForWrapping(username)) {
+      if (device.wipeRequested) continue;
+      revokedFps.delete(
+        await fingerprintEncryptionPublicKey(device.encryptionPublicKey, crypto.getSubtle()),
+      );
+    }
     let changed = false;
     const userKeys: UserKeyDocumentPayload["userKeys"] = {};
     // Write back every stored generation, also those that do not count.
@@ -2304,10 +2355,18 @@ export class UserKeyManager {
   private async mintBindingForUsername(
     username: string,
     signingPublicKey?: string,
+    skipDeleted = false,
   ): Promise<{ grantDocId: string; usernameHash: string; usernameHashVersion: number } | null> {
     const directory = await this.directory();
-    const grants = await directory.findGrantAccessDocuments(username);
+    let grants = await directory.findGrantAccessDocuments(username);
     if (grants.length === 0) return null;
+    if (skipDeleted && grants.length > 1) {
+      // The document of an earlier grant may have been deleted; its id cannot be used again.
+      const db = await this.openUserDirectory();
+      const deleted = new Set(await db.getDeletedDocumentIds());
+      const free = grants.filter((grant) => !deleted.has(userKeyDocumentId(grant.getId())));
+      if (free.length > 0) grants = free;
+    }
     let signerHash: string | null = null;
     if (signingPublicKey && typeof directory.resolveUsernameHashForSigningKey === "function") {
       signerHash = await directory.resolveUsernameHashForSigningKey(

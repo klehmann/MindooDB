@@ -6,9 +6,10 @@
  */
 
 import { issueAuthChallenge, verifyAuthChallengeSignature } from "../core/crypto/AuthChallenge";
+import { signingKeysEqual } from "../core/accesscontrol/DirectoryStateNode";
 import type { CryptoAdapter } from "../core/crypto/CryptoAdapter";
 import { RSAEncryption } from "../core/crypto/RSAEncryption";
-import type { DeviceTenantDelivery } from "../core/types";
+import type { DeviceTenantDelivery, MindooTenantDirectory } from "../core/types";
 import type { TenantManager } from "./TenantManager";
 import type { DeviceKeyIndex } from "./DeviceKeyIndex";
 
@@ -61,6 +62,7 @@ export async function lookupDeviceInTenant(
   const loaded = await tenantManager.getTenant(tenantId);
   const lookup = await loaded.directory.getUserBySigningPublicKey(signingPublicKey);
   if (!lookup?.encryptionPublicKey) return null;
+  if (await isShutOut(loaded.directory, lookup.username, signingPublicKey)) return null;
   return {
     tenantId,
     adminSigningPublicKey: loaded.context.config.adminSigningPublicKey,
@@ -76,6 +78,25 @@ export async function lookupDeviceInTenant(
         ? lookup.joinResponseWrapped.trim()
         : undefined,
   };
+}
+
+/**
+ * The lookup by key keeps naming the person after the device was removed. A
+ * person without any device left is no member, and a device that is to wipe
+ * the tenant must not hear of it either: when it asks to come back, it would
+ * join before it is let in again, find the directive of its removal and wipe
+ * the tenant (docs/accesscontrol.md §6.5). A removed device of somebody who
+ * still has others is named as before, and signing in tells it why it is
+ * refused (a rescue device says then that its packages are outdated).
+ */
+async function isShutOut(
+  directory: Pick<MindooTenantDirectory, "getUserSigningKeyUniverse">,
+  username: string,
+  signingPublicKey: string,
+): Promise<boolean> {
+  if (typeof directory.getUserSigningKeyUniverse !== "function") return false;
+  const { active, wipeRequested } = await directory.getUserSigningKeyUniverse(username);
+  return active.length === 0 || wipeRequested.some((key) => signingKeysEqual(key, signingPublicKey));
 }
 
 class TenantLookupTimeout extends Error {}
