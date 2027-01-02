@@ -13,6 +13,8 @@ import {
   type MultiDeviceFixture,
 } from "./_helpers/multiDevice";
 import { createTestWitness } from "./_helpers/witnessingStore";
+import { aclKeyDistributionDocId } from "../core/accesscontrol/types";
+import { DEFAULT_TENANT_KEY_ID, USER_DIRECTORY_DB_ID } from "../core/types";
 
 const name = (fixture: MultiDeviceFixture, cn: string) => `CN=${cn}/O=${fixture.tenantId}`;
 
@@ -126,6 +128,135 @@ describe("groups changed on two devices at once", () => {
     const size = (await store.getEntries(added)).reduce((sum, e) => sum + e.encryptedData.length, 0);
     expect(size).toBeLessThan(3_000);
   }, 60_000);
+});
+
+describe("a key handed out on two devices at once", () => {
+  let fixture: MultiDeviceFixture;
+  let second: DeviceHandle;
+
+  /** People with a published User-Key, and the key for the first `n` of them. */
+  async function people(count: number, n: number): Promise<string[]> {
+    const names: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const person = await addPerson(fixture, `person${i}`);
+      await person.factory.ensureUserKeyPair!(person.user, person.password);
+      names.push(person.username);
+    }
+    await syncAll(fixture, "directory");
+    for (const person of fixture.devices.filter((d) => names.includes(d.username))) {
+      person.tenant.noteUserDirectoryFetched!();
+      await person.tenant.reconcileUserKeys!({ allowSelfCreate: true });
+    }
+    await syncAll(fixture, USER_DIRECTORY_DB_ID);
+    for (const username of names.slice(0, n)) await share(fixture.host, username);
+    await syncAll(fixture, "directory");
+    return names;
+  }
+  async function share(device: DeviceHandle, username: string): Promise<void> {
+    const directory = await device.tenant.openDirectory();
+    await directory.autoDistributeKeysToUser!(
+      username,
+      [DEFAULT_TENANT_KEY_ID],
+      fixture.adminUser.userSigningKeyPair.privateKey,
+      fixture.adminPassword,
+    );
+  }
+  async function expectRecipients(device: DeviceHandle, usernames: string[]): Promise<void> {
+    const directory = await device.tenant.openDirectory();
+    const view = (await directory.listKeyDistributions!()).find((v) => v.keyId === DEFAULT_TENANT_KEY_ID)!;
+    expect([...(view.pushtoUsernames ?? [])].sort()).toEqual([...usernames].sort());
+    expect(new Set(view.pushto_users_hashes).size).toBe(usernames.length);
+    expect(Object.keys(view.pushto_users_keys)).toHaveLength(usernames.length);
+  }
+  /** Changes the encrypted names like a client that splices texts instead of replacing them. */
+  async function spliceNames(device: DeviceHandle, usernames: string[]): Promise<void> {
+    const sealed = await device.tenant.encryptPayload(
+      new TextEncoder().encode(JSON.stringify(usernames)),
+      DEFAULT_TENANT_KEY_ID,
+    );
+    const db = await device.tenant.openDB("directory");
+    await db.changeDoc(
+      await db.getDocument(aclKeyDistributionDocId(DEFAULT_TENANT_KEY_ID)),
+      (d) => d.updateText(["pushto_users_encrypted"], Buffer.from(sealed).toString("base64")),
+      { signingKeyPair: fixture.adminUser.userSigningKeyPair, signingKeyPassword: fixture.adminPassword },
+    );
+  }
+
+  beforeEach(async () => {
+    fixture = await makeTenant();
+    second = await addPerson(fixture, "second");
+  }, 60_000);
+
+  test("keeps everybody, also when the next person comes", async () => {
+    const names = await people(5, 2);
+    await share(fixture.host, names[2]);
+    await share(second, names[3]);
+    await syncAll(fixture, "directory");
+    for (const side of [fixture.host, second]) await expectRecipients(side, names.slice(0, 4));
+
+    await share(second, names[4]);
+    await syncAll(fixture, "directory");
+    for (const side of [fixture.host, second]) await expectRecipients(side, names);
+  }, 120_000);
+
+  test("names that other clients mixed up are found again", async () => {
+    const names = await people(4, 3);
+    await spliceNames(fixture.host, names.slice(0, 3));
+    await spliceNames(second, names.slice(0, 2));
+    await syncAll(fixture, "directory");
+    for (const side of [fixture.host, second]) await expectRecipients(side, names.slice(0, 3));
+
+    await share(second, names[3]);
+    await syncAll(fixture, "directory");
+    for (const side of [fixture.host, second]) await expectRecipients(side, names);
+    // What is stored can be read by clients that do not look anybody up.
+    const db = await second.tenant.openDB("directory");
+    const data = (await db.getDocument(aclKeyDistributionDocId(DEFAULT_TENANT_KEY_ID))).getData();
+    const stored = await second.tenant.decryptPayload(
+      new Uint8Array(Buffer.from(data.pushto_users_encrypted as string, "base64")),
+      DEFAULT_TENANT_KEY_ID,
+    );
+    expect(JSON.parse(new TextDecoder().decode(stored)).sort()).toEqual([...names].sort());
+  }, 120_000);
+
+  test("somebody added and removed at once does not block the key", async () => {
+    const names = await people(4, 2);
+    await share(fixture.host, names[2]);
+    const directory = await second.tenant.openDirectory();
+    const pushto = [];
+    for (const username of names.slice(0, 2)) {
+      pushto.push((await directory.wrapKeyForUser!(DEFAULT_TENANT_KEY_ID, username))!);
+    }
+    const removed = (await directory.wrapKeyForUser!(DEFAULT_TENANT_KEY_ID, names[2]))!;
+    await directory.publishKeyDistribution!(
+      {
+        v: 1,
+        keyId: DEFAULT_TENANT_KEY_ID,
+        keyVersions: await directory.getKeyVersionManifest!(DEFAULT_TENANT_KEY_ID),
+        title: DEFAULT_TENANT_KEY_ID,
+        preparedByPublicKey: fixture.adminUser.userSigningKeyPair.publicKey,
+        pushto,
+        pullfrom: [{ username: names[2], username_hash: removed.username_hash }],
+      },
+      fixture.adminUser.userSigningKeyPair.privateKey,
+      fixture.adminPassword,
+    );
+    await syncAll(fixture, "directory");
+
+    await share(second, names[3]);
+    await syncAll(fixture, "directory");
+    for (const side of [fixture.host, second]) await expectRecipients(side, [names[0], names[1], names[3]]);
+  }, 120_000);
+
+  test("handing a key to one more person leaves the entries of the others", async () => {
+    const names = await people(4, 3);
+    const directory = await fixture.host.tenant.openDirectory();
+    const entries = async () =>
+      (await directory.listKeyDistributions!()).find((v) => v.keyId === DEFAULT_TENANT_KEY_ID)!.pushto_users_keys;
+    const before = JSON.parse(JSON.stringify(await entries()));
+    await share(fixture.host, names[3]);
+    expect(await entries()).toMatchObject(before);
+  }, 120_000);
 });
 
 test("a device set up later knows the name behind a removed device", async () => {
