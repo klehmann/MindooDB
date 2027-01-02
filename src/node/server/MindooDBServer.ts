@@ -18,7 +18,7 @@
  * - Request size limits and timeouts
  */
 
-import express, { Request, Response, NextFunction, Router } from "express";
+import express, { Request, Response, NextFunction, RequestHandler, Router } from "express";
 import http2 from "http2";
 import path from "path";
 import { readFileSync, existsSync } from "fs";
@@ -81,7 +81,7 @@ import { guard, route, sendServerResponse, toServerRequest } from "./expressAdap
 import { isEventStreamResponse, type SyncEventStreamSpec } from "../../server/http/types";
 import { getDefaultLogLevel, LogLevel } from "../../core/logging/LogLevel";
 
-/** Routes that read a body before anybody has signed in (or in order to). */
+/** Routes that read a body before anybody has signed in (or in order to). The others check the token first. */
 const PUBLIC_BODY_ROUTES = [
   "/device",
   "/system/auth",
@@ -145,6 +145,8 @@ export class MindooDBServer {
   private serverConfig: ServerConfig;
   private configPath: string;
   private readonly jsonBodyLimit: string;
+  /** For requests whose sender is known; others get {@link MAX_PUBLIC_BODY_BYTES}. */
+  private readonly parseJson: RequestHandler;
   /**
    * Upstream TSAs the proxy may contact. Populated only from server env config —
    * a client names a provider by id, never by URL, so this list is the whole
@@ -176,6 +178,7 @@ export class MindooDBServer {
     this.staticDir = staticDir;
     this.configPath = configPath ?? path.join(dataDir, "config.json");
     this.jsonBodyLimit = process.env.MINDOODB_JSON_BODY_LIMIT?.trim() || "5mb";
+    this.parseJson = this.jsonParser(this.jsonBodyLimit);
     const allowInsecureSyncUrls = /^(1|true)$/i.test(
       process.env[ENV_VARS.ALLOW_INSECURE_SYNC_URLS] ?? "",
     );
@@ -472,7 +475,7 @@ export class MindooDBServer {
    * 2. cors — controlled cross-origin access for web clients (e.g. Haven)
    * 3. global rate limit — coarse IP-based throttle as a safety net;
    *    individual route tiers (auth, sync, system) provide finer control
-   * 4. JSON body parser — captures raw byte size for diagnostics
+   * 4. JSON body parser of the routes that need no sign-in
    * 5. request logger
    */
   private setupMiddleware(): void {
@@ -505,17 +508,13 @@ export class MindooDBServer {
     // >= 1 KB. Metadata-heavy sync responses shrink 5-10x.
     this.app.use(jsonCompressionMiddleware);
 
-    const verify = (req: unknown, _res: unknown, buf: Buffer) => {
-      (req as Request).jsonBodyBytes = buf.length;
-    };
-    // First the routes anybody can call without a sign-in, with a small limit;
-    // the general parser skips a body that is parsed already.
+    // The routes anybody can call without a sign-in, with a small limit. The
+    // others parse their body behind their guards (see {@link parseJson}).
     const generalLimit = parseBodySizeLimitToBytes(this.jsonBodyLimit);
     this.app.use(
       PUBLIC_BODY_ROUTES,
-      express.json({ limit: Math.min(MAX_PUBLIC_BODY_BYTES, generalLimit ?? MAX_PUBLIC_BODY_BYTES), verify }),
+      this.jsonParser(Math.min(MAX_PUBLIC_BODY_BYTES, generalLimit ?? MAX_PUBLIC_BODY_BYTES)),
     );
-    this.app.use(express.json({ limit: this.jsonBodyLimit, verify }));
 
     // Per-request access log only with MINDOO_LOG_LEVEL=debug (or trace).
     const logRequests = getDefaultLogLevel() >= LogLevel.DEBUG;
@@ -530,6 +529,16 @@ export class MindooDBServer {
         `[${new Date().toISOString()}] HTTP/${req.httpVersion} ${req.method} ${req.path} content-type=${contentType} content-length=${contentLength}`,
       );
       next();
+    });
+  }
+
+  /** JSON body parser that captures the raw byte size for diagnostics. */
+  private jsonParser(limit: string | number): RequestHandler {
+    return express.json({
+      limit,
+      verify: (req, _res, buf) => {
+        (req as Request).jsonBodyBytes = buf.length;
+      },
     });
   }
 
@@ -673,6 +682,7 @@ export class MindooDBServer {
       }),
       createPeerRouter({
         cluster: this.cluster,
+        parseJson: this.parseJson,
         eventBus: this.syncEventBus,
         listTenants: () => this.tenantManager.listTenants(),
         listDatabases: (tenantId) => this.tenantManager.listDatabases(tenantId),
@@ -726,7 +736,7 @@ export class MindooDBServer {
           res,
           next,
         );
-    const authMiddleware = authMiddlewareFor("/system");
+    const authMiddleware = [authMiddlewareFor("/system"), this.parseJson];
 
     // Cluster administration. Behind the same JWT + capability middleware as
     // the rest of /system, so config.json can grant an auditor principal the
@@ -734,6 +744,7 @@ export class MindooDBServer {
     router.use(
       "/cluster",
       authMiddlewareFor("/system/cluster"),
+      this.parseJson,
       createClusterRouter({
         cluster: this.cluster,
         listTrustedServers: () => this.tenantManager.listTrustedServers(),
@@ -793,6 +804,8 @@ export class MindooDBServer {
         return null;
       }),
       this.createSyncRateLimit(),
+      guard((req) => core.syncTokenGuard(req)),
+      this.parseJson,
     ];
 
     console.log(
@@ -845,7 +858,7 @@ export class MindooDBServer {
         const routePath = `/sync/${storeKind}/${syncRoute.name}`;
         const handlers = [...syncGuards];
         if ("rawBodyType" in syncRoute) {
-          // The global JSON parser only handles application/json.
+          // The JSON parser only handles application/json.
           handlers.push(express.raw({ type: syncRoute.rawBodyType, limit: this.jsonBodyLimit }));
         }
         handlers.push(
