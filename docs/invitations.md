@@ -146,6 +146,8 @@ Usernames typed in abbreviated form (`Anna Muster/Schule`) are stored canonical 
 - `match: "unverified"` — open link. Compare `verificationCode` with the person before admitting.
 - `match: "invalid"` — `problems` says why (`bad_link_proof`, `device_key_mismatch`, `unknown_invitation`, `cannot_decrypt`, …). `admitJoinRequests` refuses these.
 
+A request is accepted once. `link_used`: the personal link let somebody in already (the request that was admitted may go through again while its device is in the tenant). `device_removed`: the device signed the request before it was removed. Somebody who was removed can ask anew through a shared link; a personal link needs a new row, or its status set back to `new` (`setInvitationRowStatus`).
+
 `admitJoinRequests` calls the existing `approveJoinRequest` with the row's username (or the one in the request, or `usernames[docId]`), sets the request to `accepted` and the row to `admitted`.
 
 ### Joining device

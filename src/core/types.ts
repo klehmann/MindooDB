@@ -4602,6 +4602,15 @@ export interface MindooTenantDirectory {
   ): Promise<{ active: string[]; wipeRequested: string[]; revoked?: string[] }>;
 
   /**
+   * When an admin revoked this device, or `null` when it was never revoked or
+   * is active again. Unlike {@link getUserBySigningPublicKey} this also knows
+   * devices that were revoked before this process started. Optional.
+   *
+   * @param signingKey The device signing public key (PEM).
+   */
+  getDeviceRevokedAt?(signingKey: string): Promise<number | null>;
+
+  /**
    * If `signingKey` is the target of an admin-requested remote wipe (§6.5),
    * return the id of the admin-signed grant document carrying the directive
    * (else null). Used by the sync server to serve only that document to the

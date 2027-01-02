@@ -32,9 +32,10 @@ import {
   withdrawJoinRequest,
   fetchJoinRequestSummary,
   InvitationRequestError,
+  type JoinRequestInboxItem,
 } from "../../core/joinrequests/invitations";
 import { hashInvitationNonce, parseInvitationLinkFragment } from "../../core/joinrequests/crypto";
-import { JOIN_REQUESTS_DB_ID } from "../../core/joinrequests/types";
+import { JOIN_REQUESTS_DB_ID, type InvitationRow } from "../../core/joinrequests/types";
 
 const PASSWORD = "inbox-pass";
 
@@ -50,13 +51,14 @@ async function deviceSigningKey(cryptoAdapter: NodeCryptoAdapter, user: PrivateU
   return cryptoAdapter.getSubtle().importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]);
 }
 
-export async function runJoinRequestInboxScenario(options: {
+interface InboxServer {
   baseUrl: string;
   systemAdmin: PrivateUserId;
   systemAdminPassword: string;
-  /** Wait for the server's sweep after the admin pushed the decision. */
-  sweepDelayMs?: number;
-}): Promise<void> {
+}
+
+/** A tenant with its founder, published to the server. */
+async function foundTenant(options: InboxServer) {
   const { baseUrl, systemAdmin } = options;
   const SYSTEM_ADMIN_PASSWORD = options.systemAdminPassword;
   const cryptoAdapter = new NodeCryptoAdapter();
@@ -65,7 +67,7 @@ export async function runJoinRequestInboxScenario(options: {
   const adminUser = await adminFactory.createUserId(`cn=admin/o=${tenantId}`, PASSWORD);
   const founder = await adminFactory.createUserId(`cn=karsten/o=${tenantId}`, PASSWORD);
   await adminFactory.ensureUserKeyPair(founder, PASSWORD);
-  const { tenant: adminTenant } = await adminFactory.createTenant({
+  const { tenant: adminTenant, keyBag } = await adminFactory.createTenant({
     tenantId,
     adminUser,
     adminPassword: PASSWORD,
@@ -80,6 +82,15 @@ export async function runJoinRequestInboxScenario(options: {
     adminUsername: adminUser.username,
   });
   const adminAuth = { user: adminUser, password: PASSWORD };
+  return { cryptoAdapter, tenantId, adminFactory, adminUser, founder, adminTenant, keyBag, adminAuth };
+}
+
+export async function runJoinRequestInboxScenario(options: InboxServer & {
+  /** Wait for the server's sweep after the admin pushed the decision. */
+  sweepDelayMs?: number;
+}): Promise<void> {
+  const { baseUrl } = options;
+  const { cryptoAdapter, tenantId, adminUser, founder, adminTenant, adminAuth } = await foundTenant(options);
 
   const admin = await unlockInvitationAdmin(cryptoAdapter, adminUser, PASSWORD);
   const personal = await createInvitation(adminTenant, admin, {
@@ -312,4 +323,105 @@ export async function runJoinRequestInboxScenario(options: {
       deviceSigningKey: await deviceSigningKey(cryptoAdapter, max, PASSWORD),
     }),
   ).rejects.toMatchObject({ status: 429, code: "rate_limited" });
+}
+
+/**
+ * A request that was accepted once cannot bring somebody back who was removed
+ * since, by a personal or a shared link. Needs more than six requests per hour.
+ */
+export async function runAcceptedOnceScenario(options: InboxServer): Promise<void> {
+  const { baseUrl } = options;
+  const { cryptoAdapter, tenantId, adminFactory, adminUser, founder, adminTenant, keyBag, adminAuth } =
+    await foundTenant(options);
+  const admin = await unlockInvitationAdmin(cryptoAdapter, adminUser, PASSWORD);
+  const personal = await createInvitation(adminTenant, admin, {
+    kind: "personal",
+    serverUrl: baseUrl,
+    rows: [{ username: `Jane Doe/${tenantId}` }],
+  });
+  const open = await createInvitation(adminTenant, admin, { kind: "open", serverUrl: baseUrl });
+  const pushDirectory = () => pushDb(adminTenant, baseUrl, "directory", adminAuth);
+  await pushDirectory();
+
+  const waiting = async () => {
+    await syncJoinRequestInbox(adminTenant, baseUrl, admin);
+    return listJoinRequests(adminTenant, admin);
+  };
+  const admit = async (items: JoinRequestInboxItem[]) =>
+    (await admitJoinRequests(adminTenant, admin, items, { serverUrl: baseUrl })).map((result) => result.error ?? "ok");
+  const deviceFactory = new BaseMindooTenantFactory(new IsolatedInMemoryStoreFactory(), cryptoAdapter);
+  const newDevice = async (name: string) => {
+    const device = await deviceFactory.createUserId(`cn=${name}/o=${tenantId}`, PASSWORD);
+    await deviceFactory.ensureUserKeyPair(device, PASSWORD);
+    return device;
+  };
+  const ask = async (device: PrivateUserId, row?: InvitationRow) => {
+    await submitJoinRequest(cryptoAdapter, {
+      link: parseInvitationLinkFragment(invitationLinkFragment(tenantId, row ? personal : open, row))!,
+      joinRequestUri: deviceFactory.createJoinRequest(device, { format: "uri", label: "Phone" }) as string,
+      deviceSigningKey: await deviceSigningKey(cryptoAdapter, device, PASSWORD),
+    });
+  };
+  /** What the device sent, as the server stored it. */
+  const envelopeOf = async (item: JoinRequestInboxItem) => {
+    const doc = await (await adminTenant.openDB(JOIN_REQUESTS_DB_ID)).getDocument(item.docId);
+    return JSON.stringify({ ...doc.getData(), v: 1, tenantId });
+  };
+
+  const jane = await newDevice("jane");
+  await ask(jane, personal.rows![0]);
+  const janes = await waiting();
+  const janesEnvelope = await envelopeOf(janes[0]);
+  // One list that names her twice, then the same list again: that does no harm while she is here.
+  expect(await admit([janes[0], { ...janes[0], docId: "jr_other" }])).toEqual(["ok", "link_used"]);
+  expect(await admit(janes)).toEqual(["ok"]);
+
+  const bob = await newDevice("bob");
+  await ask(bob);
+  const bobs = await waiting();
+  const bobsEnvelope = await envelopeOf(bobs[0]);
+  expect(await admit(bobs)).toEqual(["ok"]);
+  await pushDirectory();
+  expect(await waiting()).toEqual([]);
+
+  const directory = await adminTenant.openDirectory();
+  for (const name of [`cn=Jane Doe/o=${tenantId}`, bob.username]) {
+    await directory.revokeUser(name, {}, adminUser.userSigningKeyPair.privateKey, PASSWORD);
+  }
+  await pushDirectory();
+  expect(await admit(janes)).toEqual(["link_used"]);
+
+  for (const [body, problems] of [
+    [janesEnvelope, ["link_used", "device_removed"]],
+    [bobsEnvelope, ["device_removed"]],
+  ] as const) {
+    const posted = await fetch(`${baseUrl}/${tenantId}/join-requests`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    expect(posted.status).toBe(201);
+    const again = await waiting();
+    expect(again.map((item) => [item.match, item.problems])).toEqual([["invalid", problems]]);
+    // An admin device that starts later knows it as well.
+    const restarted = await adminFactory.openTenant(
+      tenantId,
+      adminUser.userSigningKeyPair.publicKey,
+      adminUser.userEncryptionKeyPair.publicKey,
+      founder,
+      PASSWORD,
+      keyBag,
+    );
+    expect((await listJoinRequests(restarted, admin)).map((item) => item.problems)).toEqual([problems]);
+    expect(await admit(again)).toEqual([problems.join(", ")]);
+    await setJoinRequestStatus(adminTenant, admin, again[0].docId, "rejected");
+    expect(await waiting()).toEqual([]);
+  }
+  expect(await directory.validatePublicSigningKey(jane.userSigningKeyPair.publicKey as string)).toBe(false);
+
+  // He may ask anew.
+  await ask(bob);
+  const anew = await waiting();
+  expect(anew.map((item) => [item.match, item.problems])).toEqual([["unverified", []]]);
+  expect(await admit(anew)).toEqual(["ok"]);
 }

@@ -7,10 +7,11 @@ import fs from "fs";
 import { Server } from "http";
 
 import { IsolatedInMemoryStoreFactory } from "./_helpers/multiDevice";
-import { runJoinRequestInboxScenario } from "./_helpers/joinRequestInboxScenario";
+import { runAcceptedOnceScenario, runJoinRequestInboxScenario } from "./_helpers/joinRequestInboxScenario";
 import { BaseMindooTenantFactory } from "../core/BaseMindooTenantFactory";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 import { MindooDBServer } from "../node/server/MindooDBServer";
+import type { PrivateUserId } from "../core/types";
 import type { ServerConfig } from "../server/types";
 
 const SYSTEM_ADMIN_PASSWORD = "sysadmin-pass";
@@ -33,7 +34,10 @@ async function startServer(server: MindooDBServer): Promise<{ httpServer: Server
 describe("join-request inbox over local HTTP server", () => {
   jest.setTimeout(300000);
 
-  test("personal link: request, match, admit, discover, purge", async () => {
+  async function withServer(
+    maxRequestsPerIpPerHour: number,
+    run: (server: { baseUrl: string; systemAdmin: PrivateUserId; systemAdminPassword: string }) => Promise<void>,
+  ): Promise<void> {
     const cryptoAdapter = new NodeCryptoAdapter();
     const dataDir = `/tmp/mindoodb-join-inbox-${Date.now()}`;
     fs.mkdirSync(dataDir, { recursive: true });
@@ -44,7 +48,7 @@ describe("join-request inbox over local HTTP server", () => {
     fs.writeFileSync(`${dataDir}/trusted-servers.json`, "[]", "utf-8");
     const systemAdmin = await bootstrapFactory.createUserId("cn=sysadmin/o=join-inbox", SYSTEM_ADMIN_PASSWORD);
     const config: ServerConfig = {
-      joinRequests: { maxRequestsPerIpPerHour: 6 },
+      joinRequests: { maxRequestsPerIpPerHour },
       capabilities: {
         "ALL:/system/*": [
           { username: systemAdmin.username, publicsignkey: systemAdmin.userSigningKeyPair.publicKey as string },
@@ -55,10 +59,14 @@ describe("join-request inbox over local HTTP server", () => {
     const { httpServer, baseUrl } = await startServer(server);
 
     try {
-      await runJoinRequestInboxScenario({ baseUrl, systemAdmin, systemAdminPassword: SYSTEM_ADMIN_PASSWORD });
+      await run({ baseUrl, systemAdmin, systemAdminPassword: SYSTEM_ADMIN_PASSWORD });
     } finally {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
-  });
+  }
+
+  test("personal link: request, match, admit, discover, purge", () => withServer(6, runJoinRequestInboxScenario));
+
+  test("a request is accepted only once", () => withServer(1000, runAcceptedOnceScenario));
 });

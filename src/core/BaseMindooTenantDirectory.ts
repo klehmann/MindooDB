@@ -6873,6 +6873,23 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     return { active: Array.from(active), wipeRequested: Array.from(wipeRequested), revoked };
   }
 
+  async getDeviceRevokedAt(signingKey: string): Promise<number | null> {
+    const head = await this.getDirectoryStateHead();
+    if (await this.resolveSignerInNode(head, signingKey, Number.MAX_SAFE_INTEGER)) return null;
+    let latest: number | null = null;
+    for (const user of head.usersByHash.values()) {
+      if (!user.revokedSigningKeys?.some((key) => signingKeysEqual(key, signingKey))) continue;
+      for (const grant of await this.findGrantAccessDocuments(user.usernameHash)) {
+        for (const pair of extractRevokedKeyPairs(grant.getData())) {
+          if (!signingKeysEqual(pair.signingPublicKey, signingKey)) continue;
+          // Without a time the device counts as revoked just now.
+          latest = Math.max(latest ?? 0, pair.revokedAt ?? Number.MAX_SAFE_INTEGER);
+        }
+      }
+    }
+    return latest;
+  }
+
   /**
    * List a user's currently-granted device key pairs (§6.5), each with its
    * optional label and current remote-wipe status. Returns one entry per
