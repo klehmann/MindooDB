@@ -82,6 +82,9 @@ function deserializeMetadata(json: string): StoreEntryMetadata {
   };
 }
 
+/** Meta key of the number of entries, see {@link SqliteContentAddressedStore.entryCount}. */
+const ENTRY_COUNT_KEY = "entryCount";
+
 /**
  * Persistent ContentAddressedStore backed by SQLite-shaped tables.
  * Not imported by `mindoodb/browser`.
@@ -125,6 +128,33 @@ export class SqliteContentAddressedStore implements ContentAddressedStore {
     await this.backend.setMeta("nextReceiptOrder", String(this.nextReceiptOrder));
   }
 
+  /**
+   * The number of entries, kept in the database so that a store that was just
+   * opened does not have to count them. It is stored as
+   * `<nextReceiptOrder>:<count>`: with another receipt order it does not
+   * belong to the present entries (a batch was interrupted, or a version that
+   * does not keep the number wrote since), and they are counted once. Only
+   * inside a transaction.
+   */
+  private async entryCount(): Promise<number> {
+    const stored = await this.storedEntryCount();
+    if (stored !== null) {
+      return stored;
+    }
+    const counted = await this.backend.countEntries();
+    await this.saveEntryCount(counted);
+    return counted;
+  }
+
+  private async storedEntryCount(): Promise<number | null> {
+    const [receiptOrder, count] = ((await this.backend.getMeta(ENTRY_COUNT_KEY)) ?? "").split(":");
+    return count !== undefined && Number(receiptOrder) === this.nextReceiptOrder ? Number(count) : null;
+  }
+
+  private async saveEntryCount(count: number): Promise<void> {
+    await this.backend.setMeta(ENTRY_COUNT_KEY, `${this.nextReceiptOrder}:${count}`);
+  }
+
   getId(): string {
     return this.dbId;
   }
@@ -157,6 +187,7 @@ export class SqliteContentAddressedStore implements ContentAddressedStore {
     if (fresh.length === 0) {
       return;
     }
+    const entryCount = await this.entryCount();
     // Reserve the receipt orders before writing: should the batch not commit
     // as a whole (see SqlBackendOptions.externalContent), an interrupted batch
     // leaves a gap in the sequence, never two entries with one order.
@@ -180,6 +211,7 @@ export class SqliteContentAddressedStore implements ContentAddressedStore {
         entry.id,
       );
     }
+    await this.saveEntryCount(entryCount + fresh.length);
   }
 
   async applyWitnessReceipts(receipts: StoreEntryMetadata[]): Promise<void> {
@@ -188,6 +220,7 @@ export class SqliteContentAddressedStore implements ContentAddressedStore {
   }
 
   private async updateReceipts(receipts: StoreEntryMetadata[]): Promise<void> {
+    const entryCount = await this.entryCount();
     for (const receipt of receipts) {
       if (receipt.receivedAt === undefined) {
         continue;
@@ -214,6 +247,7 @@ export class SqliteContentAddressedStore implements ContentAddressedStore {
       await this.backend.updateEntryMeta(receipt.id, serializeMetadata(next), next.receiptOrder ?? 0);
     }
     await this.persistCounters();
+    await this.saveEntryCount(entryCount);
   }
 
   async getEntries(ids: string[]): Promise<StoreEntry[]> {
@@ -363,7 +397,9 @@ export class SqliteContentAddressedStore implements ContentAddressedStore {
 
   async getStoreHead(): Promise<StoreHead> {
     await this.ready;
-    return { epoch: this.storeEpoch, maxReceiptOrder: this.nextReceiptOrder - 1 };
+    // A missing number may also be a batch at work; the transaction waits for it.
+    const entryCount = (await this.storedEntryCount()) ?? (await this.backend.transaction(() => this.entryCount()));
+    return { epoch: this.storeEpoch, maxReceiptOrder: this.nextReceiptOrder - 1, entryCount };
   }
 
   async planDocumentMaterialization(
@@ -435,7 +471,7 @@ export class SqliteContentAddressedStore implements ContentAddressedStore {
   async purgeDocHistory(docId: string): Promise<void> {
     await this.ready;
     const ids = (await this.metadataForDoc(docId)).map((meta) => meta.id);
-    await this.backend.transaction(() => this.backend.deleteEntries(ids));
+    await this.removeEntries(ids);
   }
 
   /**
@@ -457,20 +493,35 @@ export class SqliteContentAddressedStore implements ContentAddressedStore {
     if (ids.length === 0) {
       return 0;
     }
-    return this.backend.transaction(() => this.backend.deleteEntries(ids));
+    return this.removeEntries(ids);
   }
 
   async deleteEntriesById(entryIds: string[]): Promise<number> {
     await this.ready;
-    return this.backend.transaction(() => this.backend.deleteEntries(entryIds));
+    return this.removeEntries(entryIds);
+  }
+
+  private removeEntries(ids: string[]): Promise<number> {
+    return this.backend.transaction(async () => {
+      const entryCount = await this.entryCount();
+      // No number until all are gone: where a batch is not one transaction, an
+      // interruption would leave a wrong one.
+      await this.backend.setMeta(ENTRY_COUNT_KEY, "");
+      const removed = await this.backend.deleteEntries(ids);
+      await this.saveEntryCount(entryCount - removed);
+      return removed;
+    });
   }
 
   async clearAllLocalData(): Promise<void> {
     await this.ready;
-    await this.backend.clearAll();
-    this.nextReceiptOrder = 1;
-    this.storeEpoch = generateRandomUuid();
-    await this.persistCounters();
+    await this.backend.transaction(async () => {
+      await this.backend.clearAll();
+      this.nextReceiptOrder = 1;
+      this.storeEpoch = generateRandomUuid();
+      await this.persistCounters();
+      await this.saveEntryCount(0);
+    });
   }
 
   async awaitIndexReady(): Promise<StoreIndexBuildStatus> {

@@ -8,6 +8,8 @@
  * should not hold up the transfer of the next one.
  */
 import { InMemoryContentAddressedStore } from "../core/appendonlystores/InMemoryContentAddressedStore";
+import { SqliteContentAddressedStore } from "../core/appendonlystores/sqlite/SqliteContentAddressedStore";
+import { createMemorySqliteBackend } from "../core/appendonlystores/sqlite/SqliteDriver";
 import { StoreKind } from "../core/appendonlystores/types";
 import {
   syncEntriesBetweenStores,
@@ -164,6 +166,27 @@ describe("sync fast paths for fresh replicas", () => {
     expect(result.transferred).toBe(1);
     expect(firstCalls).not.toContain("getIdBloomSummary");
     expect(firstCalls).toContain("hasEntries");
+  });
+
+  test("routine syncs with a SQLite store need no bloom summary of it", async () => {
+    const existing = Array.from({ length: 500 }, (_, i) => `e${i}`);
+    const server = new SqliteContentAddressedStore("notes", StoreKind.docs, createMemorySqliteBackend());
+    await server.putEntries(existing.map(createEntry));
+    const local = await createStore([]);
+    const context = { logger: silentLogger, cursors: createCursorStore() };
+    const bloom = jest.spyOn(server, "getIdBloomSummary");
+
+    await syncEntriesBetweenStores(server, local, undefined, context);
+    expect(bloom).not.toHaveBeenCalled();
+    // The first push offers everything that was pulled, which a bloom pays off for.
+    await syncEntriesBetweenStores(local, server, undefined, context);
+    bloom.mockClear();
+
+    await server.putEntries([createEntry("theirs")]);
+    expect((await syncEntriesBetweenStores(server, local, undefined, context)).transferred).toBe(1);
+    await local.putEntries([createEntry("ours")]);
+    expect((await syncEntriesBetweenStores(local, server, undefined, context)).transferred).toBe(1);
+    expect(bloom).not.toHaveBeenCalled();
   });
 
   test("the next page transfers while the previous one is processed", async () => {

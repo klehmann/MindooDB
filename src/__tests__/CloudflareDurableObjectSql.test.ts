@@ -165,6 +165,7 @@ describe("Durable Object SQL adapters", () => {
     const present = await store.hasEntries(["a", "b", "c"]);
     expect((await store.getEntries(present)).map((e) => e.id).sort()).toEqual([...present].sort());
     expect(present).not.toContain("c");
+    expect((await store.getStoreHead()).entryCount).toBe(present.length);
 
     // A retry completes the batch with distinct receipt orders.
     external.put = originalPut;
@@ -172,6 +173,15 @@ describe("Durable Object SQL adapters", () => {
     const metadata = await Promise.all(["a", "b", "c"].map((id) => store.getEntryMetadata(id)));
     const orders = metadata.map((m) => m!.receiptOrder);
     expect(new Set(orders).size).toBe(3);
+    expect((await store.getStoreHead()).entryCount).toBe(3);
+
+    // A removal is interrupted after the first row.
+    external.delete = async () => {
+      throw new Error("R2 unavailable");
+    };
+    await expect(store.deleteEntriesById(["a", "b"])).rejects.toThrow("R2 unavailable");
+    const reopened = createDurableObjectStore(sql, "notes", StoreKind.docs, "d_", external);
+    expect((await reopened.getStoreHead()).entryCount).toBe((await reopened.getAllIds()).length);
   });
 
   test("batches above the bound-parameter limit are split", async () => {
