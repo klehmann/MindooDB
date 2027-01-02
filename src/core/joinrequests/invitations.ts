@@ -842,6 +842,17 @@ async function forgetServerPurgedRequests(tenant: MindooTenant, db: MindooDB, re
   }
 }
 
+/**
+ * Whether a personal link let somebody in already. The very request that was
+ * admitted may go through again while its device is in the tenant: maybe a
+ * later step failed, and approving it again writes nothing new.
+ */
+async function isLinkUsed(tenant: MindooTenant, row: InvitationRow, docId: string, request: JoinRequest): Promise<boolean> {
+  if (row.status !== "admitted") return false;
+  if (row.joinRequestDocId !== docId) return true;
+  return !(await (await tenant.openDirectory()).validatePublicSigningKey(request.signingPublicKey));
+}
+
 /** Decrypt and check every request in the local inbox replica. */
 export async function listJoinRequests(
   tenant: MindooTenant,
@@ -861,6 +872,7 @@ export async function listJoinRequests(
     });
   }
 
+  const directory = await tenant.openDirectory();
   const db = await tenant.openDB(JOIN_REQUESTS_DB_ID);
   await db.syncStoreChanges();
   const rsa = new RSAEncryption(cryptoAdapter);
@@ -937,6 +949,14 @@ export async function listJoinRequests(
         item.row = row;
       }
     }
+    // Only the server knows which requests were decided; it could present an accepted one again.
+    if (item.row && (await isLinkUsed(tenant, item.row, docId, request))) {
+      item.problems.push("link_used");
+    }
+    const revokedAt = await directory.getDeviceRevokedAt?.(request.signingPublicKey);
+    if (typeof revokedAt === "number" && data.createdAt <= revokedAt) {
+      item.problems.push("device_removed");
+    }
     item.username = item.row?.username ?? request.username;
     item.match = item.problems.length > 0 ? "invalid" : invitation.doc.kind === "personal" ? "match" : "unverified";
   }
@@ -998,7 +1018,8 @@ export interface AdmitResult {
  * name, mark the request `accepted` and the row `admitted`. The joining
  * device finds the grant by discovery once the directory reaches the server,
  * so push `directory` and sync the inbox afterwards. Items with problems are
- * refused here, whatever the caller passes.
+ * refused here, whatever the caller passes, and so is a personal link that
+ * let somebody in since `items` was read.
  */
 export async function admitJoinRequests(
   tenant: MindooTenant,
@@ -1008,10 +1029,20 @@ export async function admitJoinRequests(
 ): Promise<AdmitResult[]> {
   const results: AdmitResult[] = [];
   const rowUpdates = new Map<string, Array<{ rowId: string; status: InvitationRow["status"]; joinRequestDocId: string }>>();
+  const invitations = items.some((item) => item.row) ? await listInvitations(tenant, admin) : [];
   for (const item of items) {
     if (item.match === "invalid" || !item.joinRequestUri) {
       results.push({ docId: item.docId, ok: false, error: item.problems.join(", ") || "invalid" });
       continue;
+    }
+    if (item.row) {
+      const { rowId } = item.row;
+      const row = invitations.find((view) => view.invitationId === item.invitationId)?.rows?.find((r) => r.rowId === rowId);
+      const usedHere = rowUpdates.get(item.invitationId)?.some((update) => update.rowId === rowId);
+      if (usedHere || (row && (await isLinkUsed(tenant, row, item.docId, decodeJoinRequestUri(item.joinRequestUri))))) {
+        results.push({ docId: item.docId, ok: false, error: "link_used" });
+        continue;
+      }
     }
     const username = canonicalInvitationUsername(options.usernames?.[item.docId] ?? item.username);
     if (!username) {
