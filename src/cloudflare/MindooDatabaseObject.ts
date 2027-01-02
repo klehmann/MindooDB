@@ -5,7 +5,7 @@
  * docs and attachments stores live in the object's SQLite, and access control
  * runs locally with the same code as on Node. For that it needs the tenant's
  * directory, so every object other than `directory` keeps a read-only replica
- * of the directory store and pulls new entries from the tenant's directory
+ * of it (see DirectoryReplica) and pulls new entries from the tenant's directory
  * object before it serves a request (at most every few seconds, immediately
  * when the directory announces a change, and once more when a request was
  * denied — a grant may just have arrived).
@@ -17,7 +17,6 @@
  */
 
 import {
-  deserializeStoreEntry,
   serializeStoreEntry,
   type SerializedEntry,
 } from "../core/appendonlystores/network/entryWireCodec";
@@ -64,6 +63,7 @@ import {
   DurableObjectServerDataStore,
   r2ContentStore,
 } from "./DurableObjectSql";
+import { DirectoryReplica } from "./DirectoryReplica";
 import { WorkersCryptoAdapter } from "./WorkersCryptoAdapter";
 import {
   INTERNAL_HEADER,
@@ -108,7 +108,6 @@ const TENANT_STATE_TTL_MS = 60_000;
 /** How often a database object asks the directory for new entries on its own. */
 const DIRECTORY_POLL_INTERVAL_MS = 2_000;
 const DIRECTORY_PAGE_SIZE = 200;
-const REPLICA_CURSOR_KEY = "directory-replica-cursor.json";
 const DATABASES_KEY = "databases.json";
 /** Sync routes whose request or response carries entry payloads. */
 const PAYLOAD_ROUTES = new Set(["getEntries", "getEntriesBinary", "putEntries", "putEntriesBinary"]);
@@ -140,6 +139,7 @@ export class MindooDatabaseObject {
   private core: MindooDBServerCore | null = null;
   /** Change events of the whole tenant; only used in the directory object. */
   private readonly eventBus = new SyncEventBus();
+  private replica!: DirectoryReplica;
   private replicaCheckedAt = 0;
   private replicaRefresh: Promise<boolean> | null = null;
   /** Payload buffers of store RPC exchanges with the server object. */
@@ -171,6 +171,9 @@ export class MindooDatabaseObject {
     this.dataStore = new DurableObjectServerDataStore(this.ctx.storage.sql);
     seedServerIdentity(this.dataStore, this.env);
     this.stores = new Map();
+    this.replica = new DirectoryReplica(this.ctx.storage.sql, DIRECTORY_DB_ID);
+    // Where the copy before DirectoryReplica stood. An older version that is deployed again must not go on from there.
+    this.ctx.storage.sql.exec("DELETE FROM mindoo_server_kv WHERE key = 'directory-replica-cursor.json'");
   }
 
   private get isDirectory(): boolean {
@@ -210,7 +213,7 @@ export class MindooDatabaseObject {
     if (dbId === this.dbId) {
       prefix = storeKind === StoreKind.docs ? "d_" : "a_";
     } else if (dbId === DIRECTORY_DB_ID) {
-      prefix = storeKind === StoreKind.docs ? "rd_" : "ra_";
+      return storeKind === StoreKind.docs ? this.replica.docs : this.replica.attachments;
     } else {
       throw new Error(`Database ${dbId} is served by its own object`);
     }
@@ -251,6 +254,7 @@ export class MindooDatabaseObject {
 
   private async fetchTenantState(): Promise<TenantState> {
     const tenantId = this.tenantId!;
+    if (!this.isDirectory) await this.replica.load();
     const response = await serverObject(this.env).fetch(
       `${INTERNAL_ORIGIN}/internal/tenants/${encodeURIComponent(tenantId)}`,
       { headers: internalHeaders() },
@@ -488,15 +492,13 @@ export class MindooDatabaseObject {
   }
 
   private async pullDirectory(): Promise<boolean> {
-    const replica = this.store(DIRECTORY_DB_ID, StoreKind.docs);
-    const storedCursor = this.dataStore.readText(REPLICA_CURSOR_KEY);
-    let cursor: StoreScanCursor | null = storedCursor ? JSON.parse(storedCursor) : null;
+    await this.replica.load();
     let received = false;
     for (;;) {
       const response = await this.directoryObject().fetch(`${INTERNAL_ORIGIN}/internal/directory/changes`, {
         method: "POST",
         headers: internalHeaders(this.tenantId!, DIRECTORY_DB_ID),
-        body: JSON.stringify({ cursor }),
+        body: JSON.stringify({ cursor: this.replica.cursor }),
       });
       if (!response.ok) {
         throw new Error(`Directory pull failed: HTTP ${response.status}`);
@@ -507,14 +509,9 @@ export class MindooDatabaseObject {
         hasMore: boolean;
       };
       if (page.entries.length > 0) {
-        const entries = page.entries.map((entry) => deserializeStoreEntry(entry));
-        await replica.putEntries(entries);
-        // Receipts of entries the replica already had arrive as metadata updates.
-        await replica.applyWitnessReceipts?.(entries);
+        await this.replica.append(page.entries, page.nextCursor ?? this.replica.cursor);
         received = true;
       }
-      cursor = page.nextCursor ?? cursor;
-      if (cursor) this.dataStore.writeText(REPLICA_CURSOR_KEY, JSON.stringify(cursor));
       if (!page.hasMore) break;
     }
     this.replicaCheckedAt = Date.now();

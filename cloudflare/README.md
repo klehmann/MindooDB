@@ -305,7 +305,8 @@ npm run config -- --url http://localhost:8787 get
     512 KB while the client takes them in; together, all transfers of a
     database hold at most 24 MB of entries. Peer replication moves one small
     batch at a time (16 attachment chunks). Directory caches grow by roughly
-    50–60 KB per directory user (≈ 30 MB at 500 users).
+    50–60 KB per directory user (≈ 30 MB at 500 users), and every database
+    object also holds the directory's entries in memory.
   - *CPU time per request:* raised to 5 minutes in `wrangler.jsonc`
     (`limits.cpu_ms`); a cron tick replicates for at most 4 minutes and
     continues on the next tick.
