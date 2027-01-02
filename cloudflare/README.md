@@ -331,6 +331,6 @@ npm run config -- --url http://localhost:8787 get
 | `MINDOODB_JWT_SECRET` | secret | `npm run setup` (random); sync tokens are derived from it per tenant |
 | `MINDOODB_SERVER_CONFIG` | secret | `npm run setup`; the initial `config.json` |
 | `MINDOODB_CORS_ORIGIN` | var | you |
-| `MINDOODB_JSON_BODY_LIMIT` | var | default `5mb` |
+| `MINDOODB_JSON_BODY_LIMIT` | var | default `5mb`. Requests before a sign-in (challenges, sign-ins, join requests) take at most 64 KB |
 | `MINDOODB_TSA_PROVIDERS` | var | optional, as on Node |
 | `MINDOODB_LARGE_ENTRIES` | R2 binding | optional; entries of 1 MB and more |

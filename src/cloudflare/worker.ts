@@ -24,9 +24,11 @@ import {
   decorateResponse,
   INTERNAL_HEADER,
   INTERNAL_ORIGIN,
+  isPublicBodyRoute,
   jsonResponse,
   matchRoute,
   parseCorsOrigins,
+  readLimitedBody,
   type MatchedRoute,
 } from "./http";
 import {
@@ -37,6 +39,7 @@ import {
   rateLimited,
   serverObject,
 } from "./host";
+import { MAX_PUBLIC_BODY_BYTES } from "../server/http/MindooDBServerCore";
 import type { ExecutionContext, MindooCloudflareEnv } from "./types";
 
 const DIRECTORY_DB_ID = "directory";
@@ -91,6 +94,13 @@ async function handle(
   clientIp: string,
 ): Promise<Response> {
   const internal = { [INTERNAL_HEADER.clientIp]: clientIp };
+  const readBody = () => {
+    const limit = createHostSettings(env).jsonBodyLimitBytes;
+    return readLimitedBody(
+      request,
+      isPublicBodyRoute(route) ? Math.min(MAX_PUBLIC_BODY_BYTES, limit ?? MAX_PUBLIC_BODY_BYTES) : limit,
+    );
+  };
   switch (route.kind) {
     case "health":
       return jsonResponse(200, { status: "ok", timestamp: Date.now() });
@@ -114,7 +124,8 @@ async function handle(
         "Too many device discovery requests, please try again later",
       );
       if (limited) return limited;
-      const body = request.body ? new Uint8Array(await request.arrayBuffer()) : null;
+      const body = await readBody();
+      if (body instanceof Response) return body;
       return serverObject(env).fetch(forward(request, url, body, internal));
     }
 
@@ -134,7 +145,8 @@ async function handle(
             "Too many system requests, please try again later",
           );
       if (limited) return limited;
-      const body = request.body ? new Uint8Array(await request.arrayBuffer()) : null;
+      const body = await readBody();
+      if (body instanceof Response) return body;
       return serverObject(env).fetch(forward(request, url, body, internal));
     }
   }
@@ -146,11 +158,8 @@ async function handle(
   } catch {
     return jsonResponse(400, { error: "Invalid tenant ID format" });
   }
-  const body = request.body ? new Uint8Array(await request.arrayBuffer()) : null;
-  const settings = createHostSettings(env);
-  if (body && settings.jsonBodyLimitBytes !== null && body.byteLength > settings.jsonBodyLimitBytes) {
-    return jsonResponse(413, { error: "Request body too large" });
-  }
+  const body = await readBody();
+  if (body instanceof Response) return body;
   const toObject = (dbId: string, extra: Record<string, string> = {}) =>
     databaseObject(env, tenantId, dbId).fetch(
       forward(request, url, body, {

@@ -12,6 +12,7 @@ import {
   ValidationError,
 } from "../../server/validation";
 import type { RegisterTenantRequest } from "../../server/types";
+import { EventStreamAccess } from "../../server/EventStreamAccess";
 import type { SyncEventBus } from "../../server/SyncEventBus";
 import type { PeerTokenPayload } from "../../server/peer/PeerAuthService";
 import type { SystemAdminTokenPayload } from "../../server/SystemAdminAuth";
@@ -36,6 +37,8 @@ export interface IrohServerAuthService {
     challenge: string,
     signature: Uint8Array,
   ): Promise<{ success: boolean; token?: string; error?: string }>;
+  /** See `AuthenticationService.renewForOpenStream`. */
+  renewForOpenStream?(token: string): Promise<string | null>;
 }
 
 export interface IrohServerStore {
@@ -603,7 +606,11 @@ async function dispatchStoreMethod(
       if (!host.syncEventBus) {
         throw new Error("Iroh change feed is not configured");
       }
-      return createIrohChangeFeed(host.syncEventBus, scope);
+      return createIrohChangeFeed(host.syncEventBus, scope, async () => {
+        const auth = await host.getAuthService(scope.tenantId);
+        await store.handleGetCapabilities((await auth.renewForOpenStream?.(token)) ?? token);
+        return true;
+      });
     default:
       throw new Error(`Unknown Iroh RPC method ${method}`);
   }
@@ -616,6 +623,7 @@ export function isIrohValidationError(error: unknown): error is ValidationError 
 function createIrohChangeFeed(
   bus: SyncEventBus,
   scope: { tenantId: string; storeKind: StoreKind },
+  mayStay: () => Promise<boolean>,
 ): AsyncIterable<unknown> {
   return {
     [Symbol.asyncIterator]() {
@@ -623,7 +631,9 @@ function createIrohChangeFeed(
       let notify: (() => void) | null = null;
       let closed = false;
 
+      const access = new EventStreamAccess(scope.tenantId, mayStay, () => close());
       const unsubscribe = bus.subscribe((event) => {
+        access.onChange(event);
         if (event.tenantId !== scope.tenantId || event.storeKind !== scope.storeKind) {
           return;
         }
@@ -641,6 +651,7 @@ function createIrohChangeFeed(
           return;
         }
         queue.push(IROH_CHANGE_FEED_HEARTBEAT);
+        access.verify();
         notify?.();
       }, IROH_CHANGE_FEED_HEARTBEAT_MS);
       heartbeat.unref?.();
@@ -650,6 +661,7 @@ function createIrohChangeFeed(
           return;
         }
         closed = true;
+        access.stop();
         clearInterval(heartbeat);
         unsubscribe();
         notify?.();

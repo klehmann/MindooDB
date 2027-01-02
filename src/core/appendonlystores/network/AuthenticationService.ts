@@ -688,6 +688,18 @@ export class AuthenticationService {
     }
   }
 
+  /**
+   * A new token with the claims of one this service issued, which may have
+   * expired. For checking the access of an event stream that is already open
+   * and may outlast its token: {@link validateToken} still decides whether the
+   * device is granted. Only for use inside the server, never hand it out.
+   * Null for a token this service did not issue.
+   */
+  async renewForOpenStream(token: string): Promise<string | null> {
+    const payload = await this.verifyToken(token);
+    return payload && payload.tenantId === this.tenantId ? this.generateToken(payload.sub, payload) : null;
+  }
+
   async validateToken(token: string): Promise<NetworkAuthTokenPayload | null> {
     this.logger.debug(`Validating token`);
     

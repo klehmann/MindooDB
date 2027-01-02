@@ -163,6 +163,51 @@ function parseBodyLimit(contentType: string | null): "json" | "raw" | "none" {
   return "none";
 }
 
+/** Whether anybody may call this route without a sign-in, so its body has to be small. */
+export function isPublicBodyRoute(route: MatchedRoute): boolean {
+  switch (route.kind) {
+    case "device":
+    case "tenantAuth":
+    case "guestTicketStatus":
+    case "joinRequest":
+      return true;
+    case "system":
+      return /^\/?system\/auth(\/|$)/i.test(route.path);
+    case "peer":
+      return /^\/?system\/peer\/(challenge|authenticate)\/?$/i.test(route.path);
+    default:
+      return false;
+  }
+}
+
+/** The body, or a 413 as soon as more than `limitBytes` arrived. Null: no body. */
+export async function readLimitedBody(request: Request, limitBytes: number | null): Promise<Uint8Array | null | Response> {
+  if (!request.body) return null;
+  if (limitBytes === null) return new Uint8Array(await request.arrayBuffer());
+  const tooLarge = () => jsonResponse(413, { error: "Request body too large" });
+  if (Number(request.headers.get("content-length") ?? 0) > limitBytes) return tooLarge();
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limitBytes) {
+      await reader.cancel().catch(() => undefined);
+      return tooLarge();
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return body;
+}
+
 export interface ParseRequestOptions {
   params: Record<string, string | undefined>;
   jsonBodyLimitBytes: number | null;

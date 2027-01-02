@@ -69,14 +69,28 @@ import {
   formatSyncLiveEvent,
   formatSyncHeartbeat,
   formatSyncHelloEvent,
+  MAX_PUBLIC_BODY_BYTES,
   MindooDBServerCore,
+  parseBodySizeLimitToBytes,
   SYNC_EVENT_HEARTBEAT_MS,
   SYNC_ROUTES,
   SYNC_STORE_KINDS,
 } from "../../server/http/MindooDBServerCore";
+import { EventStreamAccess } from "../../server/EventStreamAccess";
 import { guard, route, sendServerResponse, toServerRequest } from "./expressAdapter";
 import { isEventStreamResponse, type SyncEventStreamSpec } from "../../server/http/types";
 import { getDefaultLogLevel, LogLevel } from "../../core/logging/LogLevel";
+
+/** Routes that read a body before anybody has signed in (or in order to). */
+const PUBLIC_BODY_ROUTES = [
+  "/device",
+  "/system/auth",
+  "/system/peer/challenge",
+  "/system/peer/authenticate",
+  "/:tenantId/auth",
+  "/:tenantId/guest-tickets",
+  "/:tenantId/join-requests",
+];
 
 /**
  * Augment Express Request with fields populated by our middleware:
@@ -491,12 +505,17 @@ export class MindooDBServer {
     // >= 1 KB. Metadata-heavy sync responses shrink 5-10x.
     this.app.use(jsonCompressionMiddleware);
 
-    this.app.use(express.json({
-      limit: this.jsonBodyLimit,
-      verify: (req, _res, buf) => {
-        (req as Request).jsonBodyBytes = buf.length;
-      },
-    }));
+    const verify = (req: unknown, _res: unknown, buf: Buffer) => {
+      (req as Request).jsonBodyBytes = buf.length;
+    };
+    // First the routes anybody can call without a sign-in, with a small limit;
+    // the general parser skips a body that is parsed already.
+    const generalLimit = parseBodySizeLimitToBytes(this.jsonBodyLimit);
+    this.app.use(
+      PUBLIC_BODY_ROUTES,
+      express.json({ limit: Math.min(MAX_PUBLIC_BODY_BYTES, generalLimit ?? MAX_PUBLIC_BODY_BYTES), verify }),
+    );
+    this.app.use(express.json({ limit: this.jsonBodyLimit, verify }));
 
     // Per-request access log only with MINDOO_LOG_LEVEL=debug (or trace).
     const logRequests = getDefaultLogLevel() >= LogLevel.DEBUG;
@@ -1025,10 +1044,18 @@ export class MindooDBServer {
       await sendServerResponse(req, res, response);
       return;
     }
-    this.openSyncEventStream(req, res, response.events);
+    const serverRequest = toServerRequest(req);
+    this.openSyncEventStream(req, res, response.events, () =>
+      this.core.mayKeepEventStream(serverRequest, storeKind),
+    );
   }
 
-  private openSyncEventStream(req: Request, res: Response, subscription: SyncEventStreamSpec): void {
+  private openSyncEventStream(
+    req: Request,
+    res: Response,
+    subscription: SyncEventStreamSpec,
+    mayStay: () => Promise<boolean>,
+  ): void {
     res.status(200);
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -1040,11 +1067,16 @@ export class MindooDBServer {
     res.flushHeaders();
     res.write(formatSyncHelloEvent());
 
+    const access = new EventStreamAccess(subscription.tenantId, mayStay, () => {
+      cleanup();
+      res.end();
+    });
     const unsubscribe = this.syncEventBus.subscribe((event) => {
       const frame = formatSyncChangeEvent(subscription, event);
       if (frame) {
         res.write(frame);
       }
+      access.onChange(event);
     });
 
     // Live channels of the databases this stream asked for (`?live=`).
@@ -1060,9 +1092,11 @@ export class MindooDBServer {
 
     const heartbeat = setInterval(() => {
       res.write(formatSyncHeartbeat(Date.now()));
+      access.verify();
     }, SYNC_EVENT_HEARTBEAT_MS);
 
     const cleanup = () => {
+      access.stop();
       clearInterval(heartbeat);
       unsubscribe();
       unsubscribeLive();

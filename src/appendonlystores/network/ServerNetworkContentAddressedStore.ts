@@ -1250,7 +1250,10 @@ export class ServerNetworkContentAddressedStore {
     
     // Restrict a wipe-scoped token to only the grant directive (§6.5).
     const allowed = await this.wipeAllowedIds(tokenPayload);
-    const requestedIds = allowed ? ids.filter((id) => allowed.has(id)) : ids;
+    // Each entry once: an id repeated in the request must not be read,
+    // encrypted and sent again and again.
+    const distinctIds = [...new Set(ids)];
+    const requestedIds = allowed ? distinctIds.filter((id) => allowed.has(id)) : distinctIds;
 
     // Get the entries from local store
     const entries = await this.localStore.getEntries(requestedIds);
