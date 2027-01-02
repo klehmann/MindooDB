@@ -1225,6 +1225,7 @@ The `NODE_OPTIONS` flag is needed only by `JoinSecondDeviceServer.test.ts`, whic
 |---|---|---|
 | An administrator publishes a pending document from a join; the first wrap ends pending | 4.2 | `UserKeyDocumentLifecycle` |
 | The first device imports `default` after writing its own wrap | 3.3, 4.2 | `JoinFlow` |
+| Approving another own device without a published User-Key publishes one first; the new device imports `default` | 4.3 | `OwnUserKeyFirst` |
 | Same-person approval wraps the key for the joining device | 4.3 | `JoinUserKeyWrap` |
 | A second device discovers and unwraps `default` with no separate approval | 4.3 | `JoinSecondDeviceServer` |
 | Another person's device stays pending until they wrap it | 4.4 | `JoinUserKeyWrap` |
