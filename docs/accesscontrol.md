@@ -449,6 +449,13 @@ one place that decides which id space this applies to.
 > rule targets are encrypted once more, with the `default` key (`users_encrypted`). Do not put
 > confidential values into a clause or a description.
 
+> **Atomic strings.** In the `directory` database, hashes (`*_hash`, `*_hashes`), encrypted
+> values (`*_encrypted`) and wrapped keys (`pushto_users_keys`) are stored as atomic strings
+> (`core/accesscontrol/atomicFields.ts`). Of two that are written at the same time one wins;
+> as collaborative text, long ones could be merged letter by letter and nobody could decrypt
+> the result. Documents from earlier versions may hold text there, also next to atomic
+> strings in one list. Both read as plain strings, and the directory treats them alike.
+
 > **Identity resolution for the revoked-key blacklist.** The server resolves the
 > caller from the **authenticated device signing key** (carried in the JWT as
 > `deviceSigningKey`), not a cleartext username — the challenge username is

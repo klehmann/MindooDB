@@ -15,6 +15,7 @@ import {
 import { createTestWitness } from "./_helpers/witnessingStore";
 import { aclKeyDistributionDocId } from "../core/accesscontrol/types";
 import { DEFAULT_TENANT_KEY_ID, USER_DIRECTORY_DB_ID } from "../core/types";
+import { MindooValue } from "../core/values";
 
 const name = (fixture: MultiDeviceFixture, cn: string) => `CN=${cn}/O=${fixture.tenantId}`;
 
@@ -201,6 +202,17 @@ describe("a key handed out on two devices at once", () => {
 
   test("names that other clients mixed up are found again", async () => {
     const names = await people(4, 3);
+    // Such clients also stored the names as text.
+    const directoryDb = await fixture.host.tenant.openDB("directory");
+    await directoryDb.changeDoc(
+      await directoryDb.getDocument(aclKeyDistributionDocId(DEFAULT_TENANT_KEY_ID)),
+      (d) => {
+        const data = d.getData();
+        data.pushto_users_encrypted = MindooValue.text(data.pushto_users_encrypted as string);
+      },
+      { signingKeyPair: fixture.adminUser.userSigningKeyPair, signingKeyPassword: fixture.adminPassword },
+    );
+    await syncAll(fixture, "directory");
     await spliceNames(fixture.host, names.slice(0, 3));
     await spliceNames(second, names.slice(0, 2));
     await syncAll(fixture, "directory");
