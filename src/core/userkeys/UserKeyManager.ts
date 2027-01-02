@@ -901,7 +901,7 @@ export class UserKeyManager {
     }
   }
 
-  async getDecryptedUserKeyBytes(): Promise<Uint8Array | null> {
+  async getDecryptedUserKeyBytes(options?: { withoutUserDirectory?: boolean }): Promise<Uint8Array | null> {
     const user = this.tenant.getCurrentPrivateUser();
     const pair = user.userKeyPair;
     if (this.decryptedUserKeyBytes) {
@@ -927,6 +927,7 @@ export class UserKeyManager {
     // A joined device holds the User-Key only as a wrap to its device key, and
     // the host may have seeded this identity's own (different) bytes over it.
     // Recover from the wrap so wrapping/reconcile is not lost for the session.
+    if (options?.withoutUserDirectory) return null;
     const fromWrap = await this.ownDeviceWrapPrivateKeyBytes(pair.publicKey);
     if (!fromWrap) return null;
     this.decryptedUserKeyBytes = fromWrap;
@@ -981,9 +982,9 @@ export class UserKeyManager {
     }
   }
 
-  async getDecryptedUserKey(): Promise<CryptoKey | null> {
+  async getDecryptedUserKey(options?: { withoutUserDirectory?: boolean }): Promise<CryptoKey | null> {
     if (this.decryptedUserKeyCache) return this.decryptedUserKeyCache;
-    const bytes = await this.getDecryptedUserKeyBytes();
+    const bytes = await this.getDecryptedUserKeyBytes(options);
     if (!bytes) return null;
     const key = await importRsaOaepPrivateKey(this.tenant.getCryptoAdapter(), bytes, false);
     this.decryptedUserKeyCache = key;
@@ -1034,7 +1035,7 @@ export class UserKeyManager {
    * user directory, and this device's decrypted User-Key bytes.
    */
   private async reconcileKeysStamp(): Promise<ReconcileKeysStamp> {
-    const canUseUserDirectory = this.canReconcileAgainstUserDirectory();
+    const canUseUserDirectory = this.canReconcileAgainstUserDirectory() && !this.userDirectoryIsOpening();
     let userDirectorySeq: number | null = null;
     let directorySeq: number | null = null;
     if (canUseUserDirectory) {
@@ -1071,7 +1072,7 @@ export class UserKeyManager {
     // device generated). Opening userdirectory during directory bring-up
     // races a second Automerge WASM heap — only do it when that DB is
     // already fetched or already open on this tenant instance.
-    const canUseUserDirectory = this.canReconcileAgainstUserDirectory();
+    const canUseUserDirectory = this.canReconcileAgainstUserDirectory() && !this.userDirectoryIsOpening();
     let resolvedDocId: string | undefined;
     if (canUseUserDirectory) {
       try {
@@ -1095,7 +1096,11 @@ export class UserKeyManager {
       }
     }
     if (keys.length === 0) {
-      const current = await this.getDecryptedUserKey();
+      // Opening the user directory reads its sealed documents, and they ask for
+      // these keys: looking for the device wrap in there would wait for the
+      // opening that waits for us. Once it is open, the stamp changes and the
+      // keys are resolved again.
+      const current = await this.getDecryptedUserKey({ withoutUserDirectory: this.userDirectoryIsOpening() });
       if (current) keys.push(current);
     }
     this.reconcileKeysIdentity = seen.size > 0 ? [...seen].sort().join(",") : keys.length > 0 ? "local" : "";
@@ -1655,6 +1660,15 @@ export class UserKeyManager {
    * starts reconcile during initialize, which re-enters `updateUnifiedCache`
    * and unbounded-allocates Automerge/AES heaps.
    */
+  /** Whether the user directory is being opened right now: waiting for it from within its own opening never ends. */
+  private userDirectoryIsOpening(): boolean {
+    return (
+      typeof this.tenant.isDatabaseReady === "function" &&
+      this.tenant.isDatabaseOpen?.(USER_DIRECTORY_DB_ID) === true &&
+      !this.tenant.isDatabaseReady(USER_DIRECTORY_DB_ID)
+    );
+  }
+
   private canReconcileAgainstUserDirectory(): boolean {
     if (this.userDirectoryFetched) return true;
     if (typeof this.tenant.isDatabaseReady === "function") {

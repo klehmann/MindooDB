@@ -923,7 +923,7 @@ devices intact; list several keys to wipe several devices.
 the wipe directive for the device they admit, on all grants of the person; the
 directives for the person's other devices stay. Without that, the directive of the
 earlier removal would delete the tenant right after the device joined again.
-Until it is admitted, `/device/discover` does not name the tenant to a removed or
+Until it is admitted, `/device/discover` does not name the tenant to a person without any active device or to a
 wipe-targeted device, so a device that waits for its admission does not join early
 and wipe itself.
 

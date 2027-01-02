@@ -81,10 +81,13 @@ export async function lookupDeviceInTenant(
 }
 
 /**
- * The lookup by key keeps naming the person after the device was removed. Such
- * a device is no member: told otherwise, one that asks to come back would join
- * before it is let in again, find the directive of its removal and wipe the
- * tenant (docs/accesscontrol.md §6.5).
+ * The lookup by key keeps naming the person after the device was removed. A
+ * person without any device left is no member, and a device that is to wipe
+ * the tenant must not hear of it either: when it asks to come back, it would
+ * join before it is let in again, find the directive of its removal and wipe
+ * the tenant (docs/accesscontrol.md §6.5). A removed device of somebody who
+ * still has others is named as before, and signing in tells it why it is
+ * refused (a rescue device says then that its packages are outdated).
  */
 async function isShutOut(
   directory: Pick<MindooTenantDirectory, "getUserSigningKeyUniverse">,
@@ -93,8 +96,7 @@ async function isShutOut(
 ): Promise<boolean> {
   if (typeof directory.getUserSigningKeyUniverse !== "function") return false;
   const { active, wipeRequested } = await directory.getUserSigningKeyUniverse(username);
-  const isDevice = (key: string) => signingKeysEqual(key, signingPublicKey);
-  return wipeRequested.some(isDevice) || !active.some(isDevice);
+  return active.length === 0 || wipeRequested.some((key) => signingKeysEqual(key, signingPublicKey));
 }
 
 class TenantLookupTimeout extends Error {}
