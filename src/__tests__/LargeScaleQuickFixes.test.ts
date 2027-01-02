@@ -155,6 +155,25 @@ describe("SQLite store without full loads", () => {
     }
   });
 
+  test("a bloom summary is decoded once for all ids that are checked against it", () => {
+    const present = entries.map((e) => e.id);
+    const summary = createIdBloomSummary(present);
+    const decode = jest.spyOn(globalThis, "atob");
+    try {
+      expect(present.every((id) => bloomMightContainId(summary, id))).toBe(true);
+      expect(present.filter((id) => bloomMightContainId(summary, `other-${id}`)).length).toBeLessThan(present.length / 10);
+      expect(decode).toHaveBeenCalledTimes(1);
+
+      // Another filter in the same object is read anew.
+      Object.assign(summary, createIdBloomSummary(["only-this"]));
+      expect(bloomMightContainId(summary, "only-this")).toBe(true);
+      expect(present.every((id) => bloomMightContainId(summary, id))).toBe(false);
+      expect(decode).toHaveBeenCalledTimes(2);
+    } finally {
+      decode.mockRestore();
+    }
+  });
+
   test("batch plan reads only the requested documents and matches the full-scan plan", async () => {
     for (const [name, store] of await stores()) {
       const all = await store.findNewEntries([]);
