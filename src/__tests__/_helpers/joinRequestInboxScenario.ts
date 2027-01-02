@@ -223,7 +223,19 @@ export async function runJoinRequestInboxScenario(options: {
   const deliveries = await janeFactory.discoverTenantsOnServer(baseUrl, { user: jane, password: PASSWORD });
   const delivery = deliveries.find((d) => d.tenantId === tenantId)!;
   expect(delivery).toBeTruthy();
-  const joined = await janeFactory.bootstrapTenantFromDelivery(delivery, { user: jane, password: PASSWORD, serverUrl: baseUrl });
+  expect(link.adminKeyFingerprint).toBeTruthy();
+  await expect(
+    janeFactory.bootstrapTenantFromDelivery(
+      { ...delivery, adminSigningPublicKey: jane.userSigningKeyPair.publicKey },
+      { user: jane, password: PASSWORD, serverUrl: baseUrl, invitation: link },
+    ),
+  ).rejects.toMatchObject({ code: "tenant_mismatch" });
+  const joined = await janeFactory.bootstrapTenantFromDelivery(delivery, {
+    user: jane,
+    password: PASSWORD,
+    serverUrl: baseUrl,
+    invitation: link,
+  });
   expect(joined.user.username).toBe(`cn=Jane Doe/o=${tenantId}`);
 
   // The decided request is gone from the server (sweep after the status

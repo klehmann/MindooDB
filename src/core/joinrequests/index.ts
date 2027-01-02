@@ -6,6 +6,8 @@ export {
   parseInvitationLinkFragment,
   hashInvitationNonce,
   invitationKeyFingerprint,
+  assertInvitedTenant,
+  InvitationTenantMismatchError,
   verificationCodeFromHash,
   isValidInvitationId,
 } from "./crypto";

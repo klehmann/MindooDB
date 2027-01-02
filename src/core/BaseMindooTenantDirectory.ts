@@ -296,6 +296,10 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
   // Best-effort reverse lookup cache for public signing key -> user details.
   // Entries remain available even after revocation so historical UIs can still show identity labels.
   private userLookupCache: Map<string, DirectoryUserLookup> = new Map();
+  // Every person with a grant document by `username_hash`, also when none of
+  // their devices is active any more. What they wrote before is still judged
+  // under their name, and a device that is set up later never saw their keys.
+  private personLookupCache: Map<string, DirectoryUserLookup> = new Map();
   // Device certificates read from `userdirectory` (docs/userkeys.md §9.6),
   // keyed by the certified device's normalized signing key.
   private deviceCertIndex: {
@@ -1482,6 +1486,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     const grantDocIdToSigningKeys = fullRebuild ? new Map<string, string[]>() : this.grantDocIdToSigningKeys;
     const grantIndex = fullRebuild ? new GrantDocumentIndex() : this.grantIndex;
     const userLookupCache = fullRebuild ? new Map<string, DirectoryUserLookup>() : this.userLookupCache;
+    const personLookupCache = fullRebuild ? new Map<string, DirectoryUserLookup>() : this.personLookupCache;
     const wipeKeyToGrantDocId = fullRebuild ? new Map<string, string>() : this.wipeKeyToGrantDocId;
     let tenantSettingsCache = fullRebuild ? null : this.tenantSettingsCache;
     const dbSettingsCache = fullRebuild ? new Map<string, MindooDoc>() : this.dbSettingsCache;
@@ -1539,6 +1544,9 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
               // dropped from this document is no longer trusted unless another
               // grant still lists it.
               grantDocIdToSigningKeys.set(doc.getId(), grantedSigningKeys);
+              if (typeof data.username_hash === "string" && data.username_hash) {
+                personLookupCache.set(data.username_hash, await this.buildPersonLookup(data));
+              }
 
               if (grantedSigningKeys.length > 0) {
                 // One cache entry per device key pair (§6.5). Reusing a single
@@ -1732,6 +1740,7 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     this.grantDocIdToSigningKeys = grantDocIdToSigningKeys;
     this.grantIndex = grantIndex;
     this.userLookupCache = userLookupCache;
+    this.personLookupCache = personLookupCache;
     this.wipeKeyToGrantDocId = wipeKeyToGrantDocId;
     this.tenantSettingsCache = tenantSettingsCache;
     this.dbSettingsCache = dbSettingsCache;
@@ -6493,19 +6502,20 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     // DIRECTORY_SYNC_INTERVAL_MS later). The `node` is the time-`T` snapshot
     // whose `bySigningKey` only contains keys whose grant is active at `T`.
     // A certified device (userkeys.md §9.6) acts for its person like a listed one.
-    const grantedAtT = !!(await this.resolveSignerInNode(
+    const signer = await this.resolveSignerInNode(
       node,
       signingKey,
       opts.trustedTime ?? node.trustedTimeUpperBound,
-    ));
+    );
 
     // Resolve the author's username from their signing key. Trusted non-user
     // keys (e.g. server-to-server sync identities) have no grant; treat them as
     // an empty identity that still carries `$everyone`/`$author`. Keys that were
     // revoked (or not yet granted) at `T` are likewise reduced to the minimal
     // identity so they cannot match name/group rules.
-    const lookup =
-      isAdmin || !grantedAtT ? null : await this.getUserBySigningPublicKey(signingKey);
+    // The person is the one the key belonged to at `T`: it may have been revoked
+    // since, or belong to somebody else by now.
+    const lookup = isAdmin || !signer ? null : await this.lookupOfSigner(signingKey, signer.grant.usernameHash);
 
     if (!lookup) {
       return this.minimalIdentitySet({ isAdmin, isAuthor: opts.isAuthor });
@@ -6537,6 +6547,13 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       await this.identityHashesForLookup(lookup),
       { isAdmin, isAuthor: opts.isAuthor, groupsByName: opts.groupsByName },
     );
+  }
+
+  /** The person with this `username_hash`, who was behind `signingKey`. */
+  private async lookupOfSigner(signingKey: string, usernameHash: string): Promise<DirectoryUserLookup | null> {
+    // Also brings the caches up to date.
+    const byKey = await this.getUserBySigningPublicKey(signingKey);
+    return this.personLookupCache.get(usernameHash) ?? byKey;
   }
 
   /**
@@ -7400,30 +7417,22 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       async (d: MindooDoc) => {
         const data = d.getData();
         
-        // Get existing arrays (copy them to avoid mutating in place)
-        const existingHashes: string[] = Array.isArray(data.members_hashes)
-          ? data.members_hashes.filter((h): h is string => typeof h === "string")
-          : [];
-        const existingEncrypted: string[] = Array.isArray(data.members_encrypted)
-          ? data.members_encrypted.filter((e): e is string => typeof e === "string")
-          : [];
-        
-        // Build new arrays with existing + new members (avoiding duplicates by hash)
-        const existingHashesSet = new Set(existingHashes);
-        const updatedHashes = [...existingHashes];
-        const updatedEncrypted = [...existingEncrypted];
-        
-        for (let i = 0; i < newMembersHashes.length; i++) {
-          if (!existingHashesSet.has(newMembersHashes[i])) {
-            updatedHashes.push(newMembersHashes[i]);
-            updatedEncrypted.push(newMembersEncrypted[i]);
-            existingHashesSet.add(newMembersHashes[i]);
-          }
+        // Insert into the lists instead of writing new ones: a list that is
+        // replaced wins as a whole when two versions are merged, and somebody
+        // another administrator added at the same time would be lost. It also
+        // keeps the change small, however large the group is.
+        if (!Array.isArray(data.members_hashes)) data.members_hashes = [];
+        if (!Array.isArray(data.members_encrypted)) data.members_encrypted = [];
+        const hashes = data.members_hashes as unknown[];
+        const encrypted = data.members_encrypted as unknown[];
+        const known = new Set<unknown>(hashes);
+        const added = newMembersHashes
+          .map((hash, index) => ({ hash, encrypted: newMembersEncrypted[index] }))
+          .filter(({ hash }) => !known.has(hash) && known.add(hash));
+        if (added.length > 0) {
+          hashes.push(...added.map((member) => member.hash));
+          encrypted.push(...added.map((member) => member.encrypted));
         }
-        
-        // Assign the complete arrays (this triggers the proxy's set handler)
-        data.members_hashes = updatedHashes;
-        data.members_encrypted = updatedEncrypted;
         
         // Ensure form, type, and groupName fields are always correct
         data.form = "group";
@@ -7482,30 +7491,41 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
 
     for (const groupDocId of groupDocIds) {
       const groupDoc = await directoryDB.getDocument(groupDocId);
-      // Remove users from members arrays
+      // The two lists have the same order unless administrators changed them at
+      // the same time, so the encrypted names are matched by what they say. Only
+      // a name that cannot be read is matched by its position.
+      const before = groupDoc.getData();
+      const listed = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+      const hashesBefore = listed(before.members_hashes);
+      const encryptedBefore = listed(before.members_encrypted);
+      const encryptedToRemove = new Set<unknown>();
+      await Promise.all(
+        encryptedBefore.map(async (value, index) => {
+          const name = typeof value === "string" ? await this.decryptGroupMemberForTenant(value) : null;
+          const gone = name
+            ? (await this.usernameHashCandidates(name)).some((hash) => hashesToRemove.has(hash))
+            : hashesBefore.length === encryptedBefore.length && hashesToRemove.has(hashesBefore[index] as string);
+          if (gone) encryptedToRemove.add(value);
+        }),
+      );
+
       await directoryDB.changeDoc(
         groupDoc,
         async (d: MindooDoc) => {
           const data = d.getData();
         
-          if (!data.members_hashes || !Array.isArray(data.members_hashes) ||
-              !data.members_encrypted || !Array.isArray(data.members_encrypted)) {
+          if (!Array.isArray(data.members_hashes) || !Array.isArray(data.members_encrypted)) {
             return;
           }
         
-          // Filter out members whose hashes match the ones to remove
-          // Keep arrays in sync by filtering indices
-          const indicesToKeep: number[] = [];
-          const hashesArray = data.members_hashes as string[];
-          for (let i = 0; i < hashesArray.length; i++) {
-            if (!hashesToRemove.has(hashesArray[i])) {
-              indicesToKeep.push(i);
+          // Take out single entries, see addUsersToGroup.
+          const removeFrom = (list: unknown[], gone: Set<unknown>) => {
+            for (let i = list.length - 1; i >= 0; i--) {
+              if (gone.has(list[i])) list.splice(i, 1);
             }
-          }
-        
-          const encryptedArray = data.members_encrypted as string[];
-          data.members_hashes = indicesToKeep.map(i => hashesArray[i]);
-          data.members_encrypted = indicesToKeep.map(i => encryptedArray[i]);
+          };
+          removeFrom(data.members_hashes, hashesToRemove);
+          removeFrom(data.members_encrypted, encryptedToRemove);
         
           // Ensure form, type, and groupName fields are always correct
           data.form = "group";
@@ -7758,7 +7778,19 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     if (pairs.length === 0) {
       return [];
     }
+    const person = await this.buildPersonLookup(data);
+    return pairs.map((pair) => ({
+      ...person,
+      signingPublicKey: pair.signingPublicKey,
+      encryptionPublicKey: pair.encryptionPublicKey,
+      ...(pair.joinResponseWrapped
+        ? { joinResponseWrapped: pair.joinResponseWrapped }
+        : {}),
+    }));
+  }
 
+  /** What a grant says about the person, without the keys of a device. */
+  private async buildPersonLookup(data: Record<string, unknown>): Promise<DirectoryUserLookup> {
     const encryptedDetails = typeof data.user_details_encrypted === "string" ? data.user_details_encrypted : null;
     const details = encryptedDetails ? await this.decryptUserDetailsForTenant(data) : null;
     const username = details?.username
@@ -7778,17 +7810,14 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       ? data.identity_hashes_v
       : 0;
 
-    return pairs.map((pair) => ({
+    return {
       username,
-      signingPublicKey: pair.signingPublicKey,
-      encryptionPublicKey: pair.encryptionPublicKey,
+      signingPublicKey: "",
+      encryptionPublicKey: "",
       details,
       identityHashes,
       identityHashesV,
-      ...(pair.joinResponseWrapped
-        ? { joinResponseWrapped: pair.joinResponseWrapped }
-        : {}),
-    }));
+    };
   }
 
   private async encryptGroupMemberForTenant(plaintext: string): Promise<string> {

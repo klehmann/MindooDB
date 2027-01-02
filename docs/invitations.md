@@ -43,10 +43,12 @@ invite_<id>  (directory, $publicinfos)
 ### The link
 
 ```text
-https://<haven>/welcome/join#s=<server>&t=<tenantId>&i=<invitationId>&n=<nonce>&f=<keyFingerprint>&l=<tenant label>
+https://<haven>/welcome/join#s=<server>&t=<tenantId>&i=<invitationId>&n=<nonce>&f=<keyFingerprint>&a=<adminKeyFingerprint>&l=<tenant label>
 ```
 
 Everything after `#` stays in the browser; the web server that serves Haven never sees it. `f` is the first 128 bits of SHA-256 over the invitation's public key. The joining device fetches the public part from the server (`GET /:tenantId/invitations/:invitationId`) and refuses to continue when the key does not match `f`: a server cannot hand out a key of its own and read the requests. Shared links have no `n`.
+
+`a` is the fingerprint of the tenant's root admin key, in the same format. Everything in a tenant is checked against that key, but a new device only learns it from what the server hands out. Pass the parsed link as `invitation` to `bootstrapTenantFromDelivery` or `joinTenant`: a tenant with another id or admin key is refused with `InvitationTenantMismatchError` (`code: "tenant_mismatch"`) before anything is opened. Links of older versions have no `a`; then only the tenant id is compared. Older clients ignore the field.
 
 `l` is the tenant label for "Invitation to …" (optional, at most 80 characters). The real label is encrypted under `default`, which neither the joining device nor the server holds, so the admin's device puts it into the link. Being in the fragment, it never reaches the server. It is for display only: whoever forwards a link can change it, and nothing depends on it — the key fingerprint `f` is what protects the request.
 

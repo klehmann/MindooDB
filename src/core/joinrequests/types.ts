@@ -241,6 +241,12 @@ export interface InvitationLink {
   nonce?: string;
   keyFingerprint: string;
   /**
+   * Fingerprint of the tenant's root admin key (`a=`), in the format of
+   * {@link keyFingerprint}. The joining device refuses a tenant with another
+   * admin key. Absent in links of older versions.
+   */
+  adminKeyFingerprint?: string;
+  /**
    * Tenant name for "Invitation to …" (`l=`). Rides in the fragment only, so
    * the server never sees it. Display only: it is not authenticated, the key
    * fingerprint is what protects the request.

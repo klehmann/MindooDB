@@ -33,6 +33,7 @@ import { RSAEncryption } from "./crypto/RSAEncryption";
 import { unwrapDeviceJoinBootstrap } from "./join/deviceJoinBootstrap";
 import { DEFAULT_PBKDF2_ITERATIONS, resolvePbkdf2Iterations } from "./crypto/pbkdf2Iterations";
 import { KeyBag } from "./keys/KeyBag";
+import { assertInvitedTenant } from "./joinrequests/crypto";
 import { Logger, LogLevel, MindooLogger, getDefaultLogLevel } from "./logging";
 import { encodeMindooURI, decodeMindooURI, isMindooURI } from "./uri/MindooURI";
 import { encodeJoinRequestUri, normalizeRequestedDocKeyIds } from "./uri/joinRequestUri";
@@ -818,6 +819,10 @@ export class BaseMindooTenantFactory implements MindooTenantFactory {
     console.log(`[joinTenant] Joining tenant "${response.tenantId}"`);
     this.logger.info(`Joining tenant: ${response.tenantId}`);
 
+    if (options.invitation) {
+      await assertInvitedTenant(this.cryptoAdapter.getSubtle(), options.invitation, response);
+    }
+
     // 1. Create or reuse a KeyBag for this user. When `existingKeyBag` is
     //    supplied, the joined tenant's keys are added to the existing bag
     //    in place; the same bag instance is returned to the caller.
@@ -956,6 +961,9 @@ export class BaseMindooTenantFactory implements MindooTenantFactory {
       throw new Error("Invalid device delivery: tenantId and wrappedPublicInfosKey are required");
     }
     validateTenantId(delivery.tenantId);
+    if (options.invitation) {
+      await assertInvitedTenant(this.cryptoAdapter.getSubtle(), options.invitation, delivery);
+    }
 
     const keyBag =
       options.existingKeyBag ??

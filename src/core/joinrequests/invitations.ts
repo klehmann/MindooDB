@@ -188,6 +188,8 @@ export interface InvitationView {
   kind: InvitationKind;
   publicKey: string;
   keyFingerprint: string;
+  /** Goes into the link, see {@link InvitationLink.adminKeyFingerprint}. */
+  adminKeyFingerprint: string;
   createdAt: number;
   expiresAt: number;
   ended: boolean;
@@ -317,15 +319,20 @@ export async function createInvitation(
     initialValues: doc as unknown as Record<string, unknown>,
     ...(await adminWriteOptions(tenant, admin)),
   });
-  return { ...viewFromDoc(doc), label: content.label, rows, readable: true };
+  return { ...viewFromDoc(doc, await adminKeyFingerprintOf(tenant)), label: content.label, rows, readable: true };
 }
 
-function viewFromDoc(doc: InvitationDoc): InvitationView {
+function adminKeyFingerprintOf(tenant: MindooTenant): Promise<string> {
+  return invitationKeyFingerprint(tenant.getCryptoAdapter().getSubtle(), tenant.getAdministrationPublicKey());
+}
+
+function viewFromDoc(doc: InvitationDoc, adminKeyFingerprint: string): InvitationView {
   return {
     invitationId: doc.invitationId,
     kind: doc.kind,
     publicKey: doc.publicKey,
     keyFingerprint: doc.keyFingerprint,
+    adminKeyFingerprint,
     createdAt: doc.createdAt,
     expiresAt: doc.expiresAt,
     ended: doc.ended === true,
@@ -378,8 +385,9 @@ async function openInvitationSeal(
 /** All invitations of the tenant, with the sealed list where this admin can open it. Newest first. */
 export async function listInvitations(tenant: MindooTenant, admin?: UnlockedInvitationAdmin): Promise<InvitationView[]> {
   const views: InvitationView[] = [];
+  const adminKeyFingerprint = await adminKeyFingerprintOf(tenant);
   for (const { doc } of await readInvitationDocs(tenant)) {
-    const view = viewFromDoc(doc);
+    const view = viewFromDoc(doc, adminKeyFingerprint);
     if (admin) {
       const opened = await openInvitationSeal(tenant, doc, admin);
       if (opened) {
@@ -431,7 +439,7 @@ async function changeInvitation(
     await adminWriteOptions(tenant, admin),
   );
   return {
-    ...viewFromDoc(state.doc),
+    ...viewFromDoc(state.doc, await adminKeyFingerprintOf(tenant)),
     rows: state.content.rows,
     ...(state.content.label ? { label: state.content.label } : {}),
     readable: true,
@@ -522,7 +530,8 @@ export async function resealInvitationsForAdmins(
 /** The link fragment for one row (personal) or for the whole invitation (open). */
 export function invitationLinkFragment(
   tenantId: string,
-  invitation: Pick<InvitationView, "invitationId" | "keyFingerprint" | "serverUrl">,
+  invitation: Pick<InvitationView, "invitationId" | "keyFingerprint" | "serverUrl"> &
+    Partial<Pick<InvitationView, "adminKeyFingerprint">>,
   row?: Pick<InvitationRow, "nonce">,
   options?: {
     serverUrl?: string;
@@ -538,6 +547,7 @@ export function invitationLinkFragment(
     invitationId: invitation.invitationId,
     ...(row?.nonce ? { nonce: row.nonce } : {}),
     keyFingerprint: invitation.keyFingerprint,
+    ...(invitation.adminKeyFingerprint ? { adminKeyFingerprint: invitation.adminKeyFingerprint } : {}),
     ...(options?.tenantLabel ? { tenantLabel: options.tenantLabel } : {}),
   });
 }
