@@ -5,6 +5,7 @@
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 import { evaluateBuiltinWrite, hasBuiltinWriteInvariant, shouldSkipLoadedEntry } from "../core/builtinDbInvariants";
 import {
+  assertInvitedTenant,
   buildInvitationLinkFragment,
   computeJoinRequestHmac,
   hashInvitationNonce,
@@ -83,6 +84,19 @@ describe("invitation primitives", () => {
   const cryptoAdapter = new NodeCryptoAdapter();
   const subtle = cryptoAdapter.getSubtle();
 
+  test("the received tenant has to be the invited one", async () => {
+    const adminKeyFingerprint = await invitationKeyFingerprint(subtle, ADMIN);
+    const received = { tenantId: "acme", adminSigningPublicKey: ADMIN };
+    await assertInvitedTenant(subtle, { tenantId: "ACME", adminKeyFingerprint }, received);
+    // Links of older versions name the tenant only.
+    await assertInvitedTenant(subtle, { tenantId: "acme" }, { ...received, adminSigningPublicKey: MEMBER });
+    for (const other of [{ ...received, tenantId: "other" }, { ...received, adminSigningPublicKey: MEMBER }]) {
+      await expect(assertInvitedTenant(subtle, { tenantId: "acme", adminKeyFingerprint }, other)).rejects.toMatchObject({
+        code: "tenant_mismatch",
+      });
+    }
+  });
+
   test("link fragment round trip, with and without nonce", () => {
     const invitationId = newInvitationId(cryptoAdapter);
     const nonce = newInvitationNonce(cryptoAdapter);
@@ -106,6 +120,12 @@ describe("invitation primitives", () => {
     );
     expect(open?.nonce).toBeUndefined();
     expect(parseInvitationLinkFragment("#s=ftp://x&t=a&i=bad&f=x")).toBeNull();
+
+    // Fingerprint of the admin key: round trip; a damaged one is not ignored.
+    expect(open).not.toHaveProperty("adminKeyFingerprint");
+    const pinned = buildInvitationLinkFragment({ ...open!, adminKeyFingerprint: "ABCDEFGHIJKLMNOPQRSTUV" });
+    expect(parseInvitationLinkFragment(pinned)?.adminKeyFingerprint).toBe("ABCDEFGHIJKLMNOPQRSTUV");
+    expect(parseInvitationLinkFragment(pinned.replace("a=ABCDEFGHIJKLMNOPQRSTUV", "a=short"))).toBeNull();
 
     // Optional tenant label: round trip, cleaned and capped.
     const labelled = parseInvitationLinkFragment(

@@ -1,5 +1,6 @@
 import type { AdminKeyInfo } from "./accesscontrol/adminKeys";
 import type { KeyBag } from "./keys/KeyBag";
+import type { InvitationLink } from "./joinrequests/types";
 import type { KeyType } from "./keys/KeyContext";
 import type { PublicUserId, PrivateUserId } from "./userid";
 import { StoreKind } from "./appendonlystores/types";
@@ -626,6 +627,12 @@ export interface JoinResponse {
  * Options for joining a tenant with a join response.
  */
 export interface JoinTenantOptions {
+  /**
+   * The invitation link this device joins with. A tenant with another id or
+   * root admin key than the link names is refused with
+   * `InvitationTenantMismatchError`, before anything is imported or opened.
+   */
+  invitation?: Pick<InvitationLink, "tenantId" | "adminKeyFingerprint">;
   /** The user's locally-generated private identity (keys never leave this device) */
   user: PrivateUserId;
   /**
@@ -720,6 +727,12 @@ export interface DiscoverTenantsOnServerOptions {
 }
 
 export interface BootstrapTenantFromDeliveryOptions {
+  /**
+   * The invitation link this device joins with. A tenant with another id or
+   * root admin key than the link names is refused with
+   * `InvitationTenantMismatchError`, before anything is imported or opened.
+   */
+  invitation?: Pick<InvitationLink, "tenantId" | "adminKeyFingerprint">;
   user: PrivateUserId;
   password: string;
   existingKeyBag?: KeyBag;

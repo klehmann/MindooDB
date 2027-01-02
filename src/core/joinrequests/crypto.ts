@@ -136,6 +136,32 @@ export async function invitationKeyFingerprint(subtle: SubtleCrypto, publicKeyPe
   return bytesToBase64Url(digest.slice(0, INVITATION_KEY_FP_BYTES));
 }
 
+/** What the joining device received is not the tenant named in the invitation link. */
+export class InvitationTenantMismatchError extends Error {
+  readonly code = "tenant_mismatch";
+  constructor() {
+    super("The server offers another tenant than the one in the invitation");
+    this.name = "InvitationTenantMismatchError";
+  }
+}
+
+/**
+ * Refuses a tenant that is not the one somebody was invited to. Everything in a
+ * tenant is checked against its root admin key, which a new device only knows
+ * from what it is handed. Links without `a=` name the tenant id only.
+ */
+export async function assertInvitedTenant(
+  subtle: SubtleCrypto,
+  invitation: Pick<InvitationLink, "tenantId" | "adminKeyFingerprint">,
+  received: { tenantId: string; adminSigningPublicKey: string },
+): Promise<void> {
+  const sameTenant = received.tenantId.toLowerCase() === invitation.tenantId.toLowerCase();
+  const sameAdmin =
+    !invitation.adminKeyFingerprint ||
+    (await invitationKeyFingerprint(subtle, received.adminSigningPublicKey)) === invitation.adminKeyFingerprint;
+  if (!sameTenant || !sameAdmin) throw new InvitationTenantMismatchError();
+}
+
 /** Short fingerprint of a device signing key (same format as directory device ids). */
 export function deviceKeyFingerprint(subtle: SubtleCrypto, signingPublicKeyPem: string): Promise<string> {
   return fingerprintPublicKeyPem(signingPublicKeyPem, subtle);
@@ -420,7 +446,7 @@ function cleanInvitationLabel(value: string | undefined): string | undefined {
 }
 
 /**
- * `s=<server>&t=<tenantId>&i=<inviteId>&n=<nonce>&f=<keyFingerprint>&l=<label>`, no
+ * `s=<server>&t=<tenantId>&i=<inviteId>&n=<nonce>&f=<keyFingerprint>&a=<adminKeyFingerprint>&l=<label>`, no
  * leading `#`. Shared (open) links have no `n`; `l` (tenant label) is optional. Everything after `#` stays in
  * the browser: the fragment never reaches the web server that serves Haven.
  */
@@ -431,6 +457,7 @@ export function buildInvitationLinkFragment(link: InvitationLink): string {
   params.set("i", link.invitationId);
   if (link.nonce) params.set("n", link.nonce);
   params.set("f", link.keyFingerprint);
+  if (link.adminKeyFingerprint) params.set("a", link.adminKeyFingerprint);
   const label = cleanInvitationLabel(link.tenantLabel);
   if (label) params.set("l", label);
   return params.toString();
@@ -450,6 +477,9 @@ export function parseInvitationLinkFragment(input: string): InvitationLink | nul
   if (!/^https?:\/\//i.test(serverUrl) || !tenantId || !isValidInvitationId(invitationId)) return null;
   if (!FINGERPRINT_PATTERN.test(keyFingerprint)) return null;
   if (nonce !== undefined && !NONCE_PATTERN.test(nonce)) return null;
+  // A damaged one is refused: without it the check of the admin key would be skipped.
+  const adminKeyFingerprint = params.get("a")?.trim() || undefined;
+  if (adminKeyFingerprint !== undefined && !FINGERPRINT_PATTERN.test(adminKeyFingerprint)) return null;
   const tenantLabel = cleanInvitationLabel(params.get("l") ?? undefined);
   return {
     serverUrl: serverUrl.replace(/\/$/, ""),
@@ -457,6 +487,7 @@ export function parseInvitationLinkFragment(input: string): InvitationLink | nul
     invitationId,
     nonce,
     keyFingerprint,
+    ...(adminKeyFingerprint ? { adminKeyFingerprint } : {}),
     ...(tenantLabel ? { tenantLabel } : {}),
   };
 }
