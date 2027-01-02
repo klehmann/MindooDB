@@ -5,7 +5,7 @@
  * docs and attachments stores live in the object's SQLite, and access control
  * runs locally with the same code as on Node. For that it needs the tenant's
  * directory, so every object other than `directory` keeps a read-only replica
- * of the directory store and pulls new entries from the tenant's directory
+ * of it (see DirectoryReplica) and pulls new entries from the tenant's directory
  * object before it serves a request (at most every few seconds, immediately
  * when the directory announces a change, and once more when a request was
  * denied — a grant may just have arrived).
@@ -17,12 +17,11 @@
  */
 
 import {
-  deserializeStoreEntry,
   serializeStoreEntry,
   type SerializedEntry,
 } from "../core/appendonlystores/network/entryWireCodec";
 import { StoreKind, type StoreScanCursor } from "../core/appendonlystores/types";
-import type { ContentAddressedStore } from "../core/types";
+import { USER_DIRECTORY_DB_ID, type ContentAddressedStore } from "../core/types";
 import { base64ToBytes } from "../core/utils/base64";
 import type { SqliteContentAddressedStore } from "../core/appendonlystores/sqlite/SqliteContentAddressedStore";
 import {
@@ -64,6 +63,7 @@ import {
   DurableObjectServerDataStore,
   r2ContentStore,
 } from "./DurableObjectSql";
+import { DirectoryReplica } from "./DirectoryReplica";
 import { WorkersCryptoAdapter } from "./WorkersCryptoAdapter";
 import {
   INTERNAL_HEADER,
@@ -103,12 +103,13 @@ import {
 } from "./entryStreams";
 
 const DIRECTORY_DB_ID = "directory";
+/** Writes to the user directory are announced; this is for an announcement that got lost. */
+const USER_DIRECTORY_POLL_INTERVAL_MS = 60_000;
 /** How long tenant config and keys from the server object are trusted. */
 const TENANT_STATE_TTL_MS = 60_000;
 /** How often a database object asks the directory for new entries on its own. */
 const DIRECTORY_POLL_INTERVAL_MS = 2_000;
 const DIRECTORY_PAGE_SIZE = 200;
-const REPLICA_CURSOR_KEY = "directory-replica-cursor.json";
 const DATABASES_KEY = "databases.json";
 /** Sync routes whose request or response carries entry payloads. */
 const PAYLOAD_ROUTES = new Set(["getEntries", "getEntriesBinary", "putEntries", "putEntriesBinary"]);
@@ -140,6 +141,9 @@ export class MindooDatabaseObject {
   private core: MindooDBServerCore | null = null;
   /** Change events of the whole tenant; only used in the directory object. */
   private readonly eventBus = new SyncEventBus();
+  private replica!: DirectoryReplica;
+  /** The certificates of people's own devices. Without them, such a device is unknown here. */
+  private userReplica!: DirectoryReplica;
   private replicaCheckedAt = 0;
   private replicaRefresh: Promise<boolean> | null = null;
   /** Payload buffers of store RPC exchanges with the server object. */
@@ -171,6 +175,10 @@ export class MindooDatabaseObject {
     this.dataStore = new DurableObjectServerDataStore(this.ctx.storage.sql);
     seedServerIdentity(this.dataStore, this.env);
     this.stores = new Map();
+    this.replica = new DirectoryReplica(this.ctx.storage.sql, DIRECTORY_DB_ID);
+    this.userReplica = new DirectoryReplica(this.ctx.storage.sql, USER_DIRECTORY_DB_ID, "userdirectory_replica");
+    // Where the copy before DirectoryReplica stood. An older version that is deployed again must not go on from there.
+    this.ctx.storage.sql.exec("DELETE FROM mindoo_server_kv WHERE key = 'directory-replica-cursor.json'");
   }
 
   private get isDirectory(): boolean {
@@ -204,13 +212,15 @@ export class MindooDatabaseObject {
 
   // ==================== Stores ====================
 
-  /** The object's own stores, and the directory (own or replica). */
+  /** The object's own stores, and the directory and the user directory (own or replica). */
   private store(dbId: string, storeKind: StoreKind): ContentAddressedStore {
     let prefix: string;
     if (dbId === this.dbId) {
       prefix = storeKind === StoreKind.docs ? "d_" : "a_";
     } else if (dbId === DIRECTORY_DB_ID) {
-      prefix = storeKind === StoreKind.docs ? "rd_" : "ra_";
+      return storeKind === StoreKind.docs ? this.replica.docs : this.replica.attachments;
+    } else if (dbId === USER_DIRECTORY_DB_ID) {
+      return storeKind === StoreKind.docs ? this.userReplica.docs : this.userReplica.attachments;
     } else {
       throw new Error(`Database ${dbId} is served by its own object`);
     }
@@ -251,6 +261,8 @@ export class MindooDatabaseObject {
 
   private async fetchTenantState(): Promise<TenantState> {
     const tenantId = this.tenantId!;
+    if (!this.isDirectory) await this.replica.load();
+    if (this.dbId !== USER_DIRECTORY_DB_ID) await this.userReplica.load();
     const response = await serverObject(this.env).fetch(
       `${INTERNAL_ORIGIN}/internal/tenants/${encodeURIComponent(tenantId)}`,
       { headers: internalHeaders() },
@@ -474,50 +486,21 @@ export class MindooDatabaseObject {
   }
 
   /**
-   * Pull new directory entries into the replica. Returns whether anything
-   * arrived. Concurrent callers share one pull.
+   * Pull new directory entries into the replicas; the directory object has one
+   * of the user directory only. Returns whether anything arrived. Concurrent callers share one pull.
    */
   private async refreshDirectoryReplica(force: boolean): Promise<boolean> {
-    if (this.isDirectory) return false;
-    if (!force && Date.now() - this.replicaCheckedAt < DIRECTORY_POLL_INTERVAL_MS) return false;
+    const interval = this.isDirectory ? USER_DIRECTORY_POLL_INTERVAL_MS : DIRECTORY_POLL_INTERVAL_MS;
+    if (!force && Date.now() - this.replicaCheckedAt < interval) return false;
     if (this.replicaRefresh) return this.replicaRefresh;
-    this.replicaRefresh = this.pullDirectory().finally(() => {
+    this.replicaRefresh = (this.isDirectory ? this.pullUserDirectory() : this.pullDirectory()).finally(() => {
       this.replicaRefresh = null;
     });
     return this.replicaRefresh;
   }
 
   private async pullDirectory(): Promise<boolean> {
-    const replica = this.store(DIRECTORY_DB_ID, StoreKind.docs);
-    const storedCursor = this.dataStore.readText(REPLICA_CURSOR_KEY);
-    let cursor: StoreScanCursor | null = storedCursor ? JSON.parse(storedCursor) : null;
-    let received = false;
-    for (;;) {
-      const response = await this.directoryObject().fetch(`${INTERNAL_ORIGIN}/internal/directory/changes`, {
-        method: "POST",
-        headers: internalHeaders(this.tenantId!, DIRECTORY_DB_ID),
-        body: JSON.stringify({ cursor }),
-      });
-      if (!response.ok) {
-        throw new Error(`Directory pull failed: HTTP ${response.status}`);
-      }
-      const page = (await response.json()) as {
-        entries: SerializedEntry[];
-        nextCursor: StoreScanCursor | null;
-        hasMore: boolean;
-      };
-      if (page.entries.length > 0) {
-        const entries = page.entries.map((entry) => deserializeStoreEntry(entry));
-        await replica.putEntries(entries);
-        // Receipts of entries the replica already had arrive as metadata updates.
-        await replica.applyWitnessReceipts?.(entries);
-        received = true;
-      }
-      cursor = page.nextCursor ?? cursor;
-      if (cursor) this.dataStore.writeText(REPLICA_CURSOR_KEY, JSON.stringify(cursor));
-      if (!page.hasMore) break;
-    }
-    this.replicaCheckedAt = Date.now();
+    const { received, userDirectory } = await this.pull(this.replica, DIRECTORY_DB_ID);
     if (received && this.tenantManager) {
       // Purge requests arrive through the directory (docs/accesscontrol.md §13).
       this.ctx.waitUntil(
@@ -526,19 +509,71 @@ export class MindooDatabaseObject {
           .catch((error) => console.error("[MindooDatabaseObject] executePendingPurges failed:", error)),
       );
     }
+    // The directory object says how far the user directory is, so that most of the time nobody has to ask there.
+    const certificates =
+      userDirectory !== null &&
+      this.dbId !== USER_DIRECTORY_DB_ID &&
+      JSON.stringify(userDirectory) !== JSON.stringify(this.userReplica.cursor) &&
+      (await this.pull(this.userReplica, USER_DIRECTORY_DB_ID)).received;
+    this.replicaCheckedAt = Date.now();
+    return received || certificates;
+  }
+
+  /** Directory object: nobody certified a device as long as the user directory is not registered. */
+  private async pullUserDirectory(): Promise<boolean> {
+    const exists = this.registeredDatabases().includes(USER_DIRECTORY_DB_ID);
+    const received = exists && (await this.pull(this.userReplica, USER_DIRECTORY_DB_ID)).received;
+    this.replicaCheckedAt = Date.now();
     return received;
   }
 
-  /** Directory object: one page of directory entries after `cursor`. */
+  private async pull(
+    replica: DirectoryReplica,
+    dbId: string,
+  ): Promise<{ received: boolean; userDirectory: StoreScanCursor | null }> {
+    await replica.load();
+    let received = false;
+    for (;;) {
+      const response = await databaseObject(this.env, this.tenantId!, dbId).fetch(
+        `${INTERNAL_ORIGIN}/internal/directory/changes`,
+        {
+          method: "POST",
+          headers: internalHeaders(this.tenantId!, dbId),
+          body: JSON.stringify({ cursor: replica.cursor }),
+        },
+      );
+      if (!response.ok) {
+        throw new Error(`Pull of ${dbId} failed: HTTP ${response.status}`);
+      }
+      const page = (await response.json()) as {
+        entries: SerializedEntry[];
+        nextCursor: StoreScanCursor | null;
+        hasMore: boolean;
+        userDirectory: StoreScanCursor | null;
+      };
+      if (page.entries.length > 0) {
+        await replica.append(page.entries, page.nextCursor ?? replica.cursor);
+        received = true;
+      }
+      if (!page.hasMore) return { received, userDirectory: page.userDirectory };
+    }
+  }
+
+  /** Directory and user directory object: one page of entries after `cursor`. */
   private async directoryChanges(request: Request): Promise<Response> {
     const { cursor } = (await request.json()) as { cursor: StoreScanCursor | null };
-    const store = this.store(DIRECTORY_DB_ID, StoreKind.docs);
+    if (this.isDirectory) {
+      await this.userReplica.load();
+      await this.refreshDirectoryReplica(false);
+    }
+    const store = this.store(this.dbId!, StoreKind.docs);
     const page = await store.scanEntriesSince!(cursor, DIRECTORY_PAGE_SIZE);
     const entries = await store.getEntries(page.entries.map((entry) => entry.id));
     return jsonResponse(200, {
       entries: entries.map((entry) => serializeStoreEntry(entry)),
       nextCursor: page.nextCursor,
       hasMore: page.hasMore,
+      userDirectory: this.isDirectory ? this.userReplica.cursor : null,
     });
   }
 
@@ -565,7 +600,7 @@ export class MindooDatabaseObject {
         await this.refreshDirectoryReplica(true);
         return jsonResponse(200, { ok: true });
       case "/internal/directory/changes":
-        if (!this.isDirectory) break;
+        if (!this.isDirectory && this.dbId !== USER_DIRECTORY_DB_ID) break;
         return this.directoryChanges(request);
       case "/internal/events/publish":
         if (!this.isDirectory) break;
@@ -577,6 +612,7 @@ export class MindooDatabaseObject {
         const { signingPublicKey } = (await request.json()) as { signingPublicKey: string };
         const state = await this.loadTenantState();
         if (!state.exists) return jsonResponse(200, { match: null });
+        await this.refreshDirectoryReplica(true);
         return jsonResponse(200, {
           match: await lookupDeviceInTenant(this.tenantManager!, this.tenantId!, signingPublicKey),
         });
@@ -586,6 +622,8 @@ export class MindooDatabaseObject {
         if (!this.isDirectory) break;
         const state = await this.loadTenantState();
         if (!state.exists) return jsonResponse(200, { keys: [] });
+        // A device that somebody certified a moment ago.
+        await this.refreshDirectoryReplica(true);
         const { directory } = await this.tenantManager!.getTenant(this.tenantId!);
         if (typeof directory.listDiscoverySigningKeys !== "function") {
           return jsonResponse(501, { error: "directory cannot list its signing keys" });
@@ -720,8 +758,14 @@ export class MindooDatabaseObject {
           "Too many authentication attempts, please try again later",
         );
         if (limited) return limited;
+        const run = () => (route.phase === "challenge" ? core.challenge(req) : core.authenticate(req));
+        await this.refreshDirectoryReplica(false);
+        const response = await run();
+        // The device may have been certified a moment ago. A challenge can be used once, so only this step is repeated.
         return toResponse(
-          route.phase === "challenge" ? await core.challenge(req) : await core.authenticate(req),
+          route.phase === "challenge" && response.status >= 400 && (await this.refreshDirectoryReplica(true))
+            ? await run()
+            : response,
         );
       }
 
@@ -836,7 +880,6 @@ export class MindooDatabaseObject {
     // A grant or a new device key may have reached the directory a moment
     // ago: refresh the replica once and retry a denied request.
     if (
-      !this.isDirectory &&
       (response.status === 401 || response.status === 403 || response.status === 404) &&
       (await this.refreshDirectoryReplica(true))
     ) {

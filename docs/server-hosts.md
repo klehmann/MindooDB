@@ -79,7 +79,9 @@ differences to Node: see `cloudflare/README.md`).
   table prefix and without BEGIN/COMMIT, which Durable Object SQL rejects).
   It runs its own `TenantManager`. Access control therefore runs locally,
   with the code the Node server uses, against a replica of the tenant's
-  directory store. The replica is pulled from the directory object: at most
+  directory store (`DirectoryReplica`). Cloudflare bills rows, so the replica
+  is served from memory and kept in SQLite as compressed pages, one row per
+  pull, not as a store. It is pulled from the directory object: at most
   every 2 s, on a change notice from the directory, and again before a
   request would be denied.
 - The tenant's **`directory` object** also answers the auth handshake,
