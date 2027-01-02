@@ -917,6 +917,9 @@ export class MindooDatabaseObject {
    */
   private async upload(request: Request, req: ServerRequest, storeKind: StoreKind): Promise<Response> {
     const limitBytes = this.settings.jsonBodyLimitBytes;
+    // Without a valid token nothing is reserved for the body.
+    const refused = await this.core!.syncTokenGuard(req);
+    if (refused) return toResponse(refused);
     const reader = new ByteReader(request.body!, limitBytes);
     const receipts: unknown[] = [];
     const rejected: unknown[] = [];
