@@ -533,6 +533,10 @@ export class ServerNetworkContentAddressedStore {
     if (payload.peer) {
       return payload.peer.encryptionPublicKey;
     }
+    // A fetch key brings its own, as the device's key is locked.
+    if (payload.fetchEncryptionPublicKey) {
+      return payload.fetchEncryptionPublicKey;
+    }
     // A guest (§6.14) has no grant: it sent a transport key when signing in.
     if (payload.guestTicketId) {
       return payload.guestEncryptionPublicKey ?? null;
@@ -794,7 +798,7 @@ export class ServerNetworkContentAddressedStore {
    */
   async handleChallengeRequest(
     username?: string,
-    options?: { signingPublicKey?: string },
+    options?: { signingPublicKey?: string; fetchKey?: unknown },
   ): Promise<string> {
     this.logger.debug(`Handling challenge request${username ? ` for user: ${username}` : " by signing key"}`);
     return this.authService.generateChallenge(username, options);
@@ -1017,7 +1021,7 @@ export class ServerNetworkContentAddressedStore {
   async handleGetIdBloomSummary(token: string): Promise<StoreIdBloomSummary> {
     this.logger.debug(`Handling getIdBloomSummary request`);
 
-    const tokenPayload = await this.validateToken(token);
+    const tokenPayload = await this.validateToken(token, false, false, false, true);
     this.logger.debug(`Token validated for user: ${tokenPayload.sub}`);
 
     if (this.localStore.getIdBloomSummary) {
@@ -1035,9 +1039,14 @@ export class ServerNetworkContentAddressedStore {
    * @param options.allowGuest Let a guest ticket token (§6.14) through: only
    *   the capability probe of the sync routes it uses. Change feeds and live
    *   messages, which also run this check, leave it off.
+   * @param options.allowFetchKey The same for the token of a fetch key.
    */
-  async handleGetCapabilities(token: string, options?: { allowGuest?: boolean }): Promise<NetworkSyncCapabilities> {
-    const tokenPayload = await this.validateToken(token, true, options?.allowGuest === true, options?.allowGuest !== true);
+  async handleGetCapabilities(
+    token: string,
+    options?: { allowGuest?: boolean; allowFetchKey?: boolean },
+  ): Promise<NetworkSyncCapabilities> {
+    const allowGuest = options?.allowGuest === true;
+    const tokenPayload = await this.validateToken(token, true, allowGuest, !allowGuest, options?.allowFetchKey === true);
     this.logger.debug(`Token validated for user: ${tokenPayload.sub}`);
 
     return {
@@ -1060,6 +1069,7 @@ export class ServerNetworkContentAddressedStore {
       // sync-v5 fast paths (all optional, negotiated per capability).
       supportsStoreHead: typeof this.localStore.getStoreHead === "function",
       supportsSessionKeyWrap: true,
+      supportsFetchKeys: true,
       // Note: supportsBinaryEntries and supportsChangeEvents are HTTP-layer
       // features (octet-stream framing routes, SSE endpoint) and are added by
       // MindooDBServer on top of this transport-agnostic set.
@@ -1088,7 +1098,7 @@ export class ServerNetworkContentAddressedStore {
   }
 
   async handleGetStoreHead(token: string): Promise<StoreHead> {
-    const tokenPayload = await this.validateToken(token);
+    const tokenPayload = await this.validateToken(token, false, false, false, true);
     if (!this.localStore.getStoreHead) {
       throw new NetworkError(
         NetworkErrorType.SERVER_ERROR,
@@ -2298,14 +2308,17 @@ export class ServerNetworkContentAddressedStore {
    * @param allowGuestRead Whether a read guest ticket (§6.14) may perform this
    *   operation: the entry reads, filtered to its one document.
    * @param denyGuest Refuse every guest ticket token (change feeds, live).
+   * @param allowFetchKey Whether a fetch key may perform this operation: what
+   *   a pull needs, so also every entry read a guest may do.
    */
   private async validateToken(
     token: string,
     allowDeposit = false,
     allowGuestRead = false,
     denyGuest = false,
+    allowFetchKey = allowGuestRead,
   ): Promise<ResolvedTokenPayload> {
-    const payload = await this.authService.validateToken(token);
+    const payload = await this.authService.validateToken(token, { allowFetchKey });
     if (payload?.guestTicketId) {
       return this.validateGuestToken(payload, allowDeposit, allowGuestRead, denyGuest);
     }

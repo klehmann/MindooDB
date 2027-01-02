@@ -31,7 +31,7 @@ const MAX_BLOOM_BITS = 1 << 22;
 export interface IrohServerAuthService {
   generateChallenge(
     username?: string,
-    options?: { signingPublicKey?: string },
+    options?: { signingPublicKey?: string; fetchKey?: unknown },
   ): Promise<string>;
   authenticate(
     challenge: string,
@@ -59,7 +59,7 @@ export interface IrohServerStore {
   handleGetIdBloomSummary(token: string): Promise<unknown>;
   handleGetStoreHead(token: string): Promise<unknown>;
   handleGetCompactionStatus(token: string): Promise<unknown>;
-  handleGetCapabilities(token: string): Promise<unknown>;
+  handleGetCapabilities(token: string, options?: { allowFetchKey?: boolean }): Promise<unknown>;
   handleGetEntries(token: string, ids: string[]): Promise<unknown>;
   handleGetEntriesSessionWrapped(token: string, ids: string[]): Promise<unknown>;
   handleGetEntryMetadata(token: string, id: string): Promise<unknown>;
@@ -194,7 +194,7 @@ export function createMindooDBServerIrohHandler(host: IrohServerRpcHost): IrohRp
         const auth = await host.getAuthService(tenantId);
         return auth.generateChallenge(
           typeof args[0] === "string" ? args[0] : undefined,
-          args[1] as { signingPublicKey?: string } | undefined,
+          args[1] as { signingPublicKey?: string; fetchKey?: unknown } | undefined,
         );
       }
       case "authenticate": {
@@ -522,7 +522,7 @@ async function dispatchStoreMethod(
 
   switch (method) {
     case "getCapabilities": {
-      const capabilities = (await store.handleGetCapabilities(token)) as Record<string, unknown>;
+      const capabilities = (await store.handleGetCapabilities(token, { allowFetchKey: true })) as Record<string, unknown>;
       return { ...capabilities, supportsChangeEvents: true };
     }
     case "findNewEntries":

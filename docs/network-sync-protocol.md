@@ -206,6 +206,7 @@ interface NetworkSyncCapabilities {
   // sync-v5 fast paths (all optional; see section 5.7)
   supportsStoreHead?: boolean;                  // getStoreHead available (persisted-cursor sync)
   supportsSessionKeyWrap?: boolean;             // session-key getEntries format available
+  supportsFetchKeys?: boolean;                  // sign-in with a fetch key (section 5.5.1)
   supportsBinaryEntries?: boolean;              // binary wire format v2 endpoints available
   supportsChangeEvents?: boolean;               // SSE live change feed available
 }
@@ -245,6 +246,36 @@ Authentication uses a two-step challenge-response flow:
 2. `POST /auth/authenticate` — the client submits its signature of the challenge. The server verifies the signature against the user's Ed25519 public key from the tenant directory, checks that the user is not revoked, and issues a JWT token.
 
 Revocation is enforced at two points: during challenge generation (a revoked user cannot even start the auth flow) and during token validation (existing tokens become invalid once revocation is detected). This means revocation takes effect quickly — a revoked user cannot complete any sync operation, even if they somehow hold a valid-looking token.
+
+#### 5.5.1 Fetch keys: reading while the device key is locked (`supportsFetchKeys`)
+
+A phone wakes an app up in the background while nobody has entered the password. The device key is locked then, so the app cannot sign in with it. Keeping the device key itself unlocked would give everything to whoever gets hold of it: it signs entries.
+
+A **fetch key** is a key pair of its own (Ed25519 to sign in, RSA-OAEP for the transport) that the device vouches for with a **certificate**. With it an app can fetch the encrypted entries its device may read, and nothing else. They are decrypted when the app is open again.
+
+```json
+{
+  "version": 1,
+  "tenantId": "acme",
+  "deviceSigningPublicKey": "-----BEGIN PUBLIC KEY-----…",
+  "signingPublicKey": "-----BEGIN PUBLIC KEY-----…",
+  "encryptionPublicKey": "-----BEGIN PUBLIC KEY-----…",
+  "issuedAt": 1767322800000,
+  "expiresAt": 1769914800000,
+  "signature": "base64"
+}
+```
+
+`signature` is the device's Ed25519 signature over `mindoodb-fetch-key/v1`, a zero byte and the JSON array `[version, tenantId, deviceSigningPublicKey, signingPublicKey, encryptionPublicKey, issuedAt, expiresAt]`. The array has no spaces, and the keys are written without any whitespace.
+
+1. `POST /auth/challenge` with `{ "fetchKey": <certificate> }`. Clients also send `signingPublicKey`, the fetch key's, so that an older server answers `404` instead of failing in another way. The server checks the signature, the tenant and the dates. It refuses a certificate that is good for more than 90 days, and one whose device has no access or is to be wiped. Each of these is a `403` with the type `USER_REVOKED`.
+2. `POST /auth/authenticate` as usual; the fetch key signs the challenge.
+
+The token counts as the device's, so all limits of the device apply: closed databases, read scopes and keys that were taken away. It only opens the reads of a pull: the scans and `findNew…` calls, `findEntries`, `getEntries`, entry metadata, store head, Bloom summary and capabilities. Everything else answers as it does to an invalid token, including pushes, event streams, the live channel and timestamps. The token ends with the certificate at the latest, and entries are wrapped to the fetch key's RSA key.
+
+Servers store nothing about fetch keys, so they work on every server of a tenant. Removing the device stops its fetch keys at once, as does a wipe request; the app learns of the latter when it is opened and signs in with the device key.
+
+In TypeScript, `tenant.createFetchKey()` makes one and `fetchInBackground()` uses it. Renew it each time the app is open (`createFetchKey({ renew })`). Whoever takes the fetch key from a phone sees metadata and encrypted entries until it expires, so keep it in the Keychain or protect it with the Android Keystore.
 
 ### 5.6 Compaction telemetry
 

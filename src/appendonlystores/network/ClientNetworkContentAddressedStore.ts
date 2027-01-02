@@ -36,6 +36,7 @@ import { RSAEncryption } from "../../core/crypto/RSAEncryption";
 import { bytesToBase64 } from "../../core/utils/base64";
 import { Logger, MindooLogger, getDefaultLogLevel } from "../../core/logging";
 import { createIdBloomSummary } from "../../core/appendonlystores/bloom";
+import type { FetchKeyCertificate } from "../../core/fetchkeys/FetchKeyCertificate";
 import { negotiateSync } from "../../core/accesscontrol/receiptValidation";
 
 type SharedAuthenticationState = {
@@ -147,6 +148,7 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
    * replication format.
    */
   private externalTokenProvider: (() => Promise<string>) | null = null;
+  private fetchKeyCertificate: FetchKeyCertificate | null = null;
 
   /**
    * Create a new ClientNetworkContentAddressedStore.
@@ -985,6 +987,14 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
     this.externalTokenProvider = provider;
   }
 
+  /**
+   * Sign in with a fetch key: the store's keys are those of the fetch key, and
+   * this certificate says which device it fetches for. Set it before first use.
+   */
+  setFetchKeyCertificate(certificate: FetchKeyCertificate): void {
+    this.fetchKeyCertificate = certificate;
+  }
+
   private async ensureAuthenticated(): Promise<string> {
     if (this.externalTokenProvider) {
       return this.externalTokenProvider();
@@ -1057,10 +1067,22 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
     // the store's default device PEM) so multi-device grants can be checked
     // before the client signs.
     const challengeSigningPublicKey = this.getActiveSigningPublicKeyPem();
-    const challenge = await this.transport.requestChallenge(
-      authUsername.trim() ? authUsername : undefined,
-      challengeSigningPublicKey ? { signingPublicKey: challengeSigningPublicKey } : undefined,
-    );
+    const fetchKey = this.fetchKeyCertificate;
+    const challenge = await this.transport
+      .requestChallenge(
+        authUsername.trim() ? authUsername : undefined,
+        challengeSigningPublicKey
+          ? { signingPublicKey: challengeSigningPublicKey, ...(fetchKey ? { fetchKey } : {}) }
+          : undefined,
+      )
+      .catch((error: unknown) => {
+        // A server that knows fetch keys never says this about one. An older
+        // one looks for the key itself in its directory.
+        if (fetchKey && error instanceof NetworkError && error.type === NetworkErrorType.USER_NOT_FOUND) {
+          throw new NetworkError(NetworkErrorType.SERVER_ERROR, "This server does not know fetch keys yet");
+        }
+        throw error;
+      });
     this.logger.debug(`Received challenge: ${challenge}`);
 
     // Sign the challenge
@@ -1283,7 +1305,8 @@ export class ClientNetworkContentAddressedStore implements ContentAddressedStore
 
   private getSharedAuthenticationKey(): string {
     return this.buildSharedAuthenticationKey(
-      this.getActiveAuthUsername(),
+      // What the token is good for depends on the device a fetch key belongs to.
+      this.fetchKeyCertificate?.deviceSigningPublicKey.replace(/\s+/g, "") ?? this.getActiveAuthUsername(),
       this.getActiveSigningPublicKeyPem(),
     );
   }

@@ -1,3 +1,4 @@
+import type { FetchKeyCertificate } from "../../fetchkeys/FetchKeyCertificate";
 import type {
   StoreEntry,
   StoreEntryMetadata,
@@ -67,13 +68,15 @@ export interface NetworkTransport {
    * @param username The username requesting authentication (optional)
    * @param options.signingPublicKey The device signing public key the client is
    *        identifying with, when no username is supplied
+   * @param options.fetchKey The certificate of a fetch key that will sign the
+   *        challenge instead of the device (docs/network-sync-protocol.md §5.5.1)
    * @returns The challenge string (UUID v7) to be signed
    * @throws NetworkError with type USER_NOT_FOUND if user doesn't exist
    * @throws NetworkError with type USER_REVOKED if user has been revoked
    */
   requestChallenge(
     username?: string,
-    options?: { signingPublicKey?: string },
+    options?: { signingPublicKey?: string; fetchKey?: FetchKeyCertificate },
   ): Promise<string>;
 
   /**

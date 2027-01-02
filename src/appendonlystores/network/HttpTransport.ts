@@ -1,3 +1,4 @@
+import type { FetchKeyCertificate } from "../../core/fetchkeys/FetchKeyCertificate";
 import type { GuestTicketStatus } from "../../core/guestTickets";
 import type {
   MindooDBServerInfo,
@@ -128,13 +129,14 @@ export class HttpTransport implements NetworkTransport {
    */
   async requestChallenge(
     username?: string,
-    options?: { signingPublicKey?: string },
+    options?: { signingPublicKey?: string; fetchKey?: FetchKeyCertificate },
   ): Promise<string> {
     this.logger.debug(`Requesting challenge${username ? ` for user: ${username}` : " by signing key"}`);
 
-    const body: { username?: string; signingPublicKey?: string } = {};
+    const body: { username?: string; signingPublicKey?: string; fetchKey?: FetchKeyCertificate } = {};
     if (username) body.username = username;
     if (options?.signingPublicKey) body.signingPublicKey = options.signingPublicKey;
+    if (options?.fetchKey) body.fetchKey = options.fetchKey;
 
     const response = await this.fetchWithRetry(
       `${this.baseUrl}/auth/challenge`,
