@@ -1,19 +1,24 @@
 /**
- * Uploads of entries without holding the request body in memory.
+ * Moving entries between clients and a database object without holding whole
+ * requests or answers in memory.
  *
- * An isolate has 128 MB, and a phone may need a minute for one photo. If every
- * request were read completely, the bodies of some twenty simultaneous uploads
- * would fill it. So the Worker reads only the message header (it names the
- * database) and passes the rest on, and the database object takes the entries
- * from the stream one by one, within a budget shared by all uploads.
+ * An isolate has 128 MB, and a phone may need a minute for one photo. Held
+ * completely, the bodies of some twenty simultaneous transfers would fill it.
+ * So the Worker reads only the header of an upload (it names the database) and
+ * passes the rest on; the database object takes the entries from the stream
+ * one by one, and loads the entries of an answer part by part while the client
+ * takes them in. Both directions share one budget.
  */
 
 import { BINARY_ENTRIES_CONTENT_TYPE } from "../core/appendonlystores/network/binaryEntryFraming";
 
-/** Entry bytes all uploads of a database object may hold together while they arrive. */
-export const UPLOAD_BUDGET_BYTES = 24 * 1024 * 1024;
-/** Attachment entries are stored in batches of about this size. */
-export const UPLOAD_BATCH_BYTES = 1024 * 1024;
+/** Entry bytes all transfers of a database object may hold together. */
+export const TRANSFER_BUDGET_BYTES = 24 * 1024 * 1024;
+/** Uploaded attachment entries are stored in batches of about this size. */
+export const UPLOAD_PART_BYTES = 1024 * 1024;
+/** Answers are loaded in parts of about this size, and of at most so many entries. */
+export const DOWNLOAD_PART_BYTES = 512 * 1024;
+export const DOWNLOAD_PART_ENTRIES = 200;
 /** The header of an upload holds its format and the database id. */
 const MAX_HEADER_BYTES = 64 * 1024;
 
@@ -262,4 +267,60 @@ export async function storeUploadInBatches(
   } finally {
     release();
   }
+}
+
+/** One part of an answer and the bytes to set aside for it; null: nothing left. */
+export type NextPart = () => Promise<{ bytes: number; load: () => Promise<Uint8Array> } | null>;
+
+/**
+ * An answer made while the client takes it in. Each part is loaded when the
+ * one before has left, and holds its share of the budget until then, so a slow
+ * client costs one part and not the whole answer. `first` is loaded already,
+ * with `firstBytes` reserved. A failure breaks the transfer off: the client
+ * sees an incomplete answer and asks again.
+ */
+export function streamParts(
+  budget: ByteBudget,
+  first: Uint8Array,
+  firstBytes: number,
+  next: NextPart,
+): ReadableStream<Uint8Array> {
+  let held = firstBytes;
+  let ready: Uint8Array | null = first;
+  let cancelled = false;
+  const release = () => {
+    if (held > 0) budget.release(held);
+    held = 0;
+  };
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        if (ready) {
+          controller.enqueue(ready);
+          ready = null;
+          return;
+        }
+        release();
+        try {
+          const part = await next();
+          if (!part) return controller.close();
+          await budget.reserve(part.bytes);
+          held = part.bytes;
+          const bytes = cancelled ? null : await part.load();
+          // The client may have left while this part waited or was loaded.
+          if (cancelled || !bytes) return release();
+          controller.enqueue(bytes);
+        } catch (error) {
+          release();
+          controller.error(error);
+        }
+      },
+      cancel() {
+        cancelled = true;
+        ready = null;
+        release();
+      },
+    },
+    { highWaterMark: 0 },
+  );
 }

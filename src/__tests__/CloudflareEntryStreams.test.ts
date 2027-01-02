@@ -1,10 +1,10 @@
-/** Taking uploads from the request stream (src/cloudflare/uploadStream.ts), without a Worker. */
+/** Entries in streams (src/cloudflare/entryStreams.ts), without a Worker. */
 import {
   BINARY_PUT_ENTRIES_FORMAT,
   decodeBinaryEntryMessage,
   encodeBinaryEntryMessage,
 } from "../core/appendonlystores/network/binaryEntryFraming";
-import { ByteBudget, ByteReader, peekUploadDbId, storeUploadInBatches } from "../cloudflare/uploadStream";
+import { ByteBudget, ByteReader, peekUploadDbId, storeUploadInBatches, streamParts } from "../cloudflare/entryStreams";
 
 const header = { format: BINARY_PUT_ENTRIES_FORMAT, dbId: "photos" };
 const entries = (count: number, bytes: number) =>
@@ -103,5 +103,58 @@ describe("uploads from the request stream", () => {
 
   test("a body that is no message names no database", async () => {
     expect(await peekUploadDbId(stream(new Uint8Array(100).fill(255), 10), 100)).toEqual({ dbId: undefined, body: null });
+  });
+});
+
+describe("answers in parts", () => {
+  const parts = (count: number, bytes = 400) => {
+    let i = 1;
+    return async () =>
+      i >= count ? null : { bytes, load: async () => new Uint8Array(3).fill(i++) };
+  };
+  const first = (budget: ByteBudget) => {
+    expect(budget.tryReserve(400)).toBe(true);
+    return new Uint8Array(3).fill(0);
+  };
+
+  test("arrive complete, in order, and free the budget", async () => {
+    const budget = new ByteBudget(1000);
+    const body = new Response(streamParts(budget, first(budget), 400, parts(4)));
+    expect([...new Uint8Array(await body.arrayBuffer())]).toEqual([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]);
+    expect(budget.tryReserve(1000)).toBe(true);
+  });
+
+  test("a client that leaves frees the budget, also while its next part waits", async () => {
+    const budget = new ByteBudget(1000);
+    const left = streamParts(budget, first(budget), 400, parts(4)).getReader();
+    await left.read();
+    await left.cancel();
+    expect(budget.tryReserve(1000)).toBe(true);
+    budget.release(1000);
+
+    const waiting = streamParts(budget, first(budget), 400, parts(4)).getReader();
+    await waiting.read();
+    expect(budget.tryReserve(600)).toBe(true);
+    const next = waiting.read();
+    // The part got its 400 bytes only if nobody was before it; take them all.
+    await next;
+    const blocked = budget.reserve(1000);
+    const last = waiting.read();
+    await waiting.cancel();
+    budget.release(600);
+    await blocked;
+    budget.release(1000);
+    await last;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(budget.tryReserve(1000)).toBe(true);
+  });
+
+  test("a failure breaks the answer off", async () => {
+    const budget = new ByteBudget(1000);
+    const body = streamParts(budget, first(budget), 400, async () => {
+      throw new Error("revoked");
+    });
+    await expect(new Response(body).arrayBuffer()).rejects.toThrow("revoked");
+    expect(budget.tryReserve(1000)).toBe(true);
   });
 });

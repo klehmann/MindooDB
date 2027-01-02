@@ -16,6 +16,7 @@ import { personalDatabaseOwner } from "../../core/builtinDbInvariants";
 import { JOIN_REQUESTS_DB_ID } from "../../core/joinrequests/types";
 import { JoinRequestError, JoinRequestService } from "../JoinRequestService";
 import { isMissingDependencyError } from "../../core/errors";
+import type { TransportSession } from "../../appendonlystores/network/ServerNetworkContentAddressedStore";
 import {
   BINARY_ENTRIES_CONTENT_TYPE,
   BINARY_GET_ENTRIES_FORMAT,
@@ -1283,7 +1284,12 @@ export class MindooDBServerCore {
   // ==================== Sync ====================
 
   /** Dispatch one of {@link SYNC_ROUTES} for a store kind. */
-  async sync(name: SyncRouteName, req: ServerRequest, storeKind: StoreKind): Promise<ServerResponse> {
+  async sync(
+    name: SyncRouteName,
+    req: ServerRequest,
+    storeKind: StoreKind,
+    session?: TransportSession,
+  ): Promise<ServerResponse> {
     // Expired join requests leave before an admin reads the inbox (docs/invitations.md).
     const syncDbId = (req.body?.dbId ?? req.query?.dbId) as unknown;
     if (syncDbId === JOIN_REQUESTS_DB_ID && req.tenantId) {
@@ -1301,7 +1307,7 @@ export class MindooDBServerCore {
       case "events": return this.syncEvents(req, storeKind);
       case "publishLive": return this.publishLive(req, storeKind);
       case "getEntries": return this.getEntries(req, storeKind);
-      case "getEntriesBinary": return this.getEntriesBinary(req, storeKind);
+      case "getEntriesBinary": return this.getEntriesBinary(req, storeKind, session);
       case "putEntriesBinary": return this.putEntriesBinary(req, storeKind);
       case "getEntryMetadata": return this.getEntryMetadata(req, storeKind);
       case "putEntries": return this.putEntries(req, storeKind);
@@ -1856,7 +1862,11 @@ export class MindooDBServerCore {
    * encrypted, response framed as `application/octet-stream` (see
    * binaryEntryFraming.ts). The request stays JSON (small).
    */
-  async getEntriesBinary(req: ServerRequest, storeKind: StoreKind): Promise<ServerResponse> {
+  async getEntriesBinary(
+    req: ServerRequest,
+    storeKind: StoreKind,
+    session?: TransportSession,
+  ): Promise<ServerResponse> {
     try {
       const token = extractToken(req);
       const { dbId, ids, payloadOnly } = req.body;
@@ -1865,7 +1875,7 @@ export class MindooDBServerCore {
       validateArraySize(ids, MAX_ENTRY_IDS, "ids");
 
       const serverStore = await this.serverStore(req, validDbId, storeKind);
-      const batch = await serverStore.handleGetEntriesSessionWrapped(token, ids || []);
+      const batch = await serverStore.handleGetEntriesSessionWrapped(token, ids || [], session);
 
       // `payloadOnly` (capability supportsPayloadOnlyEntries): the client
       // already holds the metadata from its scan, so each frame carries only

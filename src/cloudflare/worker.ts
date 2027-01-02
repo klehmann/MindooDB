@@ -38,7 +38,7 @@ import {
 } from "./host";
 import { MAX_PUBLIC_BODY_BYTES } from "../server/http/MindooDBServerCore";
 import type { ExecutionContext, MindooCloudflareEnv } from "./types";
-import { contentLength, isBinaryEntriesRequest, peekUploadDbId } from "./uploadStream";
+import { contentLength, isBinaryEntriesRequest, peekUploadDbId } from "./entryStreams";
 
 const DIRECTORY_DB_ID = "directory";
 const JOIN_REQUESTS_DB_ID = "joinrequests";
