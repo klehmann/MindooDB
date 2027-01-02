@@ -19,7 +19,7 @@ import { BaseMindooTenant } from "../core/BaseMindooTenant";
 import { BaseMindooTenantDirectory } from "../core/BaseMindooTenantDirectory";
 import { NodeCryptoAdapter } from "../node/crypto/NodeCryptoAdapter";
 import { MindooDBServer } from "../node/server/MindooDBServer";
-import { StoreKind, USER_DIRECTORY_DB_ID, type MindooTenant, type PrivateUserId } from "../core/types";
+import { StoreKind, USER_DIRECTORY_DB_ID, type AdminRequest, type MindooTenant, type PrivateUserId } from "../core/types";
 import type { ServerConfig } from "../server/types";
 import { setSemanticTimeSourceForTesting } from "../core/utils/timeSource";
 import { aclAdminKeyDocIdForKey } from "../core/accesscontrol/adminKeys";
@@ -496,5 +496,106 @@ describe("delegated administrators (§6.13)", () => {
     // An entry a witness stamped inside the gap would be judged at its stamp: no admin then.
     expect(await t.karstenDirectory.isAdminAt(t.janeAdminPub, gapTime)).toBe(false);
     expect(await t.karstenDirectory.isAdminAt(t.janeAdminPub, Number.MAX_SAFE_INTEGER)).toBe(true);
+  });
+
+  test("an approval with an end date ends by itself, and the same key can become an administrator again", async () => {
+    const t = await setup();
+    const approve = async (validUntil: number) => {
+      const request = t.janeFactory.createAdminRequest(t.janeAdmin, { tenantId: t.tenantId, name: "Jane" }) as AdminRequest;
+      await (t.karsten as BaseMindooTenant).approveAdminRequest(request, {
+        adminSigningKey: t.rootKey,
+        adminPassword: PASSWORD,
+        validUntil,
+      });
+      await t.push(t.karsten, "directory", t.rootAuth);
+      await t.pull(t.jane, "directory");
+    };
+    await expect(approve(Date.now() - 1000)).rejects.toThrow(/validUntil/);
+
+    const firstEnd = Date.now() + 4000;
+    await approve(firstEnd);
+    expect((await t.janeDirectory.listAdminKeys())[0]).toMatchObject({ status: "ending", validUntil: firstEnd });
+    await t.janeWritesRule("first_time");
+    expect(policyRejections(await t.pushJaneDirectory())).toHaveLength(0);
+    await sleep(Math.max(0, firstEnd - Date.now()) + 300);
+    const gap = Date.now();
+    await expect(t.janeWritesRule("between")).rejects.toThrow(/Signing key pair mismatch/);
+    expect((await t.karstenDirectory.listAdminKeys())[0]).toMatchObject({ status: "ended" });
+
+    await sleep(50);
+    const secondEnd = Date.now() + 60_000;
+    await approve(secondEnd);
+    expect((await t.janeDirectory.listAdminKeys())[0]).toMatchObject({ status: "ending", validUntil: secondEnd });
+    await t.janeWritesRule("second_time");
+    expect(policyRejections(await t.pushJaneDirectory())).toHaveLength(0);
+    await t.syncKarstenDirectory();
+    expect(await t.ruleIds(t.karstenDirectory)).toEqual(expect.arrayContaining(["first_time", "second_time"]));
+    expect(await t.karstenDirectory.isAdminAt(t.janeAdminPub, gap)).toBe(false);
+  });
+
+  test.each([
+    ["with the same keys", true],
+    ["with new keys", false],
+  ])("somebody removed with a wipe can come back %s, also as an administrator", async (_how, sameKeys) => {
+    const t = await setup();
+    const notes = await openDb(t.karsten, "notes");
+    const note = await notes.createDocument();
+    await notes.changeDoc(note, (d) => {
+      d.getData().subject = "for members";
+    });
+    await t.push(t.karsten, "notes");
+    await t.deactivateJane(Date.now());
+    await t.karstenDirectory.revokeUser(t.janeUser.username, { requestDataWipe: true }, t.rootKey, PASSWORD);
+    await t.push(t.karsten, "directory", t.rootAuth);
+    await t.pull(t.jane, "directory");
+    expect(await t.jane.checkAndApplyRemoteWipe()).toBe(true);
+
+    // The device only kept its identity, or not even that.
+    const factory = new BaseMindooTenantFactory(new IsolatedInMemoryStoreFactory(), crypto);
+    let user = t.janeUser;
+    if (!sameKeys) {
+      user = await factory.createUserId(t.janeUser.username, PASSWORD);
+      await factory.ensureUserKeyPair(user, PASSWORD);
+    }
+    await t.karsten.approveJoinRequest(factory.createJoinRequest(user, { label: "Jane" }), {
+      adminSigningKey: t.rootKey,
+      adminPassword: PASSWORD,
+      label: "Jane",
+      serverUrl: baseUrl,
+    });
+    await t.push(t.karsten, "directory", t.rootAuth);
+    await t.push(t.karsten, USER_DIRECTORY_DB_ID);
+
+    const found = (await factory.discoverTenantsOnServer(baseUrl, { user, password: PASSWORD })).find((d) => d.tenantId === t.tenantId)!;
+    const { tenant: jane } = await factory.bootstrapTenantFromDelivery(found, { user, password: PASSWORD, serverUrl: baseUrl });
+    for (const db of ["directory", USER_DIRECTORY_DB_ID, "notes"]) await t.pull(jane, db);
+    expect(await jane.checkAndApplyRemoteWipe()).toBe(false);
+    // The device holds the User-Key again, and nothing more is written about it.
+    jane.noteUserDirectoryFetched!();
+    expect(await jane.reconcileUserKeys!()).toMatchObject({ state: "approved", missingKeys: [] });
+    const entries = async () => (await (await openDb(jane, USER_DIRECTORY_DB_ID)).getStore().getAllIds()).length;
+    const settled = await entries();
+    expect(await jane.reconcileUserKeys!()).toMatchObject({ state: "approved", missingKeys: [] });
+    expect(await entries()).toBe(settled);
+
+    const again = await openDb(jane, "notes");
+    expect((await again.getDocument(note.getId())).getData().subject).toBe("for members");
+
+    const admin = sameKeys ? t.janeAdmin : await factory.createUserId(t.janeAdmin.username, PASSWORD);
+    await (t.karsten as BaseMindooTenant).approveAdminRequest(
+      factory.createAdminRequest(admin, { tenantId: t.tenantId, name: "Jane" }) as AdminRequest,
+      { adminSigningKey: t.rootKey, adminPassword: PASSWORD },
+    );
+    await t.push(t.karsten, "directory", t.rootAuth);
+    await t.pull(jane, "directory");
+    const directory = (await jane.openDirectory()) as BaseMindooTenantDirectory;
+    await directory.createAccessRule!(
+      { ruleId: "back_again", type: "doc_read", dbid: "main", action: "allow", users_hashes: ["$everyone"] },
+      admin.userSigningKeyPair.privateKey,
+      PASSWORD,
+    );
+    expect(policyRejections(await t.push(jane, "directory"))).toHaveLength(0);
+    await t.syncKarstenDirectory();
+    expect(await t.ruleIds(t.karstenDirectory)).toContain("back_again");
   });
 });

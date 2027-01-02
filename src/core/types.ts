@@ -567,6 +567,8 @@ export interface ApproveAdminRequestOptions {
   label?: string;
   /** Witness time (ms) the admin key becomes effective, if later than the approval. */
   validFrom?: number;
+  /** Witness time (ms) the admin key ends by itself. The same key can be approved again afterwards. */
+  validUntil?: number;
   serverUrl?: string;
   tenantLabel?: string;
   /** "uri" returns a mdb://admin-response/... string. */
@@ -1565,6 +1567,8 @@ export interface MindooTenant {
    * added knowingly (docs/userkeys.md §13.4).
    */
   giveAdminKeyPart?(docId: string, secret: string, deviceFingerprint: string): Promise<void>;
+  /** Publish the part this device already has of a secret kept with `shareAdminKey({ keepSecret: true })`. */
+  saveOwnAdminKeyPart?(docId: string, part: import("./recovery/adminKeyParts").AdminKeyPart): Promise<void>;
   /** This device's part, or `null`. */
   getOwnAdminKeyPart?(docId: string): Promise<import("./recovery/adminKeyParts").AdminKeyPart | null>;
   /** The secret from this device's part and another one, checked against the identity. */
@@ -4267,7 +4271,7 @@ export interface MindooTenantDirectory {
    * `tenantsetup.administrators`. Re-adding a deactivated key reactivates it
    * from the witness time of this write on.
    *
-   * @param admin The admin device: its public keys, the admin's name, an optional device label and an optional later start.
+   * @param admin The admin device: its public keys, the admin's name, an optional device label, an optional later start and an optional end.
    * @param administrationPrivateKey The ROOT administration private key.
    * @param administrationPrivateKeyPassword Its password.
    */
@@ -4278,6 +4282,7 @@ export interface MindooTenantDirectory {
       name: string;
       label?: string;
       validFrom?: number;
+      validUntil?: number;
     },
     administrationPrivateKey: EncryptedPrivateKey,
     administrationPrivateKeyPassword: string,

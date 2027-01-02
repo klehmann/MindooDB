@@ -236,6 +236,43 @@ describe("an administrator key on several devices of one person", () => {
     expect(await tablet.tenant.openSharedAdminKey!(shared.docId, parts[0]!)).toBe(shared.secret);
   });
 
+  test("a secret that was split before (Haven) is kept, each device adds its own part", async () => {
+    const { crypto, adminUser, adminPassword } = fixture;
+    await expect(phone.tenant.shareAdminKey!({ admin: adminUser, adminPassword, keepSecret: true })).rejects.toMatchObject({
+      code: "wrong-secret",
+    });
+    const first = await share(phone);
+    const [onPhone, onTablet, onPaper] = await makeAdminKeyParts(crypto, first.secret, [1, 77, 250]);
+    const kept = await phone.tenant.shareAdminKey!({
+      admin: first.admin,
+      adminPassword: first.secret,
+      keepSecret: true,
+      devices: [],
+    });
+    expect([kept.secret, kept.emergencyCode, kept.holders]).toEqual([first.secret, first.emergencyCode, []]);
+    expect(kept.admin.userSigningKeyPair).toEqual(first.admin.userSigningKeyPair);
+    await phone.tenant.saveOwnAdminKeyPart!(kept.docId, onPhone!);
+    await sync();
+    await tablet.tenant.saveOwnAdminKeyPart!(kept.docId, onTablet!);
+    await sync();
+    // It has one already: a second one would open the key with this device alone.
+    await tablet.tenant.saveOwnAdminKeyPart!(kept.docId, onPaper!);
+    await phone.tenant.giveAdminKeyPart!(kept.docId, kept.secret, (await phone.tenant.listAdminKeyPartHolders!(kept.docId))[1]!.fingerprint);
+    expect(await tablet.tenant.getOwnAdminKeyPart!(kept.docId)).toEqual(onTablet);
+    expect((await tablet.tenant.listAdminKeyPartHolders!(kept.docId)).map((h) => [h.label, h.x]).sort()).toEqual([
+      ["phone", 1],
+      ["tablet", 77],
+    ]);
+
+    const asked = await tablet.tenant.requestAdminKeyPart!(kept.docId, "Let Ben in");
+    await sync();
+    await phone.tenant.answerAdminKeyPartRequest!(asked.id, true);
+    await sync();
+    const answer = await tablet.tenant.readAdminKeyPartAnswer!(asked);
+    if (answer.state !== "allowed") throw new Error(answer.state);
+    expect(await tablet.tenant.openSharedAdminKey!(kept.docId, answer.part)).toBe(first.secret);
+  });
+
   test("a request nobody answers expires", async () => {
     const { docId } = await share(phone);
     await sync();

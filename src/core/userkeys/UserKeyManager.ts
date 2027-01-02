@@ -1149,7 +1149,7 @@ export class UserKeyManager {
     signingKeyPair: { publicKey: string; privateKey: import("../types").EncryptedPrivateKey };
     signingKeyPassword: string;
   }): Promise<MindooDoc> {
-    const binding = await this.mintBindingForUsername(input.username);
+    const binding = await this.mintBindingForUsername(input.username, undefined, true);
     if (!binding) {
       throw new Error(`Cannot create user key: no grant for "${input.username}"`);
     }
@@ -2090,6 +2090,36 @@ export class UserKeyManager {
     });
   }
 
+  /**
+   * For approving a join request: deletes the person's published User-Key if it
+   * is not the joining device's and no other device of theirs is left that could
+   * hand it over. Otherwise the keys of the tenant would be wrapped for a key
+   * nobody has, and the person would join without being able to read anything.
+   * What was sealed for the old key stays unreadable for them either way.
+   */
+  async dropUserKeysNobodyHolds(input: {
+    username: string;
+    joining: { signingPublicKey: string; userPublicKey: string };
+    signingKeyPair: SigningKeyPair;
+    signingKeyPassword: string;
+  }): Promise<void> {
+    const directory = await this.directory();
+    const same = (pem: string) => pem.replace(/\s+/g, "") === input.joining.userPublicKey.replace(/\s+/g, "");
+    let previous: string | null = null;
+    for (;;) {
+      const published = await this.resolvePublishedUserKeyDocument(input.username);
+      if (!published || published.doc.getId() === previous) return;
+      const epoch = currentUserKeyEpoch(published.payload);
+      if (epoch && same(published.payload.userKeys[epoch].publicKey)) return;
+      if (previous === null && (await directory.hasOtherActiveDevice(input.username, input.joining.signingPublicKey))) {
+        return;
+      }
+      previous = published.doc.getId();
+      console.info("[userkeys] replacing a User-Key that no device holds any more", { docId: previous });
+      await this.deletePublishedUserKeyFor(input);
+    }
+  }
+
   async publishedUserKeyFor(username: string): Promise<{
     publicKey: string;
     fingerprint: string;
@@ -2265,6 +2295,13 @@ export class UserKeyManager {
       }
     }
     if (revokedFps.size === 0) return;
+    // A device that was let in again is active on a newer grant.
+    for (const device of await this.devicesForWrapping(username)) {
+      if (device.wipeRequested) continue;
+      revokedFps.delete(
+        await fingerprintEncryptionPublicKey(device.encryptionPublicKey, crypto.getSubtle()),
+      );
+    }
     let changed = false;
     const userKeys: UserKeyDocumentPayload["userKeys"] = {};
     // Write back every stored generation, also those that do not count.
@@ -2304,10 +2341,18 @@ export class UserKeyManager {
   private async mintBindingForUsername(
     username: string,
     signingPublicKey?: string,
+    skipDeleted = false,
   ): Promise<{ grantDocId: string; usernameHash: string; usernameHashVersion: number } | null> {
     const directory = await this.directory();
-    const grants = await directory.findGrantAccessDocuments(username);
+    let grants = await directory.findGrantAccessDocuments(username);
     if (grants.length === 0) return null;
+    if (skipDeleted && grants.length > 1) {
+      // The document of an earlier grant may have been deleted; its id cannot be used again.
+      const db = await this.openUserDirectory();
+      const deleted = new Set(await db.getDeletedDocumentIds());
+      const free = grants.filter((grant) => !deleted.has(userKeyDocumentId(grant.getId())));
+      if (free.length > 0) grants = free;
+    }
     let signerHash: string | null = null;
     if (signingPublicKey && typeof directory.resolveUsernameHashForSigningKey === "function") {
       signerHash = await directory.resolveUsernameHashForSigningKey(
