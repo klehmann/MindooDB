@@ -1,6 +1,7 @@
 // Import platform-appropriate Automerge implementation
 // React Native: native Rust (react-native-automerge-generated)
 // Browser/Node.js: WASM (@automerge/automerge/slim)
+import { isAtomicDirectoryField, withAtomicStrings } from "./accesscontrol/atomicFields";
 import { MindooFilingStore, type FilingStoreOptions } from "./filing/MindooFilingStore";
 import type { FilingIndex } from "./filing/FilingIndex";
 import { Automerge } from "./automerge-adapter";
@@ -8416,7 +8417,7 @@ export class BaseMindooDB implements MindooDB {
     const initialValueEntries = options.initialValues
       ? Object.entries(options.initialValues)
           .filter(([k, v]) => !k.startsWith("_") && v !== undefined)
-          .map(([k, v]): [string, unknown] => [k, this.hydrateTypedValues(v)])
+          .map(([k, v]): [string, unknown] => [k, this.hydrateTypedValues(this.forField([k], v))])
       : [];
     const hasInitialValues = initialValueEntries.length > 0;
 
@@ -8843,7 +8844,7 @@ export class BaseMindooDB implements MindooDB {
     const initialValueEntries = options.initialValues
       ? Object.entries(options.initialValues)
           .filter(([k, v]) => !k.startsWith("_") && v !== undefined)
-          .map(([k, v]): [string, unknown] => [k, this.hydrateTypedValues(v)])
+          .map(([k, v]): [string, unknown] => [k, this.hydrateTypedValues(this.forField([k], v))])
       : [];
 
     const signerPublicKey = await this.resolveSignerPublicKey(
@@ -15092,7 +15093,7 @@ export class BaseMindooDB implements MindooDB {
       }
       if (op.kind === "splice") {
         const list = containerAt(op.path) as unknown[];
-        const values = this.hydrateTypedValues(op.items) as unknown[];
+        const values = this.hydrateTypedValues(this.forField(op.path, op.items)) as unknown[];
         list.splice(op.index, op.deleteCount, ...(this.withoutNestedFloats(values) as unknown[]));
         values.forEach((value, offset) => {
           if (value instanceof Automerge.Float64) list[op.index + offset] = new Automerge.Float64(value.value);
@@ -15293,6 +15294,12 @@ export class BaseMindooDB implements MindooDB {
    * CRDT scalars, dates or bytes pass through. Throws for malformed tags, so
    * it doubles as validation.
    */
+  /** What to write at `path`: hashes and encrypted values of the directory are atomic strings. */
+  private forField(path: ReadonlyArray<string | number>, value: unknown): unknown {
+    const isAtomic = this.store.getId() === DIRECTORY_DB_ID && isAtomicDirectoryField(String(path[0]));
+    return isAtomic ? withAtomicStrings(value) : value;
+  }
+
   /**
    * Assigns a hydrated value to an Automerge container. Automerge turns a
    * Float64 nested in an assigned object or list into a map, so those leaves
@@ -15314,6 +15321,7 @@ export class BaseMindooDB implements MindooDB {
     path: Array<string | number>,
     raw: unknown,
   ): void {
+    raw = this.forField(path, raw);
     const current = parent?.[key];
     const textValue =
       typeof raw === "string"
@@ -15721,7 +15729,9 @@ export class BaseMindooDB implements MindooDB {
     }
     for (const operation of patch.listInsert ?? []) {
       const list = this.ensureJsonListAtPath(automergeDoc, operation.path);
-      const values = this.hydrateTypedValues(structuredClone(operation.values)) as unknown[];
+      const values = this.hydrateTypedValues(
+        this.forField(operation.path, structuredClone(operation.values)),
+      ) as unknown[];
       list.splice(operation.index, 0, ...(this.withoutNestedFloats(values) as unknown[]));
       values.forEach((value, offset) => {
         if (value instanceof Automerge.Float64) list[operation.index + offset] = new Automerge.Float64(value.value);
