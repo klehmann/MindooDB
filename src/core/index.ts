@@ -625,6 +625,13 @@ export {
   NetworkErrorType,
   NetworkError,
 } from "./appendonlystores/network/types";
+export * from "./fetchkeys";
+export {
+  fetchInBackground,
+  openStoreWithFetchKey,
+  type BackgroundFetchResult,
+  type BackgroundFetchTarget,
+} from "../appendonlystores/network/fetchInBackground";
 export { ClientNetworkContentAddressedStore } from "../appendonlystores/network/ClientNetworkContentAddressedStore";
 export { ServerNetworkContentAddressedStore } from "../appendonlystores/network/ServerNetworkContentAddressedStore";
 export { HttpTransport } from "../appendonlystores/network/HttpTransport";

@@ -204,6 +204,32 @@ Notes:
 - This should be used only for fallback/dev scenarios.
 - Native crypto path should keep the stronger default whenever possible.
 
+## Fetching in the Background
+
+iOS and Android wake an app up now and then, but nobody has entered the password at that moment. A **fetch key** lets the app bring new entries to the device anyway. They stay encrypted until the app is open again, and the key can neither write nor decrypt anything.
+
+```typescript
+import { fetchInBackground, StoreKind } from 'mindoodb';
+
+// While the app is open: make the key once, and extend it each time.
+const key = await tenant.createFetchKey({ renew: savedKey });
+await secureStorage.set('fetch-key', JSON.stringify(key));
+
+// In the background task: no tenant, no password.
+const key = JSON.parse(await secureStorage.get('fetch-key'));
+const { received, complete } = await fetchInBackground(cryptoAdapter, serverUrl, key, [
+  { dbId: 'directory', target: storeFactory.createStore('directory').docStore },
+  { dbId: 'notes', target: storeFactory.createStore('notes').docStore },
+]);
+```
+
+- Give it the stores the app opens later. An open database learns of new entries with `db.syncStoreChanges()`.
+- Keep the key in the iOS Keychain with `AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY`, or encrypted with a key of the Android Keystore. Whoever has it can fetch encrypted entries and their metadata until it expires (30 days, at most 90).
+- Pass an `AbortSignal` that ends the run before the system does. With `cursors`, the next run goes on where this one stopped.
+- An error of the type `USER_REVOKED` means that the key has expired or the device was removed. Delete the key; the app says more when it is opened.
+
+See [the protocol](./network-sync-protocol.md), section 5.5.1.
+
 ## Usage Example
 
 Here's a complete example creating an encrypted document database:

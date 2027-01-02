@@ -13,7 +13,7 @@
  * `mindoodb/cloudflare` from there instead — the path a deployment takes.
  */
 
-import { spawn, type ChildProcess } from "child_process";
+import { execFileSync, spawn, type ChildProcess } from "child_process";
 import { randomBytes } from "crypto";
 import fs from "fs";
 import net from "net";
@@ -46,6 +46,13 @@ async function freePort(): Promise<number> {
 
 export interface RunningWorker {
   baseUrl: string;
+  /** Port of the V8 inspector (memory measurements). */
+  inspectorPort: number;
+  /**
+   * The Worker without wrangler's proxy, which takes in answers faster than a
+   * slow client does and so hides what they hold in the Worker (needs lsof).
+   */
+  directUrl(): Promise<string>;
   /** Fire the cron trigger once (as Cloudflare does every minute). */
   triggerCron(): Promise<void>;
   stop(): Promise<void>;
@@ -112,6 +119,7 @@ export async function startCloudflareWorker(options: {
   );
 
   const port = await freePort();
+  const inspectorPort = await freePort();
   let output = "";
   const child: ChildProcess = spawn(
     wrangler,
@@ -123,6 +131,8 @@ export async function startCloudflareWorker(options: {
       "127.0.0.1",
       "--port",
       String(port),
+      "--inspector-port",
+      String(inspectorPort),
       "--show-interactive-dev-session=false",
     ],
     { cwd: dir, env: { ...process.env, WRANGLER_SEND_METRICS: "false" }, stdio: ["ignore", "pipe", "pipe"] },
@@ -141,6 +151,29 @@ export async function startCloudflareWorker(options: {
 
   return {
     baseUrl: `http://127.0.0.1:${port}`,
+    inspectorPort,
+    directUrl: async () => {
+      const run = (command: string, args: string[]) => {
+        try {
+          return execFileSync(command, args, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+        } catch {
+          return "";
+        }
+      };
+      const processes = run("ps", ["-axo", "pid=,ppid="]).trim().split("\n").map((line) => line.trim().split(/\s+/));
+      const pids = [String(child.pid)];
+      for (const pid of pids) pids.push(...processes.filter(([, parent]) => parent === pid).map(([own]) => own));
+      const listening = run("lsof", ["-nP", "-a", "-p", pids.join(","), "-iTCP", "-sTCP:LISTEN", "-Fn"]);
+      const ports = new Set([...listening.matchAll(/127\.0\.0\.1:(\d+)/g)].map((match) => Number(match[1])));
+      ports.delete(port);
+      ports.delete(inspectorPort);
+      for (const candidate of ports) {
+        const url = `http://127.0.0.1:${candidate}`;
+        const response = await fetch(`${url}/health`, { signal: AbortSignal.timeout(2000) }).catch(() => null);
+        if (response?.ok) return url;
+      }
+      throw new Error("The Worker's own port was not found");
+    },
     triggerCron: async () => {
       const response = await fetch(`http://127.0.0.1:${port}/__scheduled?cron=*+*+*+*+*`);
       if (!response.ok) throw new Error(`Cron trigger failed: HTTP ${response.status}`);

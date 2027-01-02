@@ -1578,8 +1578,9 @@ export interface KeyDistributionRequest {
 /**
  * Read-side projection of a {@link KeyDistributionDoc} for list/edit UIs. Raw
  * hashes + wrapped material are surfaced so an editor can preserve devices it
- * cannot re-wrap; `*Usernames` are the decrypted display arrays (null when the
- * tenant default key is not held, i.e. the blob is unreadable).
+ * cannot re-wrap; `*Usernames` are the names behind those hashes (null when the
+ * blob is unreadable, e.g. without the tenant default key, and the grants do not
+ * name everybody either).
  */
 export interface KeyDistributionView {
   keyId: string;

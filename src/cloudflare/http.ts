@@ -213,6 +213,8 @@ export interface ParseRequestOptions {
   jsonBodyLimitBytes: number | null;
   /** Body bytes the Worker already read (to route by `dbId`). */
   body?: Uint8Array;
+  /** Leave the body unread; the caller takes it from the stream. */
+  bodyStaysInStream?: boolean;
 }
 
 /**
@@ -238,7 +240,7 @@ export async function toServerRequest(
   let rawBody: Uint8Array | undefined;
   let jsonBodyBytes: number | undefined;
   const kind = parseBodyLimit(request.headers.get("content-type"));
-  if (kind !== "none" && request.method !== "GET" && request.method !== "HEAD") {
+  if (!options.bodyStaysInStream && kind !== "none" && request.method !== "GET" && request.method !== "HEAD") {
     const bytes = options.body ?? new Uint8Array(await request.arrayBuffer());
     if (options.jsonBodyLimitBytes !== null && bytes.byteLength > options.jsonBodyLimitBytes) {
       return jsonResponse(413, { error: "Request body too large" });

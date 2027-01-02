@@ -9,6 +9,7 @@ import type {
 import { NetworkError, NetworkErrorType } from "./types";
 import { Logger, MindooLogger, getDefaultLogLevel } from "../../logging";
 import { guestDeviceRenewalBytes } from "../../guestTickets";
+import { asFetchKeyCertificate, refuseFetchKeyCertificate, type FetchKeyCertificate } from "../../fetchkeys/FetchKeyCertificate";
 
 /**
  * Sign-in of guest ticket keys (docs/accesscontrol.md §6.14), supplied by the
@@ -176,8 +177,11 @@ export class AuthenticationService {
    */
   async generateChallenge(
     username?: string,
-    options?: { signingPublicKey?: string },
+    options?: { signingPublicKey?: string; fetchKey?: unknown },
   ): Promise<string> {
+    if (options?.fetchKey !== undefined) {
+      return this.generateChallengeForFetchKey(options.fetchKey);
+    }
     const signingPublicKey = options?.signingPublicKey;
     if (username) {
       return this.generateChallengeForUsername(username, signingPublicKey);
@@ -331,12 +335,65 @@ export class AuthenticationService {
     );
   }
 
+  /**
+   * Challenge for a fetch key (docs/network-sync-protocol.md §5.5.1): the
+   * device that signed the certificate has to have access right now.
+   */
+  private async generateChallengeForFetchKey(sent: unknown): Promise<string> {
+    const refused = (why: string) => new NetworkError(NetworkErrorType.USER_REVOKED, `Fetch key refused: ${why}`);
+    const fetchKey = asFetchKeyCertificate(sent);
+    if (!fetchKey) throw refused("the certificate is malformed");
+    const why = await refuseFetchKeyCertificate(this.cryptoAdapter, fetchKey, this.tenantId);
+    if (why) throw refused(why);
+    if (!(await this.activeDeviceKey(fetchKey.deviceSigningPublicKey))) {
+      throw refused("its device has no access on this server");
+    }
+    return this.storeChallenge({ fetchKey });
+  }
+
+  /**
+   * The PEM of a device key as the directory has it, or null if the device is
+   * not granted or has to be wiped. It learns of the latter with its own key.
+   */
+  private async activeDeviceKey(signingPublicKey: string): Promise<string | null> {
+    if (typeof this.directory.getUserBySigningPublicKey !== "function") return null;
+    const lookup = await this.directory.getUserBySigningPublicKey(signingPublicKey);
+    if (!lookup) return null;
+    const needle = this.normalizeSigningPublicKey(signingPublicKey);
+    const isIt = (pem: string) => this.normalizeSigningPublicKey(pem) === needle;
+    const universe = await this.getSigningKeyUniverse(lookup.username);
+    return universe.wipeRequested.some(isIt) ? null : (universe.active.find(isIt) ?? null);
+  }
+
+  private async authenticateFetchKey(
+    challenge: string,
+    signature: Uint8Array,
+    fetchKey: FetchKeyCertificate,
+  ): Promise<AuthResult> {
+    if (!(await this.verifySignature(challenge, signature, fetchKey.signingPublicKey))) {
+      return { success: false, error: "Invalid signature" };
+    }
+    const deviceSigningKey = await this.activeDeviceKey(fetchKey.deviceSigningPublicKey);
+    const remainingMs = fetchKey.expiresAt - Date.now();
+    if (!deviceSigningKey || remainingMs <= 0) {
+      return { success: false, error: "Fetch key refused: it has expired or its device has no access" };
+    }
+    const token = await this.generateToken(deviceSigningKey, {
+      deviceSigningKey,
+      fetchEncryptionPublicKey: fetchKey.encryptionPublicKey,
+      expirationMs: Math.min(this.tokenExpirationMs, remainingMs),
+    });
+    this.logger.info("Authentication successful with a fetch key");
+    return { success: true, token };
+  }
+
   /** Persist a fresh challenge and return its string. */
   private storeChallenge(fields: {
     username?: string;
     signingPublicKey?: string;
     guest?: boolean;
     guestAdmission?: boolean;
+    fetchKey?: FetchKeyCertificate;
   }): string {
     const challenge = issueAuthChallenge();
     const now = Date.now();
@@ -350,6 +407,7 @@ export class AuthenticationService {
     if (fields.signingPublicKey) authChallenge.signingPublicKey = fields.signingPublicKey;
     if (fields.guest) authChallenge.guest = true;
     if (fields.guestAdmission) authChallenge.guestAdmission = true;
+    if (fields.fetchKey) authChallenge.fetchKey = fields.fetchKey;
     this.challenges.set(challenge, authChallenge);
     this.cleanupExpiredChallenges();
     this.evictChallengesOverCap();
@@ -402,6 +460,9 @@ export class AuthenticationService {
     // Mark challenge as used (single-use)
     authChallenge.used = true;
 
+    if (authChallenge.fetchKey) {
+      return this.authenticateFetchKey(challenge, signature, authChallenge.fetchKey);
+    }
     if (authChallenge.guest && authChallenge.signingPublicKey) {
       return this.authenticateGuest(challenge, signature, authChallenge.signingPublicKey, guest);
     }
@@ -664,12 +725,6 @@ export class AuthenticationService {
   }
 
   /**
-   * Validate a JWT token.
-   * 
-   * @param token The JWT token to validate
-   * @returns The token payload if valid, null otherwise
-   */
-  /**
    * The payload of a token this service issued and that has not expired,
    * without asking the directory whether the user or device is still
    * granted. For deciding *who* is calling (e.g. a rate-limit bucket) where
@@ -693,14 +748,28 @@ export class AuthenticationService {
    * expired. For checking the access of an event stream that is already open
    * and may outlast its token: {@link validateToken} still decides whether the
    * device is granted. Only for use inside the server, never hand it out.
-   * Null for a token this service did not issue.
+   * Null for a token this service did not issue, and for a fetch key's, which
+   * opens no stream.
    */
   async renewForOpenStream(token: string): Promise<string | null> {
     const payload = await this.verifyToken(token);
-    return payload && payload.tenantId === this.tenantId ? this.generateToken(payload.sub, payload) : null;
+    if (!payload || payload.tenantId !== this.tenantId || payload.fetchEncryptionPublicKey) return null;
+    return this.generateToken(payload.sub, payload);
   }
 
-  async validateToken(token: string): Promise<NetworkAuthTokenPayload | null> {
+  /**
+   * Validate a JWT token.
+   *
+   * @param token The JWT token to validate
+   * @param options.allowFetchKey Whether the operation only reads entries, so
+   *   that a fetch key may do it (docs/network-sync-protocol.md §5.5.1). Left
+   *   out, the token of a fetch key is as good as none.
+   * @returns The token payload if valid, null otherwise
+   */
+  async validateToken(
+    token: string,
+    options?: { allowFetchKey?: boolean },
+  ): Promise<NetworkAuthTokenPayload | null> {
     this.logger.debug(`Validating token`);
     
     try {
@@ -718,6 +787,11 @@ export class AuthenticationService {
         return null;
       }
       
+      if (payload.fetchEncryptionPublicKey && !options?.allowFetchKey) {
+        this.logger.debug(`A fetch key may only read`);
+        return null;
+      }
+
       // Guest ticket token (§6.14): good while the ticket is valid and not locked.
       if (payload.guestTicketId) {
         if (!this.guestTickets || !payload.deviceSigningKey) return null;
@@ -754,6 +828,7 @@ export class AuthenticationService {
           // instead of letting the device sync normally until it expires (§6.5).
           if (universe.wipeRequested.includes(deviceKey)) {
             this.logger.debug(`Device key targeted for remote wipe: ${payload.sub}`);
+            if (payload.fetchEncryptionPublicKey) return null;
             return { ...payload, wipe: true };
           }
           const keyInactive = !universe.active.includes(deviceKey);
@@ -829,6 +904,7 @@ export class AuthenticationService {
       guestTicketId?: string;
       guestEncryptionPublicKey?: string;
       guestAdmissionId?: string;
+      fetchEncryptionPublicKey?: string;
       expirationMs?: number;
     },
   ): Promise<string> {
@@ -846,6 +922,7 @@ export class AuthenticationService {
     if (options?.guestTicketId) payload.guestTicketId = options.guestTicketId;
     if (options?.guestEncryptionPublicKey) payload.guestEncryptionPublicKey = options.guestEncryptionPublicKey;
     if (options?.guestAdmissionId) payload.guestAdmissionId = options.guestAdmissionId;
+    if (options?.fetchEncryptionPublicKey) payload.fetchEncryptionPublicKey = options.fetchEncryptionPublicKey;
     
     // Create JWT header and payload
     const header = { alg: "HS256", typ: "JWT" };

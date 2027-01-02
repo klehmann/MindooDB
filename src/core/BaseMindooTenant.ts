@@ -117,6 +117,7 @@ import { signingKeysEqual } from "./accesscontrol/DirectoryStateNode";
 import { extractActiveKeyPairs } from "./accesscontrol/grantKeys";
 import * as shares from "./personalShares";
 import * as teamShares from "./teamShares";
+import { createFetchKey, type CreateFetchKeyOptions, type FetchKey } from "./fetchkeys/FetchKey";
 import { namedExport } from "./utils/dynamicImportInterop";
 
 /**
@@ -1789,6 +1790,18 @@ export class BaseMindooTenant implements MindooTenant {
     return this.signPayload(bytes);
   }
 
+  async createFetchKey(options?: CreateFetchKeyOptions): Promise<FetchKey> {
+    return createFetchKey(
+      this.cryptoAdapter,
+      {
+        tenantId: this.tenantId,
+        signingPublicKey: this.currentUser.userSigningKeyPair.publicKey as string,
+        signingKey: await this.getDecryptedSigningKey(),
+      },
+      options,
+    );
+  }
+
   /**
    * Verify a domain-separated statement signature against a specific public key.
    *
@@ -3322,6 +3335,20 @@ export class BaseMindooTenant implements MindooTenant {
   // ==================== Convenience Methods ====================
 
   /**
+   * Whoever approves another device of their own needs a published User-Key first.
+   * Otherwise the request's key would be published as theirs and `default` wrapped
+   * for it, until this device replaces it with its own: then no device could open
+   * that wrap any more. Before the new device is on the grant, so that it only gets
+   * the User-Key through the approval.
+   */
+  private async publishOwnUserKeyBeforeApproving(username: string): Promise<void> {
+    if (!usernamesEqual((await this.getCurrentUserId()).username, username)) return;
+    await this.openDB(USER_DIRECTORY_DB_ID);
+    if (await this.userKeys.resolveOwnUserKeyDocument()) return;
+    await this.userKeys.reconcile({ allowSelfCreate: true });
+  }
+
+  /**
    * Approve a join request and produce a join response.
    */
   async approveJoinRequest(joinRequest: JoinRequest | string, options: ApproveJoinRequestOptions & { format: "uri" }): Promise<string>;
@@ -3384,6 +3411,7 @@ export class BaseMindooTenant implements MindooTenant {
     const userPublicKey =
       typeof request.userPublicKey === "string" ? request.userPublicKey.trim() : "";
     if (userPublicKey) {
+      await this.publishOwnUserKeyBeforeApproving(username);
       // Somebody who lost or wiped every device comes back with new keys.
       await this.userKeys.dropUserKeysNobodyHolds({
         username,

@@ -1,3 +1,4 @@
+import type { FetchKeyCertificate } from "../../fetchkeys/FetchKeyCertificate";
 import type { StoreEntryMetadata } from "../../types";
 
 /**
@@ -195,6 +196,14 @@ export interface NetworkAuthTokenPayload {
    * live sub-channels of the admission's database while the admission holds.
    */
   guestAdmissionId?: string;
+
+  /**
+   * Set when a fetch key signed in for the device in {@link deviceSigningKey}
+   * (docs/network-sync-protocol.md §5.5.1): the key's RSA-OAEP public key (SPKI
+   * PEM), which entries are wrapped to. Such a token only reads, see
+   * `AuthenticationService.validateToken`.
+   */
+  fetchEncryptionPublicKey?: string;
 }
 
 /**
@@ -226,6 +235,9 @@ export interface AuthChallenge {
 
   /** Issued for an admitted guest's key (§6.15): no PIN, the admission is the proof. */
   guestAdmission?: boolean;
+
+  /** Issued for a fetch key whose certificate was checked (docs/network-sync-protocol.md §5.5.1). */
+  fetchKey?: FetchKeyCertificate;
 
   /**
    * Timestamp when the challenge was created (Unix epoch milliseconds)
@@ -352,6 +364,11 @@ export interface NetworkSyncCapabilities {
    * legacy per-entry-RSA format remains the default.
    */
   supportsSessionKeyWrap?: boolean;
+  /**
+   * A device may sign in with a fetch key, which only reads
+   * (docs/network-sync-protocol.md §5.5.1).
+   */
+  supportsFetchKeys?: boolean;
   /**
    * `getEntries`/`putEntries` support the length-prefixed
    * `application/octet-stream` binary framing (sync-v5, phase 3), which

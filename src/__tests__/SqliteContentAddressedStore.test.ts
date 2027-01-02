@@ -105,6 +105,64 @@ describe("SqliteContentAddressedStore", () => {
     expect(meta?.receiptOrder).toBeGreaterThan(1);
   });
 
+  describe("the number of entries in the store head", () => {
+    const backend = () => {
+      const created = createMemorySqliteBackend();
+      return { created, counted: jest.spyOn(created, "countEntries") };
+    };
+    const open = (on: ReturnType<typeof createMemorySqliteBackend>) =>
+      new SqliteContentAddressedStore("counted", StoreKind.docs, on);
+    const entry = (n: number) => createTestEntry(`doc${n}`, `id${n}`, `c${n}`);
+    const count = async (of: SqliteContentAddressedStore) => (await of.getStoreHead()).entryCount;
+
+    test("is kept with every change and read after a restart without counting", async () => {
+      const { created, counted } = backend();
+      const first = open(created);
+      await first.putEntries([entry(1), entry(2), entry(2), entry(3)]);
+      await first.putEntries([entry(3), entry(4)]);
+      await first.putEntries([entry(4)]);
+      expect(await count(first)).toBe(4);
+      await first.applyWitnessReceipts([
+        { ...(await first.getEntryMetadata("id1"))!, receivedAt: 99, receivedByPublicKey: "server" },
+      ]);
+      await Promise.all([first.putEntries([entry(5)]), first.putEntries([entry(5), entry(6)])]);
+      expect(await first.deleteEntriesById(["id1", "id1", "unknown"])).toBe(1);
+      await first.purgeDocHistory("doc2");
+      expect(await count(first)).toBe(4);
+
+      counted.mockClear();
+      const second = open(created);
+      expect(await count(second)).toBe(4);
+      await second.putEntries([entry(7)]);
+      expect(await count(second)).toBe(5);
+      expect(counted).not.toHaveBeenCalled();
+
+      await second.clearAllLocalData();
+      expect(await count(second)).toBe(0);
+      await second.putEntries([entry(1)]);
+      expect(await count(open(created))).toBe(1);
+      expect(counted).not.toHaveBeenCalled();
+    });
+
+    test("is counted once where it is missing or a version without it wrote since", async () => {
+      const { created, counted } = backend();
+      await open(created).putEntries([entry(1), entry(2)]);
+      const read = created.getMeta;
+      const write = created.setMeta;
+      created.getMeta = async (key) => (key === "entryCount" ? null : read(key));
+      created.setMeta = async (key, value) => (key === "entryCount" ? undefined : write(key, value));
+      await open(created).putEntries([entry(3)]);
+      created.getMeta = read;
+      created.setMeta = write;
+
+      counted.mockClear();
+      const store = open(created);
+      expect(await Promise.all([count(store), count(store)])).toEqual([3, 3]);
+      expect(await count(open(created))).toBe(3);
+      expect(counted).toHaveBeenCalledTimes(1);
+    });
+  });
+
   test("factory creates isolated doc and attachment stores", async () => {
     const factory = new SqliteContentAddressedStoreFactory();
     const { docStore, attachmentStore } = factory.createStore("db-a");

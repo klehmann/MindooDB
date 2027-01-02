@@ -1048,7 +1048,7 @@ The server includes the following hardening measures:
 - **CORS** -- allows the built-in Haven origins by default (see `MINDOODB_CORS_ORIGIN`). Set `MINDOODB_CORS_ORIGIN` to a comma-separated allowlist to replace them, or to `none` to turn CORS off.
 - **Constant-time key comparison** -- tenant creation API keys are compared using `crypto.timingSafeEqual()` where applicable.
 - **Error sanitization** -- internal errors never leak file paths or stack traces to clients. Only known auth/validation errors return specific messages.
-- **Request size limits** -- JSON body limited to 5MB. Array sizes capped (100k IDs, 10k entries for putEntries).
+- **Request size limits** -- JSON body limited to 5MB, and to 64KB on the endpoints that need no sign-in; other endpoints check the token before they read the body. Array sizes capped (100k IDs, 10k entries for putEntries).
 - **Connection timeouts** -- idle connections are closed after 30 seconds.
 - **Container confinement** -- the Docker setup runs the server as a non-root user on a read-only filesystem, without Linux capabilities and with `no-new-privileges`. See [Container hardening](#container-hardening) and, for multi-organisation hosts, [Sandboxed runtime (gVisor)](#sandboxed-runtime-gvisor).
 - **Optional `/system/*` IP allowlist** — set `MINDOODB_ADMIN_ALLOWED_IPS` to a comma-separated list of IPs or IPv4/IPv6 CIDRs (e.g., `127.0.0.1,::1,10.0.0.0/8,2001:db8::/32`) to restrict which client addresses may call **any** `/system/*` route (including auth). If unset or `*`, there is no IP restriction at this layer. IPv4-mapped IPv6 (`::ffff:127.0.0.1`) is normalized. Behind a reverse proxy, set `MINDOODB_TRUST_PROXY` so `req.ip` is accurate.

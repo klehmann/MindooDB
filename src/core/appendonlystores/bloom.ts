@@ -56,6 +56,22 @@ function base64ToUint8Array(base64: string): Uint8Array {
   return bytes;
 }
 
+/**
+ * Decoded bitsets by summary. A sync checks every id it offers against the same
+ * summary, and decoding it for each of them costs its whole size each time.
+ */
+const decodedBitsets = new WeakMap<StoreIdBloomSummary, { base64: string; bitset: Uint8Array }>();
+
+function bitsetOf(summary: StoreIdBloomSummary): Uint8Array {
+  const decoded = decodedBitsets.get(summary);
+  if (decoded && decoded.base64 === summary.bitsetBase64) {
+    return decoded.bitset;
+  }
+  const bitset = base64ToUint8Array(summary.bitsetBase64);
+  decodedBitsets.set(summary, { base64: summary.bitsetBase64, bitset });
+  return bitset;
+}
+
 /** Default probability of a false positive (1 %). */
 const DEFAULT_FALSE_POSITIVE_RATE = 0.01;
 
@@ -266,7 +282,7 @@ export function bloomMightContainId(summary: StoreIdBloomSummary, id: string): b
   if (summary.version !== "bloom-v1") {
     return true;
   }
-  const bitset = base64ToUint8Array(summary.bitsetBase64);
+  const bitset = bitsetOf(summary);
   const indexes = bloomIndexes(id, summary.bitCount, summary.hashCount, summary.salt);
   for (const idx of indexes) {
     if (!getBit(bitset, idx)) {

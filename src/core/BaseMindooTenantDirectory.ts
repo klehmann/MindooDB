@@ -210,6 +210,43 @@ function unionStrings(existing: string[], added: string[]): string[] {
   return Array.from(new Set([...existing, ...added]));
 }
 
+/** Makes the list `data[key]` equal to `next` by changing only the part that differs. */
+function bringList(data: Record<string, unknown>, key: string, next: string[]): void {
+  const list = data[key];
+  if (!Array.isArray(list)) {
+    data[key] = next;
+    return;
+  }
+  let start = 0;
+  while (start < list.length && start < next.length && list[start] === next[start]) start++;
+  let end = 0;
+  const shorter = Math.min(list.length, next.length) - start;
+  while (end < shorter && list[list.length - 1 - end] === next[next.length - 1 - end]) end++;
+  const removed = list.length - end - start;
+  const added = next.slice(start, next.length - end);
+  if (removed > 0 || added.length > 0) list.splice(start, removed, ...added);
+}
+
+/** The same for a map of flat maps. An entry that differs is written as a whole. */
+function bringMap(data: Record<string, unknown>, key: string, next: Record<string, Record<string, string>>): void {
+  const map = data[key] as Record<string, Record<string, string>> | null | undefined;
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    data[key] = next;
+    return;
+  }
+  for (const name of Object.keys(map)) {
+    if (!(name in next)) delete map[name];
+  }
+  for (const [name, value] of Object.entries(next)) {
+    const old = map[name];
+    const same =
+      !!old &&
+      Object.keys(old).length === Object.keys(value).length &&
+      Object.entries(value).every(([field, entry]) => old[field] === entry);
+    if (!same) map[name] = value;
+  }
+}
+
 /** The groups of one directory state (§8). */
 type GroupsByName = DirectoryStateNode["groupsByName"];
 
@@ -758,6 +795,17 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
         this.logger.debug(`autoDistributeKeysToUser: "${username}" already gets every version of "${keyId}"`);
         continue;
       }
+      if (
+        existing &&
+        ((!existing.pushtoUsernames && existing.pushto_users_hashes.length > 0) ||
+          (!existing.pullfromUsernames && existing.pullfrom_users_hashes.length > 0))
+      ) {
+        // A distribution is rewritten whole: everybody who is not known by name would lose the key.
+        this.logger.warn(
+          `autoDistributeKeysToUser: skipping "${keyId}" — the names in its distribution cannot be read`,
+        );
+        continue;
+      }
       const pushtoNames = new Set<string>(
         (existing?.pushtoUsernames ?? [])
           .map((u) => u.trim())
@@ -783,7 +831,9 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
           continue;
         }
         const override = isNew ? publicKeyOverride : undefined;
-        const wrapped = await this.wrapKeyForUser(keyId, pushtoUsername, override);
+        const wrapped =
+          (!isNew && existing && (await this.knownWrap(existing, pushtoUsername, keyVersions))) ||
+          (await this.wrapKeyForUser(keyId, pushtoUsername, override));
         if (wrapped) {
           pushto.push(wrapped);
           if (isNew) mergedIn = true;
@@ -844,6 +894,25 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       );
       this.logger.info(`autoDistributeKeysToUser: merged "${username}" into distribution for "${keyId}"`);
     }
+  }
+
+  /**
+   * What `view` already holds for the current User-Key of `username`, if it is
+   * exactly the versions in `keyVersions`. Encrypting again would rewrite the
+   * entry of every recipient each time somebody is added.
+   */
+  private async knownWrap(
+    view: KeyDistributionView,
+    username: string,
+    keyVersions: KeyVersionRef[],
+  ): Promise<KeyDistributionPushRecipient | null> {
+    const published = await (this.tenant as BaseMindooTenant).getUserKeyManager().publishedUserKeyFor(username);
+    if (!published) return null;
+    const hash = await this.hashUsernameForWrite(username);
+    const wraps = view.pushto_users_keys[`${hash}|${published.fingerprint}`];
+    if (!wraps || Object.keys(wraps).length !== keyVersions.length) return null;
+    if (!keyVersions.every((version) => !!wraps[version.fingerprint])) return null;
+    return { username, username_hash: hash, devices: { [published.fingerprint]: { ...wraps } } };
   }
 
   /**
@@ -5484,11 +5553,14 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
           delete data.comment_encrypted;
           delete data.comment_encrypted_key;
         }
-        data.pushto_users_hashes = pushtoHashes;
+        // Only what differs: a list or map that is replaced wins as a whole when
+        // two versions are merged, and somebody another administrator added at the
+        // same time would lose the key. The names cannot be merged, see namesBehind.
+        bringList(data, "pushto_users_hashes", pushtoHashes);
         data.pushto_users_encrypted = pushtoUsernamesEncrypted;
         data.pushto_users_encrypted_key = "default";
-        data.pushto_users_keys = pushtoUsersKeys;
-        data.pullfrom_users_hashes = pullfromHashes;
+        bringMap(data, "pushto_users_keys", pushtoUsersKeys);
+        bringList(data, "pullfrom_users_hashes", pullfromHashes);
         data.pullfrom_users_encrypted = pullfromUsernamesEncrypted;
         data.pullfrom_users_encrypted_key = "default";
       },
@@ -5522,6 +5594,27 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     }
   }
 
+  /**
+   * The names that belong to `hashes`. After two administrators changed a
+   * distribution at the same time the hashes list everybody, but the names are one
+   * encrypted text: that of one of them, or unreadable if a client merged both.
+   * Whoever is not named there is looked up among the people with a grant. Null if
+   * the names cannot be read and not everybody is found.
+   */
+  private async namesBehind(named: string[] | null, hashes: string[]): Promise<string[] | null> {
+    const missing = new Set(hashes);
+    const names: string[] = [];
+    const take = async (name: string) => {
+      const found = (await this.usernameHashCandidates(name)).filter((hash) => missing.delete(hash));
+      if (found.length > 0) names.push(name);
+    };
+    for (const name of named ?? []) await take(name);
+    if (missing.size > 0) {
+      for (const { username } of [...this.personLookupCache.values()]) await take(username);
+    }
+    return named || missing.size === 0 ? names : null;
+  }
+
   /** Parse a raw distribution doc's data into a {@link KeyDistributionView}. */
   private async toKeyDistributionView(data: Record<string, unknown>): Promise<KeyDistributionView | null> {
     if (data.type !== KEY_DISTRIBUTION_TYPE || typeof data.keyId !== "string") return null;
@@ -5535,24 +5628,37 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
       : [];
     const title = await decryptEncryptedField(this.tenant, data, "title_encrypted");
     const comment = await decryptEncryptedField(this.tenant, data, "comment_encrypted");
+    const strings = (value: unknown): string[] =>
+      Array.isArray(value) ? value.filter((h): h is string => typeof h === "string") : [];
+    const pushtoHashes = strings(data.pushto_users_hashes);
+    const pullfromHashes = strings(data.pullfrom_users_hashes);
+    const pushtoUsernames = await this.namesBehind(
+      await this.decryptUsernameArray(data, "pushto_users_encrypted"),
+      pushtoHashes,
+    );
+    // Added by one administrator and removed by another at the same time: removing wins.
+    const isPulled = await Promise.all(
+      (pushtoUsernames ?? []).map(async (name) =>
+        (await this.usernameHashCandidates(name)).some((hash) => pullfromHashes.includes(hash)),
+      ),
+    );
     return {
       keyId: data.keyId,
       title,
       comment,
       keyVersions,
       preparedByPublicKey: typeof data.preparedByPublicKey === "string" ? data.preparedByPublicKey : "",
-      pushto_users_hashes: Array.isArray(data.pushto_users_hashes)
-        ? (data.pushto_users_hashes as unknown[]).filter((h): h is string => typeof h === "string")
-        : [],
+      pushto_users_hashes: pushtoHashes,
       pushto_users_keys:
         data.pushto_users_keys && typeof data.pushto_users_keys === "object"
           ? (data.pushto_users_keys as Record<string, DeviceWrappedVersions>)
           : {},
-      pullfrom_users_hashes: Array.isArray(data.pullfrom_users_hashes)
-        ? (data.pullfrom_users_hashes as unknown[]).filter((h): h is string => typeof h === "string")
-        : [],
-      pushtoUsernames: await this.decryptUsernameArray(data, "pushto_users_encrypted"),
-      pullfromUsernames: await this.decryptUsernameArray(data, "pullfrom_users_encrypted"),
+      pullfrom_users_hashes: pullfromHashes,
+      pushtoUsernames: pushtoUsernames?.filter((_, index) => !isPulled[index]) ?? null,
+      pullfromUsernames: await this.namesBehind(
+        await this.decryptUsernameArray(data, "pullfrom_users_encrypted"),
+        pullfromHashes,
+      ),
     };
   }
 
@@ -6925,6 +7031,23 @@ export class BaseMindooTenantDirectory implements MindooTenantDirectory, KeyBagR
     // A key revoked on one grant but active on another (or restored) is active.
     const revoked = [...revokedPairs].filter((key) => ![...active].some((other) => signingKeysEqual(other, key)));
     return { active: Array.from(active), wipeRequested: Array.from(wipeRequested), revoked };
+  }
+
+  async getDeviceRevokedAt(signingKey: string): Promise<number | null> {
+    const head = await this.getDirectoryStateHead();
+    if (await this.resolveSignerInNode(head, signingKey, Number.MAX_SAFE_INTEGER)) return null;
+    let latest: number | null = null;
+    for (const user of head.usersByHash.values()) {
+      if (!user.revokedSigningKeys?.some((key) => signingKeysEqual(key, signingKey))) continue;
+      for (const grant of await this.findGrantAccessDocuments(user.usernameHash)) {
+        for (const pair of extractRevokedKeyPairs(grant.getData())) {
+          if (!signingKeysEqual(pair.signingPublicKey, signingKey)) continue;
+          // Without a time the device counts as revoked just now.
+          latest = Math.max(latest ?? 0, pair.revokedAt ?? Number.MAX_SAFE_INTEGER);
+        }
+      }
+    }
+    return latest;
   }
 
   /**
